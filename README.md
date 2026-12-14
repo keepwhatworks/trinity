@@ -104,6 +104,8 @@ Trinity's MCP server tells your agent when each moment comes up.
 
 **A new model lands (say Gemini 4 Pro).** A new install starts its Gemini member on the newest model agy serves. An existing install keeps its model and the check tells you about the new one; Trinity never switches for you, because that would merge two models' records in your trust ledger. Switch with `trinity-local config --set providers.antigravity.model=<id>`.
 
+**Keep verify within your plan's limits.** Verify runs far more often than councils, so it can use up a top model's quota on its own. Give a lab its own verify reader with `trinity-local config --set providers.<lab>.verify_model=<id>` (and `verify_effort=<level>`); councils keep the member's model. With `providers.<lab>.fallback_model=<id>`, a verify read that hits a usage limit retries once on that model, and the result names the model that answered.
+
 **Not comfortable in a terminal?** Paste the one line into **Claude Code** (in your terminal or the **Claude Desktop** app) and let Claude run it for you.
 
 **Chrome capture and the local embedding model** are one command each on any install: `trinity-local install-extension` and `trinity-local download-embedder` (details: [`docs/install-deep.md`](docs/install-deep.md)).

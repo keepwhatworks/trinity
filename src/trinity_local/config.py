@@ -25,6 +25,13 @@ class ProviderConfig:
     # in providers.py. Value: low / medium / high / None. agy gets None
     # by design (its CLI has no flag for it as of 2026-05-26).
     effort: str | None = None
+    # verify's reader for this lab, when it should differ from the council member (budget, 2026-11-23:
+    # verify ran 35-189 times a day with two readers against 1-6 councils, and the top Gemini ran out
+    # of quota twice in a week under that load). None keeps the member's model and effort.
+    verify_model: str | None = None
+    verify_effort: str | None = None
+    # The model a verify read retries on once when this lab reports a usage limit. None: no retry.
+    fallback_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,7 +96,36 @@ def config_path(explicit: str | None = None) -> Path:
     repo_cfg = project_root() / "config.json"
     if repo_cfg.exists():
         return repo_cfg
+    # A linked git worktree has no config.json of its own (it is gitignored), so a script run from one
+    # fell through to the bundled models: in Nov 2026 Gemini 3.8 Flash where the user had chosen Gemini 4
+    # Argon High. Its main checkout's config.json is the user's, so read (and `config --set` writes) that.
+    main = _main_checkout(project_root())
+    if main is not None and (main / "config.json").exists():
+        return main / "config.json"
     return home_cfg
+
+
+def _main_checkout(root: Path) -> Path | None:
+    """The main checkout of the linked git worktree at `root`, or None.
+
+    A linked worktree's `.git` is a FILE, "gitdir: <main>/.git/worktrees/<name>", and that directory's
+    `commondir` names the shared `.git`, whose parent is the main checkout. Files only, no subprocess:
+    this runs on every config load. Anything else (a normal checkout, a wheel, a bare repository, an
+    unreadable or malformed file) is None."""
+    dotgit = root / ".git"
+    try:
+        if not dotgit.is_file():
+            return None
+        line = dotgit.read_text(encoding="utf-8").strip()
+        if not line.startswith("gitdir:"):     # git's own format; a bare path is not a link (Codex's verify read)
+            return None
+        gitdir = Path(line[len("gitdir:"):].strip())
+        if not gitdir.is_absolute():
+            gitdir = root / gitdir
+        common = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return common.parent if common.name == ".git" and common.is_dir() else None
 
 
 def _reconcile_effort_arg(args: list, effort):
@@ -256,6 +292,9 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
             task_types=set(provider.get("task_types", [])),
             model=model,
             effort=effort,
+            verify_model=(provider.get("verify_model") or None),
+            verify_effort=(provider.get("verify_effort") or None),
+            fallback_model=(provider.get("fallback_model") or None),
         )
 
     return AppConfig(

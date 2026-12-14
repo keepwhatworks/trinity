@@ -40,6 +40,11 @@ _PROVIDER_KEYS = {
     "effort": str,
     "enabled": bool,
     "label": str,
+    # verify's own reader model and level, and the model a walled verify read retries on once.
+    # An empty value clears the setting.
+    "verify_model": str,
+    "verify_effort": str,
+    "fallback_model": str,
 }
 
 

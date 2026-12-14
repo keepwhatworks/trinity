@@ -325,6 +325,58 @@ def _check_skill_freshness() -> CheckResult:
     )
 
 
+def _check_running_checkout() -> CheckResult:
+    """Is the checkout Trinity RUNS from behind origin/main? (amd_0752, 2026-11-09)
+
+    skill_freshness reads the directory `trinity-local update` pulls by default (~/.trinity/code),
+    which a developer install never runs. The founder's MCP servers import an editable install of
+    their own checkout, which sat 125 commits behind main for two weeks with every check green, so the
+    verify concern ledger kept 11 of 3,075 reader-voted runs. This reads the checkout this process
+    imported, from cached refs (no network), and names `update` pointed at that checkout. A wheel or
+    uv install has no checkout, a linked worktree is not what the servers import, and a checkout that
+    skill_freshness already reads is left to it: each of those passes with a reason.
+    """
+    import os
+    import shlex
+    import subprocess
+
+    from .commands.update import _skill_dir, _uv_managed
+    from .config import _main_checkout, project_root
+    name = "running_checkout"
+    root = project_root()
+    if _uv_managed() or not (root / ".git").exists():
+        return CheckResult(name=name, ok=True, detail="not running from a git checkout")
+    if _main_checkout(root) is not None:
+        return CheckResult(name=name, ok=True,
+                           detail=f"running from a linked worktree ({root}); the MCP servers import the main checkout")
+    try:
+        if _skill_dir(None).resolve() == root.resolve():
+            return CheckResult(name=name, ok=True, detail="the same checkout skill_freshness reads")
+    except OSError:
+        pass
+    # Local refs only: in a partial clone a missing object can trigger a lazy fetch that reaches
+    # the network and hands the transport helper this process's credentials (security pass,
+    # 2026-11-23). No fetch and no prompt.
+    git_env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run(["git", "rev-list", "--count", "HEAD..origin/main"], cwd=root,
+                           capture_output=True, text=True, check=False, timeout=2, env=git_env)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return CheckResult(name=name, ok=True, detail="git not available; check skipped")
+    if r.returncode != 0:
+        return CheckResult(name=name, ok=True, detail="no origin/main ref cached; check skipped")
+    behind = int(r.stdout.strip() or "0")
+    if behind == 0:
+        return CheckResult(name=name, ok=True, detail=f"{root} is up to date with origin/main (cached refs)")
+    return CheckResult(
+        name=name, ok=False,
+        detail=(f"Trinity runs from {root}, {behind} commit(s) behind origin/main (cached refs); "
+                "its MCP servers serve that older code"),
+        fix=(f"trinity-local update --skill-dir {shlex.quote(str(root))}   "
+             "# then reconnect the trinity-local MCP servers"),
+    )
+
+
 def _check_dispatch_ready() -> CheckResult:
     """Extension dispatch readiness — the Chrome extension's Native
     Messaging host must be reachable for the launchpad to do anything.
@@ -1197,6 +1249,7 @@ def run_doctor() -> DoctorReport:
     report.checks.append(_check_config())
     report.checks.append(_check_mcp_available())
     report.checks.append(_check_skill_freshness())
+    report.checks.append(_check_running_checkout())
     report.checks.append(_check_dispatch_ready())
     report.checks.append(_check_provider("claude", "claude"))
     report.checks.append(_check_provider("codex", "codex"))

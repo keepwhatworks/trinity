@@ -79,6 +79,80 @@ class TestResolution:
         assert resolved == home / "config.json"
         assert resolved != repo / "config.json"
 
+    @staticmethod
+    def _worktree(tmp_path, monkeypatch, *, main_cfg=True):
+        """A main checkout with a linked worktree, laid out the way `git worktree add` does it."""
+        from trinity_local import config as config_mod
+        monkeypatch.delenv("TRINITY_HOME", raising=False)
+        main, wt, state = tmp_path / "main", tmp_path / "main" / ".claude" / "worktrees" / "wt", tmp_path / "state"
+        (main / ".git" / "worktrees" / "wt").mkdir(parents=True)
+        (main / ".git" / "worktrees" / "wt" / "commondir").write_text("../..\n")
+        wt.mkdir(parents=True)
+        state.mkdir()
+        (wt / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'wt'}\n")
+        if main_cfg:
+            (main / "config.json").write_text(json.dumps({"providers": {}}))
+        monkeypatch.setattr(config_mod, "trinity_home", lambda: state)
+        monkeypatch.setattr(config_mod, "project_root", lambda: wt)
+        return main, wt, state
+
+    def test_a_worktree_reads_its_main_checkouts_config(self, tmp_path, monkeypatch):
+        """Nov 2026: scripts run from a worktree dispatched the bundled Gemini Flash while the user's own
+        config (gitignored, in the main checkout) named Gemini 4 Argon High.
+        MUTATION: drop the main-checkout step from config_path and this reds."""
+        main, wt, state = self._worktree(tmp_path, monkeypatch)
+        assert config_path(None) == main / "config.json"
+        (wt / "config.json").write_text(json.dumps({"providers": {}}))
+        assert config_path(None) == wt / "config.json"          # the worktree's own still wins
+        (state / "config.json").write_text(json.dumps({"providers": {}}))
+        assert config_path(None) == state / "config.json"       # and the state dir above both
+
+    def test_an_isolated_home_never_reaches_the_main_checkout(self, tmp_path, monkeypatch):
+        main, wt, state = self._worktree(tmp_path, monkeypatch)
+        monkeypatch.setenv("TRINITY_HOME", str(state))
+        assert config_path(None) == state / "config.json"
+
+    @pytest.mark.parametrize("dotgit", ["", "not a gitdir line", "gitdir: /nowhere/at/all"])
+    def test_a_malformed_link_falls_back_without_error(self, tmp_path, monkeypatch, dotgit):
+        main, wt, state = self._worktree(tmp_path, monkeypatch)
+        (wt / ".git").write_text(dotgit)
+        assert config_path(None) == state / "config.json"
+
+    def test_a_link_without_the_gitdir_prefix_is_not_followed(self, tmp_path, monkeypatch):
+        """A .git file holding a valid git-directory path but not git's `gitdir:` format is malformed, not a
+        link (Codex's verify read). MUTATION: drop the prefix check and this resolves to the main config."""
+        main, wt, state = self._worktree(tmp_path, monkeypatch)
+        (wt / ".git").write_text(str(main / ".git" / "worktrees" / "wt") + "\n")
+        assert config_path(None) == state / "config.json"
+
+    def test_a_worktree_whose_main_has_no_config_falls_back(self, tmp_path, monkeypatch):
+        main, wt, state = self._worktree(tmp_path, monkeypatch, main_cfg=False)
+        assert config_path(None) == state / "config.json"
+
+    def test_the_real_layout_resolves(self):
+        """This repository's own layout, when the test runs from a linked worktree: the link resolves to
+        the directory holding the shared .git (a plain checkout has no link and returns None)."""
+        from trinity_local import config as config_mod
+        root = config_mod.project_root()
+        main = getattr(config_mod._main_checkout, "__wrapped__", config_mod._main_checkout)(root)
+        if (root / ".git").is_dir():
+            assert main is None
+        else:
+            assert main is not None and (main / ".git").is_dir()
+
+    def test_the_suite_cannot_reach_the_real_main_checkout(self, tmp_path, monkeypatch):
+        """2026-11-08: with isolation removed by a mutant, config tests resolved and WROTE the founder's real
+        config through this lookup. Under test it must never resolve the real main checkout, whatever else
+        breaks. MUTATION: delete conftest's _no_real_main_checkout and this reds (run from a worktree)."""
+        from trinity_local import config as config_mod
+        real_main = getattr(config_mod._main_checkout, "__wrapped__", config_mod._main_checkout)(
+            config_mod.project_root())
+        if real_main is None or not (real_main / "config.json").exists():
+            pytest.skip("not run from a linked worktree whose main checkout has a config.json")
+        monkeypatch.delenv("TRINITY_HOME", raising=False)          # isolation broken, as the mutant broke it
+        monkeypatch.setattr(config_mod, "trinity_home", lambda: tmp_path)
+        assert config_path(None) != real_main / "config.json"
+
     def test_init_creates_in_state_dir_and_is_idempotent(self, home, capsys):
         cfg = _init(home)
         assert cfg.exists()
@@ -205,3 +279,17 @@ class TestHandEditedSwitches:
         out = subprocess.run(["git", "ls-files", "config.json.bak*"],
                              cwd=root, capture_output=True, text=True).stdout.strip()
         assert not out, f"a config backup is tracked and would be exported: {out}"
+
+
+def test_a_written_real_config_is_healed_and_reported(tmp_path):
+    """The session guard's restore: a changed file goes back byte for byte, a created one is removed, an
+    untouched one is not reported. MUTATION: skip the restore and the bytes stay changed."""
+    from tests import conftest
+    changed_f, created_f, same_f = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "c.json"
+    changed_f.write_bytes(b"before")
+    same_f.write_bytes(b"same")
+    snap = {changed_f: b"before", created_f: None, same_f: b"same"}
+    changed_f.write_bytes(b"after")
+    created_f.write_bytes(b"new")
+    assert sorted(conftest.heal_real_config(snap)) == sorted([changed_f, created_f])
+    assert changed_f.read_bytes() == b"before" and not created_f.exists() and same_f.read_bytes() == b"same"

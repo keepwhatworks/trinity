@@ -9,8 +9,10 @@ re-derived per surface (the drift-by-two-copies trap).
 A ModelIdentity decomposes a (model_string, effort) pair into:
   family  — the lab: claude | openai | google | local | ?
   tier    — the capability class WITHIN the family (the "size" leg):
-            opus/sonnet/haiku/fable (claude), flagship/codex/mini (openai),
-            pro/flash (google). This is what "size" means operationally.
+            opus/sonnet/haiku/fable (claude), flagship/codex/mini and the
+            named variants flagship-sol/-luna/-astra (openai), pro/flash and
+            from Gemini 4 the named lanes such as argon/hydrogen (google).
+            This is what "size" means operationally.
   version — the release (4.8, 5.6, 3.1) — parsed from BOTH dot and dash forms
             ("claude-opus-4-8" -> 4.8), the bug an earlier probe hit.
   effort  — the reasoning level: low/medium/high/xhigh/max, recovered from an
@@ -78,11 +80,19 @@ def _tier(m: str) -> tuple[str, str]:
         # else. Filed as res_037 while the collision was still LATENT (zero 5.6
         # rows in the ledger); fixing it before 5.6 lands is cheap, after is a
         # re-key of every per-model number.
-        for variant in ("sol", "luna"):
+        # astra joined 2026-11-17 with gpt-6.2-astra, before any 6.2 row landed.
+        for variant in ("sol", "luna", "astra"):
             if re.search(rf"\b{variant}\b|-{variant}\b", m):
                 return "openai", f"flagship-{variant}"
         return "openai", "flagship"
     if "gemini" in m:
+        # The lane is the word after the version: flash, pro, and from Gemini 4 named lanes
+        # (argon, hydrogen). Before 2026-11-17 everything not flash read "pro", so
+        # gemini-4-argon-high and gemini-4-hydrogen-xhigh shared one cell (32 council rows).
+        # Anchored, like every rule added here: only an id that starts with the family name.
+        lane = re.search(r"^gemini[- ]\d+(?:[.-]\d+)?[- ]([a-z]+)", m)
+        if lane and lane.group(1) not in _EFFORTS and lane.group(1) != "preview":
+            return "google", lane.group(1)
         return "google", "flash" if "flash" in m else "pro"
     if any(x in m for x in ("qwen", "llama", "gemma", "mlx", "mistral", "phi")):
         return "local", m.split(":")[0].split("/")[-1][:16] or UNKNOWN
@@ -111,6 +121,14 @@ def _version(m: str) -> str:
     bare = re.search(r"(?:^|[- ])([a-z]+)-(\d+)(?=\s*\(|$)", m)
     if bare:
         return bare.group(2)
+    # Single-int version followed by a named lane (gemini-4-argon-high -> 4, gpt-6-astra -> 6).
+    # Every Gemini 4 row read version "?" until 2026-11-17.
+    # Gemini and GPT only: a bare word-int-word pattern would hand "garbage-4-weird" a version.
+    # Space too: ingest stores agy's notice verbatim ("Gemini 4 Argon (High)"), and the slug and the
+    # notice must land in one cell (independent review, 2026-11-17).
+    laned = re.search(r"^(?:gemini|gpt)[- ](\d+)[- ][a-z]", m)
+    if laned:
+        return laned.group(1)
     return UNKNOWN
 
 
@@ -140,6 +158,12 @@ def _effort(m: str, effort: str | None) -> str:
     baked = re.search(r"\(([a-z]+)\)", m)
     if baked and baked.group(1) in _EFFORTS:
         return baked.group(1)
+    # agy's SKU carries the level as its last segment (gemini-3.8-flash-high,
+    # gemini-4-hydrogen-xhigh); providers.sku_effort reads it the same way at dispatch.
+    # Gemini only: no other family encodes the level in the id, and garbage-4-high is not a model.
+    tail = m.rsplit("-", 1)[-1] if m.startswith("gemini-") else ""
+    if tail in _EFFORTS:
+        return tail
     return UNKNOWN
 
 

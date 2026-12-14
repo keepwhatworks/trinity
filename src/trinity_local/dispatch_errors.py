@@ -98,6 +98,11 @@ _PATTERNS_RATE_LIMITED = (
     # Captured 2026-09-18. Without it a session-limit banner was marked failed
     # but never tripped the breaker, so the next council paid for it again.
     "hit your session limit",
+    # agy's wall, captured 2026-11-11: "error: Individual quota reached. Please upgrade your
+    # subscription to increase your limits. Resets in 45h2m39s." It matched only through the
+    # `"error_code":429,` inside the AGY_ERROR JSON line that follows it, so a reworded JSON
+    # line would have dropped it to UNKNOWN.
+    "quota reached",
 )
 
 _PATTERNS_BILLING = (
@@ -127,6 +132,9 @@ _PATTERNS_AUTH = (
     "authentication failed",
     "auth failed",
     "not authenticated",
+    # agy signed out and spawned without a terminal (captured 2026-11-15): "not logged in and no
+    # controlling terminal". Without this it read as UNKNOWN, not a sign-in to fix.
+    "not logged in",
     "please log in",
     "session expired",
 )

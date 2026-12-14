@@ -42,7 +42,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .scratch import run_shell
@@ -256,6 +256,11 @@ class Read:
     why: str = ""          # the reviewer's own words: why it voted FAIL
     raw_tail: str = ""
     stderr_tail: str = ""          # an empty stdout is only diagnosable from here
+    # criterion id -> "<path>:<function or line>", one per FAIL that said where (res_207: 12-25% of concerns
+    # named any file or symbol, so a concern could be neither acted on nor followed to what shipped)
+    where: dict[str, str] = field(default_factory=dict)
+    # The model that hit a usage limit when this read was answered by the lab's fallback_model.
+    fallback_from: str | None = None
 
 
 # --------------------------------------------------------------------------- kernel
@@ -389,9 +394,16 @@ say FAIL and why.
 CRITERIA:
 {criteria}
 
+For each FAIL, say where: the file path as the diff shows it, then the function name or the
+line number in the new file. When what fails is something the change leaves out, name where it
+belongs. A concern that does not say where can be neither acted on nor checked.
+
 Reply with ONE line of JSON and nothing after it:
-{{"votes": {{{vote_keys}}}, "why": "<one sentence per FAIL, or empty>"}}
+{{"votes": {{{vote_keys}}}, "where": {{"<id of each FAIL>": "{where_placeholder}"}}, "why": "<one sentence per FAIL, or empty>"}}
 """
+# `where` is asked for BEFORE `why`: a long `why` is where a reply gets cut off (2026-09-09), and a cut
+# inside a `where` placed after it would lose a `why` that was whole. Here a cut loses what it always did.
+WHERE_PLACEHOLDER = "<path>:<function or line>"
 
 # A GREEDY SPAN IS NOT A PARSER. This was r"\{.*\"votes\".*\}" with re.S, which
 # runs from the FIRST brace to the LAST one anywhere in the output: a reviewer
@@ -427,7 +439,19 @@ def _tokens(usage: dict) -> int | None:
 
 
 def _parse_votes(text: str, ids: list[str], optional: frozenset = frozenset()) -> tuple[dict[str, bool], str] | None:
-    """(votes, why) — and the `why` half was being thrown away.
+    """(votes, why): _parse_read without the locations."""
+    parsed = _parse_read(text, ids, optional)
+    return (parsed[0], parsed[1]) if parsed else None
+
+
+def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset()
+                ) -> tuple[dict[str, bool], str, dict[str, str]] | None:
+    """(votes, why, where) — and the `why` half was being thrown away.
+
+    `where` (res_207, 2026-11-08) maps each FAILed criterion to the reader's "<path>:<function or
+    line>". It comes from the same envelope as `why`, keeps only FAILs, drops the format line's
+    placeholder, and is optional: a reader that leaves it out keeps its vote, because a parse failure
+    that correlates with the verdict is a measurement bug (hq_107).
 
     The prompt has always asked for {"votes": {...}, "why": "..."}, every
     reviewer has always sent one, and this function parsed the whole object and
@@ -487,15 +511,19 @@ def _parse_votes(text: str, ids: list[str], optional: frozenset = frozenset()) -
     votes = candidates[0]
     # The reason comes from an envelope that carries THIS verdict, never from an
     # echoed format line ("<one sentence per FAIL, or empty>").
-    why = ""
+    why, where_raw = "", None
     for m in _JSON_START_RE.finditer(text or ""):
         try:
             d, _ = decoder.raw_decode(text, m.start())
         except json.JSONDecodeError:
             continue
-        if (isinstance(d, dict) and d.get("votes") == votes
-                and isinstance(d.get("why"), str) and d["why"].strip()):
+        if not (isinstance(d, dict) and d.get("votes") == votes):
+            continue
+        if not why and isinstance(d.get("why"), str) and d["why"].strip():
             why = d["why"].strip()
+        if where_raw is None and isinstance(d.get("where"), dict):
+            where_raw = d["where"]
+        if why and where_raw is not None:
             break
     out = {}
     for i in ids:
@@ -505,7 +533,10 @@ def _parse_votes(text: str, ids: list[str], optional: frozenset = frozenset()) -
                 continue
             return None
         out[i] = v == "PASS"
-    return out, why
+    where = {i: loc.strip()[:200] for i, loc in (where_raw or {}).items()
+             if out.get(i) is False and isinstance(loc, str) and loc.strip()
+             and loc.strip() != WHERE_PLACEHOLDER}
+    return out, why, where
 
 
 GEMINI_LEVEL_ENV = "TRINITY_VERIFY_GEMINI_LEVEL"
@@ -544,13 +575,33 @@ def _gemini_reader(pconf):
                                **({"effort": level} if hasattr(pconf, "effort") else {}))
 
 
+def _usage_wall(stderr: str, provider: str) -> bool:
+    """Did this read fail on a usage limit (quota, rate limit, billing), not on anything else?"""
+    if not stderr.strip():
+        return False
+    from .dispatch_errors import DispatchErrorKind, classify_dispatch_failure
+    kind = classify_dispatch_failure(provider=provider, returncode=1, stderr=stderr).kind
+    return kind in (DispatchErrorKind.RATE_LIMITED, DispatchErrorKind.BILLING_EXCEEDED)
+
+
 _EFFORT_RANK = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 
 
-def _dispatch(provider_name: str, prompt: str, cwd: Path, config, effort: str | None = None):
+def _reader_conf(provider_name: str, config, effort: str | None = None,
+                 model_override: str | None = None):
+    """The provider config a verify read of this lab actually dispatches, with no call made.
+
+    One function for every transform, so the fallback decision compares the model that would really
+    run: Gemini's level swap can turn a configured fallback back into the walled model (Codex's
+    verify read, 2026-11-23)."""
     import dataclasses
-    from . import providers as P
     pconf = config.providers[provider_name]
+    # verify's own reader, when the founder set one apart from the council member (budget).
+    if getattr(pconf, "verify_model", None) or getattr(pconf, "verify_effort", None):
+        pconf = dataclasses.replace(pconf, model=pconf.verify_model or pconf.model,
+                                    effort=pconf.verify_effort or pconf.effort)
+    if model_override:
+        pconf = dataclasses.replace(pconf, model=model_override)
     if provider_name == "antigravity":
         pconf = _gemini_reader(pconf)
     if (effort and getattr(pconf, "effort", None) and provider_name != "antigravity"
@@ -560,6 +611,13 @@ def _dispatch(provider_name: str, prompt: str, cwd: Path, config, effort: str | 
         # reader that catches things "looses the accuracy"); an unknown level on
         # either side keeps the configured one.
         pconf = dataclasses.replace(pconf, effort=effort)
+    return pconf
+
+
+def _dispatch(provider_name: str, prompt: str, cwd: Path, config, effort: str | None = None,
+              model_override: str | None = None):
+    from . import providers as P
+    pconf = _reader_conf(provider_name, config, effort, model_override)
     # A READER MUST NOT ACT. Given a real diff, a member will sometimes reach
     # for a tool to "check" -- headless agy auto-denies and emits nothing (the
     # first smoke) -- and a member that could act would be touching the tree
@@ -705,6 +763,7 @@ def read_panel(criteria: list[Criterion], diff: str, context: str, cwd: Path,
         diff=shown,
         criteria="\n".join(f"- {c.id}: {c.statement}" for c in judgments),
         vote_keys=", ".join(f'"{i}": "PASS|FAIL"' for i in ids),
+        where_placeholder=WHERE_PLACEHOLDER,
     )
     exclude_lab = _resolve_lab(exclude_lab)
     providers = panel_members(providers)
@@ -722,24 +781,47 @@ def read_panel(criteria: list[Criterion], diff: str, context: str, cwd: Path,
         try:
             result, pconf = _dispatch(name, prompt, cwd, config, effort)
             text = getattr(result, "stdout", "") or ""
-            parsed_pair = _parse_votes(text, ids, optional=frozenset(c.id for c in judgments if c.advisory))
-            parsed, why = parsed_pair if parsed_pair else (None, "")
+            fallback_from = None
+            fallback = getattr(config.providers.get(name), "fallback_model", None)
+            if (not text.strip() and fallback
+                    and _usage_wall(getattr(result, "stderr", "") or "", name)
+                    and getattr(_reader_conf(name, config, effort, fallback), "model", None)
+                    != getattr(pconf, "model", None)):
+                # One retry on the lab's cheaper model: a walled reader otherwise drops out of every
+                # verify until its quota resets (Gemini: 2026-11-10 to 12, and 2026-11-17 on). The
+                # comparison is on the model that would really run, after verify's own transforms.
+                walled = getattr(pconf, "model", None)
+                result, pconf = _dispatch(name, prompt, cwd, config, effort, model_override=fallback)
+                text = getattr(result, "stdout", "") or ""
+                fallback_from = walled
+            parsed_read = _parse_read(text, ids, optional=frozenset(c.id for c in judgments if c.advisory))
+            parsed, why, where = parsed_read if parsed_read else (None, "", {})
             usage = getattr(result, "usage", None) or {}
             tokens, cost = _tokens(usage), usage.get("cost_usd")
             if parsed is None:
-                err = (getattr(result, "stderr", "") or "")[-300:]
+                stderr = getattr(result, "stderr", "") or ""
+                rc = getattr(result, "returncode", "?")
+                # Name the cause, not just the symptom. From 2026-11-10 every Gemini read came back
+                # "empty stdout (rc=3)" for days: agy's Argon quota was spent and said so on stderr
+                # ("Individual quota reached ... Resets in 45h2m39s"), but the caller saw only an
+                # empty answer and reported "agy is responding with null".
+                cause = ""
+                if not text.strip() and stderr.strip():
+                    from .providers import describe_provider_failure
+                    cause = describe_provider_failure("", stderr, rc if isinstance(rc, int) else None)
                 return Read(name, lab, getattr(pconf, "model", None), {}, False,
                             round(time.time() - t0, 1), tokens, cost, getattr(pconf, "effort", None),
-                            error="unparseable vote" if text.strip() else
-                            f"empty stdout (rc={getattr(result, 'returncode', '?')})",
-                            raw_tail=text[-300:], stderr_tail=err)
+                            error=("unparseable vote" if text.strip() else
+                                   f"empty stdout (rc={rc})" + (f": {cause}" if cause else ""))
+                            + (f" (fallback after a usage limit on {fallback_from})" if fallback_from else ""),
+                            raw_tail=text[-300:], stderr_tail=stderr[-300:], fallback_from=fallback_from)
             # Vacuous truth is not a pass: with no blocking judgment, three readers
             # who FAIL every advisory question would count as three labs agreeing.
             blocking_j = [c for c in judgments if c.blocking]
             passed = bool(blocking_j) and all(parsed[c.id] for c in blocking_j)
             return Read(name, lab, getattr(pconf, "model", None), parsed, passed,
                         round(time.time() - t0, 1), tokens, cost, getattr(pconf, "effort", None),
-                        why=why, raw_tail=text[-300:])
+                        why=why, raw_tail=text[-300:], where=where, fallback_from=fallback_from)
         except Exception as exc:   # a member that errors is a missing vote, never a vote
             return Read(name, lab, None, {}, False, round(time.time() - t0, 1),
                         error=f"{type(exc).__name__}: {exc}"[:200])
@@ -944,7 +1026,8 @@ def record_concerns(out: dict, *, diff: str | None = None, cwd=None, context: st
     """Append one line to ~/.trinity/verify_concerns.jsonl for each verify run its panel read
     (council_4d1588a7251a43c5, amd_0611): what was reviewed (the diff, its base commit and patch id, the
     repository), the criteria, the tests that ran red, the readers that voted, and each concern (lab,
-    criterion, the reader's one-line why), an empty list when no reader raised one.
+    criterion, the reader's one-line why, and where: the reader's "<path>:<function or line>" or None), an empty
+    list when no reader raised one.
 
     WHY: the run log keeps counts only, by design, so no concern could be followed to what became of it
     (acted on, reproduced by a test, or ignored) and the readers' value stayed unmeasured. This is the
@@ -961,7 +1044,7 @@ def record_concerns(out: dict, *, diff: str | None = None, cwd=None, context: st
         if not voted:
             return
         concerns = [{"lab": r.get("lab"), "provider": r.get("provider"), "model": r.get("model"),
-                     "criterion": cid, "why": r.get("why") or ""}
+                     "criterion": cid, "why": r.get("why") or "", "where": (r.get("where") or {}).get(cid)}
                     for r in voted for cid, ok in (r.get("votes") or {}).items() if ok is False]
         from .state_paths import concerns_path
         from .utils import now_iso

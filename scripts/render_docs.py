@@ -419,12 +419,20 @@ def canonical_amendment_pending() -> int:
     return _amendments_by("pending")
 
 
+def canonical_amendment_dropped() -> int:
+    """Was a hand-typed "1 dropped" in social-drafts.md while the ledger held 5 (found by
+    Codex's verify read, 2026-12-12: held + failed + pending + 1 summed 4 short of the total).
+    Computed now, so the four statuses always add up to the total."""
+    return _amendments_by("dropped")
+
+
 CANONICAL: dict[str, callable] = {
     "amendment_total": canonical_amendment_total,
     "amendment_declined": canonical_amendment_declined,
     "amendment_held": canonical_amendment_held,
     "amendment_failed": canonical_amendment_failed,
     "amendment_pending": canonical_amendment_pending,
+    "amendment_dropped": canonical_amendment_dropped,
     "test_count": canonical_test_count,
     "test_measured_at": canonical_test_measured_at,
     "skipped_count": canonical_skipped_count,

@@ -38,11 +38,78 @@ def pytest_configure(config):
     elif Path(home).expanduser().resolve() == (Path.home() / ".trinity").resolve():
         pytest.exit("TRINITY_HOME points at the real ~/.trinity; the suite runs only against an isolated home "
                     "(TRINITY_HOME=$(mktemp -d) pytest ...)", returncode=4)
+    _snapshot_real_config()
 
 
 def pytest_unconfigure(config):
     if _SESSION_HOME:
         shutil.rmtree(_SESSION_HOME, ignore_errors=True)
+
+
+# THE USER'S OWN config.json (2026-11-08 incident). Mutation-testing the worktree config lookup, a mutant that
+# removed the TRINITY_HOME isolation let config tests resolve the main checkout's real config.json, and
+# `config --set` wrote it: Claude disabled and the default chair set to Codex in the founder's live config,
+# so the next council ran without Claude. Two layers: under test the worktree lookup never resolves the
+# real main checkout (_no_real_main_checkout), and the real files are snapshotted here, healed at the end,
+# and a changed one fails the run, loudly, rather than healing silently.
+_REAL_MAIN: Path | None = None
+_REAL_CONFIG: dict[Path, bytes | None] = {}
+
+
+def _real_config_files() -> list[Path]:
+    from trinity_local import config as _cfg
+    roots = [_cfg.project_root()]
+    main = _cfg._main_checkout(roots[0])
+    if main is not None:
+        roots.append(main)
+    return [r / n for r in roots for n in ("config.json", "config.json.bak")]
+
+
+def _snapshot_real_config() -> None:
+    global _REAL_MAIN
+    from trinity_local import config as _cfg
+    _REAL_MAIN = _cfg._main_checkout(_cfg.project_root())
+    for p in _real_config_files():
+        _REAL_CONFIG[p] = p.read_bytes() if p.exists() else None
+
+
+def heal_real_config(snapshot: dict[Path, bytes | None]) -> list[Path]:
+    """Put every snapshotted file back as it was (a file that did not exist is removed). Returns the changed."""
+    changed = []
+    for p, before in snapshot.items():
+        now = p.read_bytes() if p.exists() else None
+        if now == before:
+            continue
+        changed.append(p)
+        if before is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(before)
+    return changed
+
+
+def pytest_sessionfinish(session, exitstatus):
+    changed = heal_real_config(_REAL_CONFIG)
+    if changed:
+        sys.stderr.write("\nA TEST WROTE THE USER'S REAL CONFIG (restored): "
+                         + ", ".join(str(p) for p in changed) + "\n")
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.fixture(autouse=True)
+def _no_real_main_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under test the worktree lookup never returns the real main checkout; fake layouts under tmp still
+    resolve. The unguarded function stays reachable as `_main_checkout.__wrapped__`."""
+    from trinity_local import config as _cfg
+    real = _cfg._main_checkout
+
+    def guarded(root):
+        found = real(root)
+        if found is not None and _REAL_MAIN is not None and found.resolve() == _REAL_MAIN.resolve():
+            return None
+        return found
+    guarded.__wrapped__ = real
+    monkeypatch.setattr(_cfg, "_main_checkout", guarded)
 
 
 def pytest_collection_modifyitems(config, items):

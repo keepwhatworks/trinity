@@ -86,16 +86,35 @@ def run_with_runtime_env(
     env: dict[str, str] | None = None,
     python_executable: str | None = None,
 ) -> subprocess.CompletedProcess[Any]:
+    """Run a provider CLI non-interactively, in its own session, with stdin closed.
+
+    In its own session (setsid) so it has NO controlling terminal. On 2026-11-15 a signed-out
+    agy found the MCP server's terminal, opened /dev/tty for an interactive login, and being in
+    a background process group got SIGTTIN, which stopped the whole group: the server and every
+    member, so run_council sat silent until its 1800 s timeout. With no terminal the same agy
+    fails at once ("not logged in and no controlling terminal"). stdin is closed unless `input`
+    is given: an inherited stdin is the MCP server's protocol stream.
+
+    Plain subprocess.run otherwise, deliberately (council_16373a1d8ada7d0d). It kills the child
+    on a timeout and on any other exception, Ctrl-C included, and never reads after the kill. A
+    custom group-killing runner was built and dropped: three verify rounds each found a new
+    escape in it, and a real codex exec timed out mid-tool-call showed the group kill reaches
+    nothing more, because codex runs its tools in their own process groups (`sleep 120`
+    survived it). Invalid UTF-8 in a CLI's output is replaced rather than raised."""
     resolved_cwd = str(cwd) if isinstance(cwd, Path) else cwd
+    extra: dict[str, Any] = {} if input is not None else {"stdin": subprocess.DEVNULL}
     return subprocess.run(
         args,
         cwd=resolved_cwd,
         timeout=timeout,
         capture_output=capture_output,
         text=text,
+        errors="replace" if text else None,
         check=check,
         input=input,
         env=build_runtime_env(env, python_executable=python_executable),
+        start_new_session=True,
+        **extra,
     )
 
 

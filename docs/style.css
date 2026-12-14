@@ -253,3 +253,8 @@ article.essay.fable blockquote { font-size: 21px; line-height: 1.55; margin: 34p
 .copy-btn { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); font-family: var(--sans); font-size: 12px; font-weight: 600; color: var(--accent-deep); background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px; cursor: pointer; transition: border-color .18s ease; }
 .copy-btn:hover { border-color: var(--accent); }
 .copy-btn.copied { color: var(--accent-text); background: var(--accent-fill); border-color: var(--accent-fill); }
+
+/* Papers section links (home page) */
+.paper-links { margin-top: 18px; font-size: 14px; color: var(--text-secondary); }
+.paper-links a { color: var(--accent-deep); text-decoration: none; font-weight: 600; }
+.paper-links a:hover { text-decoration: underline; }

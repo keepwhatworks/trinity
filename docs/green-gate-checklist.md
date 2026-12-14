@@ -82,6 +82,7 @@ with its classification and gate.
 | `_check_config` | `health_checks.py` | hard | config parses AND ≥1 provider enabled; an empty provider set is refused, not treated as "nothing to do" |
 | `_check_mcp_available` | `health_checks.py` | hard | the `mcp` extra imports; without it `--mcp` cannot start, so this cannot be soft |
 | `_check_skill_freshness` | `health_checks.py` | soft (ok=True + fix) | cloned skill SHA vs remote; informational — a stale skill degrades, it does not break |
+| `_check_running_checkout` | `health_checks.py` | soft (a warning with its fix; nothing gates on it) | the checkout THIS process imported vs cached origin/main, no network (amd_0752: a developer install's servers ran a checkout 125 commits behind while skill_freshness read ~/.trinity/code). Behind > 0 warns with `update --skill-dir <that checkout>`, advice-closure tested on real git; wheel/uv installs, linked worktrees, the checkout skill_freshness reads, no git and no cached ref each pass with their reason, never as "up to date" |
 | `_check_dispatch_ready` | `health_checks.py` | hard when the extension is installed | Native Messaging host registered AND resolvable; absent extension = not-applicable, not green |
 | `_check_prompts_seeded` | `health_checks.py` | soft | ≥1 prompt node indexed; suppressed under the first-run rung (status.py `_COLD_START_CHECKS`) |
 | `_check_embedding_coverage` | `health_checks.py` | soft, data floor | FRACTION of nodes embedded (#235); a green requires the fraction, never "the embedder exists" |

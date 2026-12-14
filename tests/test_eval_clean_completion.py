@@ -44,6 +44,13 @@ class TestCleanCompletionFlags:
         # The prompt still lands after -p.
         assert cmd[-1].startswith("look at the live app")
 
+    def test_clean_completion_loads_no_settings_sources(self, monkeypatch):
+        """Without this the user's global CLAUDE.md reaches every eval item and verify reader
+        (measured 2026-10-31), and a time-sealed replay would see text written after its freeze."""
+        cmd = self._captured_command(monkeypatch, clean=True)
+        assert cmd.count("--setting-sources") == 1
+        assert cmd[cmd.index("--setting-sources") + 1] == ""
+
     def test_default_run_reads_but_cannot_act(self, monkeypatch):
         """A council dispatch is read-only too (tests/test_council_dispatch_read_only.py),
         but it keeps the read tools a clean completion strips."""

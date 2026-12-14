@@ -62,3 +62,46 @@ def test_the_build_mode_commits_would_have_required_the_pass():
         if not diff:
             pytest.skip("history not available (public export)")
         assert gate.triggers(diff), sha
+
+
+# --- how the gate is run (2026-11-23) --------------------------------------------------------
+# Run with no pipe, the gate read an empty stdin and passed every push of 2026-11-09..23 unread,
+# including two that needed the pass. An empty diff is an absence, not a pass.
+
+def test_an_empty_diff_on_stdin_is_refused_not_passed(monkeypatch, capsys):
+    """MUTATION: return 0 on empty stdin and this reds."""
+    import io
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert gate.main([]) == 2
+    assert "nothing was checked" in capsys.readouterr().out
+
+
+def _repo(tmp_path, *files):
+    import subprocess
+    run = lambda *a: subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    run("config", "user.email", "t@example.invalid")
+    run("config", "user.name", "t")
+    for i, (name, body) in enumerate(files):
+        (tmp_path / name).write_text(body)
+        run("add", name)
+        run("commit", "-q", "-m", f"c{i}")
+
+
+def test_range_reads_the_diff_itself(tmp_path, monkeypatch):
+    """--range needs no pipe, so it cannot pass vacuously. MUTATION: ignore --range and read stdin."""
+    import io
+    _repo(tmp_path, ("a.py", "x = 1\n"), ("b.py", "import subprocess\n"), ("c.py", "y = 2\n"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert gate.main(["--range", "HEAD~2..HEAD~1"]) == 1        # adds subprocess
+    assert gate.main(["--range", "HEAD~1..HEAD"]) == 0          # adds nothing that triggers
+    assert gate.main(["--range", "HEAD..HEAD"]) == 0            # nothing to push
+
+
+def test_a_range_that_looks_like_an_option_is_refused(tmp_path, monkeypatch):
+    _repo(tmp_path, ("a.py", "x = 1\n"))
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "written-by-git"
+    assert gate.main(["--range", f"--output={target}"]) == 2
+    assert not target.exists()                      # git was never handed the option

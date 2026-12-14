@@ -537,3 +537,72 @@ class TestSkillFreshnessAdviceClosure:
         monkeypatch.setattr(sys, "prefix", str(prefix))
         result = _check_skill_freshness()
         assert result.ok and not result.fix and "installed with uv" in result.detail, result
+
+
+class TestRunningCheckoutAdviceClosure:
+    """running_checkout (amd_0752, 2026-11-09): the checkout Trinity RUNS from, which skill_freshness
+    never read for a developer install, is behind origin/main. Its fix is `update --skill-dir <that
+    checkout>`, run here through the real CLI parser against real git. The git fixtures are
+    TestSkillFreshnessAdviceClosure's, borrowed rather than inherited so its tests do not run twice."""
+
+    _git = staticmethod(TestSkillFreshnessAdviceClosure._git)
+    _install = TestSkillFreshnessAdviceClosure._install
+    _stub_post_pull = staticmethod(TestSkillFreshnessAdviceClosure._stub_post_pull)
+
+    def _running(self, tmp_path, monkeypatch):
+        clones = self._install(tmp_path, monkeypatch, legacy_clone=False)
+        running = clones[0].parent.parent / "projects" / "trinity"     # a checkout outside ~/.trinity/code
+        running.parent.mkdir(parents=True)
+        self._git("clone", "-q", "--branch", "main", str(tmp_path / "origin.git"), str(running), cwd=tmp_path)
+        self._git("reset", "-q", "--hard", "HEAD~2", cwd=running)      # behind by the two fixes
+        import trinity_local.config as config_mod
+        monkeypatch.setattr(config_mod, "project_root", lambda: running)
+        return running
+
+    def test_update_pointed_at_the_running_checkout_clears_it(self, tmp_path, monkeypatch, capsys):
+        """MUTATION: point the fix at the default checkout instead and the warning stays."""
+        from trinity_local.health_checks import _check_running_checkout
+        running = self._running(tmp_path, monkeypatch)
+        before = _check_running_checkout()
+        assert not before.ok and "2 commit(s) behind" in before.detail and str(running) in before.detail, before
+        assert before.fix.startswith("trinity-local update --skill-dir"), before
+        self._stub_post_pull(monkeypatch)
+        assert _run_fix(before.fix) == 0
+        capsys.readouterr()
+        after = _check_running_checkout()
+        assert after.ok and "up to date" in after.detail, after
+
+    def test_the_git_call_cannot_fetch_or_prompt(self, tmp_path, monkeypatch):
+        """Security pass, 2026-11-23: in a partial clone `rev-list` can lazily fetch a missing object,
+        reaching the network with this process's credentials. MUTATION: drop the env and this reds."""
+        import subprocess
+
+        from trinity_local.health_checks import _check_running_checkout
+        self._running(tmp_path, monkeypatch)
+        seen = []
+        real = subprocess.run
+
+        def spy(cmd, *a, **k):
+            if list(cmd[:2]) == ["git", "rev-list"]:
+                seen.append(k.get("env") or {})
+            return real(cmd, *a, **k)
+        monkeypatch.setattr(subprocess, "run", spy)
+        assert not _check_running_checkout().ok          # it still reads the cached refs
+        assert seen and seen[0].get("GIT_NO_LAZY_FETCH") == "1" and seen[0].get("GIT_TERMINAL_PROMPT") == "0"
+
+    def test_a_linked_worktree_is_not_what_the_servers_run(self, tmp_path, monkeypatch):
+        """MUTATION: drop the worktree skip and a feature branch reads as a stale server."""
+        from trinity_local.health_checks import _check_running_checkout
+        running = self._running(tmp_path, monkeypatch)
+        wt = tmp_path / "wt"
+        self._git("worktree", "add", "-q", "-b", "feature", str(wt), cwd=running)
+        import trinity_local.config as config_mod
+        monkeypatch.setattr(config_mod, "project_root", lambda: wt)
+        result = _check_running_checkout()
+        assert result.ok and "linked worktree" in result.detail, result
+
+    def test_no_checkout_passes(self, tmp_path, monkeypatch):
+        from trinity_local.health_checks import _check_running_checkout
+        import trinity_local.config as config_mod
+        monkeypatch.setattr(config_mod, "project_root", lambda: tmp_path)
+        assert _check_running_checkout().ok

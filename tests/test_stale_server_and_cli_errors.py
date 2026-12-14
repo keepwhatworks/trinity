@@ -39,6 +39,38 @@ def test_a_module_deleted_after_start_says_reconnect(monkeypatch, exc):
     assert "Reconnect it" in text and "dispatch_health" in text, text
 
 
+def _succeed(monkeypatch, started_at: float, startup_modules=None) -> list:
+    """A call whose dispatch succeeds, on a server that started at `started_at`, with a fresh cache."""
+    async def ok(name, arguments):
+        return [{"type": "text", "text": json.dumps({"ok": True})}]
+    monkeypatch.setattr(mcp_server, "_dispatch_tool", ok)
+    monkeypatch.setattr(mcp_server, "_STARTED_AT", started_at)
+    monkeypatch.setattr(mcp_server, "_stale_cache", [0.0, None])
+    if startup_modules is not None:
+        monkeypatch.setattr(mcp_server, "_STARTUP_MODULES", startup_modules)
+    return asyncio.run(mcp_server.handle_call_tool("verify", {}))
+
+
+def test_old_code_that_still_runs_says_reconnect_after_its_result(monkeypatch):
+    """2026-10-26 to 2026-11-08: servers ran a 2026-10-22 checkout, answered every verify normally,
+    and recorded 11 of 3,075 runs; nothing told the calling agents (amd_0752). The result itself is
+    left as it was and the notice follows it. MUTATION: drop the append, or the mtime comparison, and
+    this reds."""
+    result = _succeed(monkeypatch, started_at=0.0)        # every file is newer than this start
+    assert json.loads(result[0]["text"]) == {"ok": True}
+    assert len(result) == 2 and "Reconnect it" in result[1]["text"], result
+
+
+def test_a_module_added_since_start_says_reconnect(monkeypatch):
+    result = _succeed(monkeypatch, started_at=4e9, startup_modules=frozenset({"trinity_local"}))
+    assert len(result) == 2 and "Reconnect it" in result[1]["text"], result
+
+
+def test_a_current_server_adds_nothing(monkeypatch):
+    result = _succeed(monkeypatch, started_at=4e9)        # nothing on disk is newer than this start
+    assert result == [{"type": "text", "text": json.dumps({"ok": True})}]
+
+
 def test_a_module_rewritten_after_start_says_reconnect(monkeypatch):
     exc = ImportError("cannot import name 'gone' from 'trinity_local.council_schema'",
                       name="trinity_local.council_schema")

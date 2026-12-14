@@ -583,8 +583,14 @@ def dispatched_model(config: ProviderConfig) -> str | None:
 # *executed*: without these, `claude -p <item>` inherits the user's full
 # ~/.claude.json (6 MCP hosts + tools) and an agentic eval prompt ("look at the
 # live app and trace…") makes the model try to USE the browser and hang (#270).
+# No settings sources either: measured 2026-10-31 (council_87d1359eee8105aa
+# asked), these flags without `--setting-sources ""` still put the user's
+# global ~/.claude/CLAUDE.md in the context of a run from an empty dir; with
+# it, nothing. A cwd with project auto-memory still attaches its MEMORY.md
+# index, so a caller that needs a sealed context also runs from an empty cwd.
 _CLEAN_COMPLETION_FLAGS = {
     "claude": ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+               "--setting-sources", "",
                "--disallowedTools", "*"],
     # codex: NON-INTERACTIVE IS NOT NON-AGENTIC (incident 2026-07-13): an eval
     # dispatch with cwd inside a git repo let `codex exec` under a configured
@@ -1078,6 +1084,10 @@ def describe_provider_failure(
 
     if "usage limit" in low or "rate limit" in low or "quota" in low or "out of credits" in low:
         m = re.search(r"try again (?:at|on|after)\s+([^.\n]+)", text, re.IGNORECASE)
+        # agy states a duration, not a clock time (captured 2026-11-11): "Individual quota
+        # reached. ... Resets in 45h2m39s."
+        m = m or re.search(r"resets? (in\s+\d+h(?:\d+m)?(?:\d+s)?|in\s+\d+m(?:\d+s)?|in\s+\d+s)",
+                           text, re.IGNORECASE)
         when = f" — resets {m.group(1).strip()}" if m else ""
         return f"{label}usage limit reached{when}".strip()
     if any(k in low for k in ("not logged in", "unauthorized", "not authenticated",

@@ -48,7 +48,7 @@ def test_a_concern_is_recorded_with_what_was_reviewed(tmp_path, monkeypatch):
 
     (row,) = [json.loads(l) for l in (home / "verify_concerns.jsonl").read_text().splitlines()]
     assert row["concerns"] == [{"lab": "openai", "provider": "codex", "model": "codex-m", "criterion": "j_sum",
-                                "why": "add now subtracts"}]
+                                "why": "add now subtracts", "where": None}]
     head = _git(r, "rev-parse", "HEAD").strip()
     assert (row["diff"], row["base"], row["repo"]) == (diff, head, str(r.resolve()))
     # a replay gives its readers exactly what these readers saw, and knows whose work they read

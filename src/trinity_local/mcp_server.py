@@ -583,17 +583,54 @@ async def handle_call_tool(name: str, arguments: dict | None) -> list[Any]:
     errors = [r for r in result if isinstance(r, ErrorData)]
     if errors:
         raise ToolError(errors[0])
-    return result
+    # A second text block, after the result: the first (which callers parse) is never touched.
+    notice = _running_stale_notice()
+    return [*result, {"type": "text", "text": notice}] if notice else result
 
 
 _PKG_DIR = Path(__file__).resolve().parent
 _STARTED_AT = time.time()
+
+
+def _module_names() -> frozenset[str]:
+    return frozenset(
+        ".".join(("trinity_local",) + f.relative_to(_PKG_DIR).with_suffix("").parts).removesuffix(".__init__")
+        for f in _PKG_DIR.rglob("*.py"))
+
+
 # The Trinity modules on disk when this server started, so a later failure can tell "an update
 # deleted it" from "it never existed" (a bug reconnecting would not fix).
-_STARTUP_MODULES = frozenset(
-    ".".join(("trinity_local",) + f.relative_to(_PKG_DIR).with_suffix("").parts).removesuffix(".__init__")
-    for f in _PKG_DIR.rglob("*.py"))
+_STARTUP_MODULES = _module_names()
 _TRINITY_MODULE = re.compile(r"trinity_local(\.\w+)+")
+_STALE_EVERY_S = 30.0
+_stale_cache: list = [0.0, None]          # [checked at, notice]
+
+
+def _running_stale_notice() -> str | None:
+    """A reconnect notice when this server's own code changed on disk after it started, else None.
+
+    _stale_server_message only speaks when old code FAILS an import. Old code that still runs fails
+    silently: from 2026-10-26 to 2026-11-08 the founder's servers served a 2026-10-22 checkout, so their
+    verify calls answered normally while the concern ledger kept 11 of 3,075 reader-voted runs, and no
+    calling agent was told (amd_0752). Checked at most every 30 seconds by stat-ing the package's
+    modules; never raises.
+    """
+    now = time.time()
+    if now - _stale_cache[0] < _STALE_EVERY_S:
+        return _stale_cache[1]
+    notice = None
+    try:
+        newest = max((f.stat().st_mtime for f in _PKG_DIR.rglob("*.py")), default=0.0)
+        if newest > _STARTED_AT or _module_names() != _STARTUP_MODULES:
+            started = time.strftime("%Y-%m-%d %H:%M", time.localtime(_STARTED_AT))
+            notice = (f"Note: this Trinity MCP server started at {started} and its code on disk has changed "
+                      "since, so it still runs the old code and this result may lack newer behaviour. "
+                      "Reconnect it: in Claude Code run /mcp and reconnect trinity-local; in other agents, "
+                      "restart them.")
+    except OSError:
+        notice = None
+    _stale_cache[:] = [now, notice]
+    return notice
 
 
 def _changed_since_start(module: str) -> bool:

@@ -27,6 +27,36 @@ class TestParseIdentity:
         ("gpt-5.4-mini", "low", ("openai", "mini", "5.4", "low")),
         ("Gemini 3.1 Pro (high)", None, ("google", "pro", "3.1", "high")),  # effort baked in
         ("Gemini 3.1 Pro", "high", ("google", "pro", "3.1", "high")),        # effort explicit
+        # 2026-11-17: astra is a named variant like sol and luna, and Gemini 4's named lanes
+        # (argon, hydrogen) are distinct models with a single-int version and the effort as
+        # the SKU's last segment. Before this all Gemini 4 rows read google · pro · ? · ?.
+        ("gpt-6.2-astra", "xhigh", ("openai", "flagship-astra", "6.2", "xhigh")),
+        ("gpt-6-astra", None, ("openai", "flagship-astra", "6", UNKNOWN)),
+        ("gemini-4-argon-high", None, ("google", "argon", "4", "high")),
+        ("gemini-4-hydrogen-xhigh", None, ("google", "hydrogen", "4", "xhigh")),
+        ("gemini-3.8-flash-high", None, ("google", "flash", "3.8", "high")),
+        ("gemini-3.1-pro-preview", None, ("google", "pro", "3.1", UNKNOWN)),
+        ("gemini-4-argon-high", "medium", ("google", "argon", "4", "medium")),   # explicit wins
+        # An explicit value that is not an effort level counts as absent, as the baked "(high)"
+        # form always has: for agy the SKU suffix IS the level that ran (Codex's verify read,
+        # 2026-11-17, asked which way this goes).
+        ("gemini-3.8-flash-high", "auto", ("google", "flash", "3.8", "high")),
+        # The new rules give nothing to an id outside a known family: the laned single-int version
+        # is for Gemini and GPT ids, the effort suffix for Gemini ids (Codex's verify reads).
+        ("garbage-4-weird", None, (UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN)),
+        ("garbage-4-high", None, (UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN)),
+        ("widget-pro-xhigh", None, (UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN)),
+        ("gpt-5.6-sol-high", None, ("openai", "flagship-sol", "5.6", UNKNOWN)),   # not an agy SKU
+        # The new lane, version and effort rules are anchored at the start of the id, so a
+        # look-alike with a prefix keeps the old flash/pro fallback, no version and no effort.
+        # astra follows the existing sol/luna variant rule, which matches anywhere.
+        # agy's display form (stored verbatim by ingest) and its slug are one model, one cell.
+        ("Gemini 4 Argon (High)", None, ("google", "argon", "4", "high")),
+        ("Gemini 4 Hydrogen (XHigh)", None, ("google", "hydrogen", "4", "xhigh")),
+        ("Gemini 4", None, ("google", "pro", UNKNOWN, UNKNOWN)),
+        ("widget-gemini-4-weird", None, ("google", "pro", UNKNOWN, UNKNOWN)),
+        ("x-gemini-4-argon-high", None, ("google", "pro", UNKNOWN, UNKNOWN)),
+        ("x-gpt-6-astra", None, ("openai", "flagship-astra", UNKNOWN, UNKNOWN)),
         ("qwen3.6:35b-a3b", None, ("local", "qwen3.6", "3.6", UNKNOWN)),
         ("something-weird", None, (UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN)),
     ])

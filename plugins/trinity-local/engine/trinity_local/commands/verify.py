@@ -165,6 +165,10 @@ def render_card(out: dict) -> str:
     lines.append(f"  panel: {len(voted)} of {len(reads)} reviewers voted"
                  + (f"  ({len(lost)} lost: " + ", ".join(
                      f"{r.get('provider')} {r.get('error')}" for r in lost) + ")" if lost else ""))
+    for r in reads:
+        if r.get("fallback_from"):
+            lines.append(f"  {r.get('provider')} read on {r.get('model')} after a usage limit on "
+                         f"{r.get('fallback_from')}")
     if panel.get("partial"):
         lines.append(f"  the readers saw only part of the diff: {panel['partial']}")
 
@@ -191,6 +195,9 @@ def render_card(out: dict) -> str:
         for r in doubters:
             why = (r.get("why") or "").strip()
             lab = r.get("lab") or r.get("provider")
+            loc = (r.get("where") or {}).get(cid)
+            if loc:
+                lab = f"{lab} at {loc}"
             if why:
                 lines.append(f"    - {lab}: {why}")
             else:

@@ -13,9 +13,10 @@ WHY IT IS SHAPED THIS WAY
 The founder bent commitment #1 on 2026-08-10 for this loop. Three measured
 constraints shape what may be built with that grant:
 
-  a loop without a verifier is HARMFUL, not neutral. CoEvoSkills measures
-  auto-revision without one at 41.1% against 53.5% for human-curated skills.
-  The entire gain in these systems is the verifier.
+  a loop without a verifier is expected to make curated skills worse.
+  CoEvoSkills drops from 71.1% to 41.1% without its verifier, below the 53.5%
+  of human-curated skills and above the 30.6% of none. That is one single-run
+  ablation on another harness: a direction, not a number that transfers here.
 
   we do not have a quality verifier. Compression reaches 6% of a 20% step
   floor; an LLM judge floor-failed at 60% against 0.70 with ensembles worse at

@@ -11,11 +11,17 @@ verify's STOP (which stays "a relevant test is red"):
 
 Any concern blocks the push until the change fixes it or the commit message answers it with a reason.
 
-    git diff origin/main...HEAD | python scripts/security_gate.py      # exit 1: the pass is required
+    python scripts/security_gate.py --range origin/main...HEAD        # exit 1: the pass is required
+    git diff origin/main...HEAD | python scripts/security_gate.py      # the same, from a pipe
+
+An empty diff on stdin exits 2: it checked nothing. Run with no pipe, the gate read an empty stdin
+and passed every push of 2026-11-09..23 without looking at them, including two that needed the pass
+(81507c1b, 75d67616); with stdin left open it waited a day. --range reads no stdin at all.
 """
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 
 TRIGGERS = {
@@ -61,8 +67,27 @@ def triggers(diff: str) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in hits.items()}
 
 
-def main() -> int:
-    hits = triggers(sys.stdin.read())
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--range"] and len(argv) == 2 and not argv[1].startswith("-"):
+        r = subprocess.run(["git", "diff", argv[1]], capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"security gate: git diff {argv[1]} failed: {r.stderr.strip()[:200]}")
+            return 2
+        diff = r.stdout
+        if not diff.strip():
+            print(f"security pass: not required ({argv[1]} has no changes)")
+            return 0
+    elif not argv:
+        diff = sys.stdin.read()
+        if not diff.strip():
+            print("security gate: no diff on stdin, so nothing was checked. "
+                  "Run: python scripts/security_gate.py --range origin/main...HEAD")
+            return 2
+    else:
+        print("usage: security_gate.py [--range A...B]   (or pipe a diff on stdin)")
+        return 2
+    hits = triggers(diff)
     if not hits:
         print("security pass: not required (no trigger on an added line of non-test code)")
         return 0
