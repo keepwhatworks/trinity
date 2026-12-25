@@ -902,12 +902,19 @@ CODEX_OFF_FEATURES = (
     "apps", "plugins", "remote_plugin", "plugin_sharing", "browser_use", "browser_use_external",
     "browser_use_full_cdp_access", "in_app_browser", "computer_use", "in_app_local_automation",
     "image_generation", "goals", "multi_agent", "hooks", "skill_mcp_dependency_install", "tool_suggest",
-    "mentions_v2", "code_mode_host",
+    "mentions_v2", "code_mode",
 )
+# code_mode_host is NOT on that list. It was (codex-cli 0.155.1), but from codex-cli 0.177.3 every
+# shell and exec call routes through the code-mode host: with it off, each command a member ran failed closed
+# ("code-mode host is disabled"), so council members and build-mode seats answered without reading the repo
+# while their argv still looked right (found 2026-12-14: two Codex patches guessed at files that did not
+# exist). Probed on 0.177.3 under --sandbox read-only with it on: reads work; a write inside the
+# cwd and one outside it were both denied, and the escalation requests rejected. `code_mode` itself (model code
+# run in the host) stays off. Readers lose the host with the rest of their tools.
 # A reader answers from what is in its prompt: no shell (0 of 1,646 verify sessions on disk made a tool
 # call, council_418bd4763624dcbf), matching the tool-free Claude reader. apply_patch stays listed: under
 # --sandbox read-only it wrote nothing inside or outside the cwd (probed).
-CODEX_TOOL_FREE_FEATURES = ("shell_tool", "unified_exec", "view_image")
+CODEX_TOOL_FREE_FEATURES = ("shell_tool", "unified_exec", "view_image", "code_mode_host")
 
 
 def codex_containment_args(*, tool_free: bool) -> list[str]:

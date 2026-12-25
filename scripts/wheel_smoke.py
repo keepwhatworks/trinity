@@ -101,6 +101,12 @@ class Smoke:
                     "TRINITY_HOME": str(home / ".trinity"), "TRINITY_AUTOSCAN_DISABLED": "1",
                     "LANG": "en_US.UTF-8"}
         self.results: list[tuple[bool, str, str]] = []
+        # Trinity looks in /opt/homebrew/bin whatever PATH says, but in its own bin first: these keep the
+        # real CLIs of this machine out of the run, and make it the same run on a machine without them.
+        for name in ("claude", "codex", "agy"):
+            fake = venv / "bin" / name
+            fake.write_text("#!/bin/sh\necho 'not signed in (wheel smoke)' >&2\nexit 1\n")
+            fake.chmod(0o755)
 
     def run(self, argv: list[str], *, expect: int = 0, timeout: int = 180, stdin: str = ""):
         r = subprocess.run(argv, cwd=self.home, env=self.env, capture_output=True, text=True,
