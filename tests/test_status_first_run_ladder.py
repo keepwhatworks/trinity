@@ -36,14 +36,13 @@ def _fresh_health(signed_in=("claude", "codex")):
         _Check("prompts_seeded", True, "trinity-local import-export <p>", "no transcripts seeded yet"),
         _Check("lens_built", True, "trinity-local lens", "lens not built yet"),
         _Check("core_distilled", True, "trinity-local lens", "core.md not distilled yet"),
-        _Check("lens_freshness", True, "trinity-local lens --deep", "lens vocab + topics not built yet"),
-        _Check("embedding_backend", True, "download-embedder", "embedder can't produce vectors"),  # NOT cold-start (#273)
         _Check("retired_dirs_reclaimable", True, "rm -rf …", "reclaimable: cache/"),  # NOT cold-start
     ])
 
 
 class TestTheRung:
-    def test_no_history_points_at_a_council(self):
+    def test_no_history_points_at_a_council(self, monkeypatch):
+        monkeypatch.setattr(status_cmd, "_has_skill", lambda: True)
         rung = status_cmd._first_run_rung(_fresh_health(), council_count=0, total_transcripts=0)
         assert rung is not None
         assert 'trinity-local plan "' in rung["fix"] and "/trinity" in rung["fix"], (
@@ -64,7 +63,16 @@ class TestTheRung:
         for ready in ((), ("claude",)):
             rung = status_cmd._first_run_rung(_fresh_health(ready), council_count=0, total_transcripts=0)
             assert rung["fix"].startswith("trinity-local install --check"), rung
-            assert f"{len(ready)} " in rung["detail"]
+            assert ("one voice" if ready else "None of") in rung["detail"]
+
+    def test_a_lab_that_is_turned_off_is_not_called_signed_out(self):
+        health = _fresh_health(("claude",))
+        for detail in ("codex is turned off in config.json", "codex is not in config.json"):     # enabling these gets no second voice
+            health.checks[1] = _Check("provider_off:codex", True, "", detail)
+            assert status_cmd._first_run_rung(health, 0, 0)["fix"].startswith("trinity-local install --check")
+        health.checks[1] = _Check("provider_off:codex", True, "", "codex is turned off in config.json; it is installed and signed in")
+        rung = status_cmd._first_run_rung(health, council_count=0, total_transcripts=0)
+        assert rung["fix"] == "trinity-local config --set providers.codex.enabled=true" and "leaves out codex" in rung["detail"]
 
     def test_one_council_ends_the_first_run(self):
         assert status_cmd._first_run_rung(_fresh_health(), council_count=1, total_transcripts=0) is None
@@ -96,10 +104,9 @@ class TestTheScreen:
     def test_fresh_screen_has_exactly_one_rung_and_no_cold_start_noise(self):
         out = self._render(_fresh_health(), 0, 0)
         assert out.count("▶ First run") == 1
-        for noise in ("lens not built yet", "core.md not distilled", "no transcripts seeded", "vocab + topics"):
+        for noise in ("lens not built yet", "core.md not distilled", "no transcripts seeded"):
             assert noise not in out, f"cold-start check leaked past the rung: {noise!r}"
         assert "reclaimable" in out, "unrelated soft checks must still print on a fresh install"
-        assert "embedder" in out, "the TF-IDF degradation must never go silent, even on a fresh home (#273)"
 
     def test_used_install_never_sees_the_rung(self):
         out = self._render(_fresh_health(), 3, 0)

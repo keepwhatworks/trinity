@@ -13,16 +13,19 @@ test criterion that was green on the change.
                behaviour without it
     vacuous    still green without the change: green whether or not the change
                exists, so its green says nothing about this change
+    not_loaded still green with the changed files removed too: it never used the changed code in this
+               tree (it tests something else, or it loads an installed copy)
     not_reproduced  the scratch copy did not reproduce the green (the control run), so
                the revert cannot be read; the test keeps its declared relevance
     timeout    a run in the copy timed out; the test keeps its declared relevance
 
-A green blocking test counts toward relevance unless it is vacuous. Red tests are
-not touched: a red blocking test is a STOP whatever its relevance. When nothing
-can be measured (no source change, a diff that does not reverse-apply, every
-test not reproduced or timed out) relevance stays declared and the reason is reported.
+A green blocking test makes the kernel relevant only when it was seen to depend on the change
+(detects, no_load). Red tests are not touched: a red blocking test is a STOP whatever its relevance.
+When nothing can be measured (no source change, a diff that does not reverse-apply, every
+test not reproduced or timed out) relevance stays declared, the reason is reported, and the
+tests are listed as unverified.
 
-WHAT THIS IS NOT. A risk score. Its hunk-level sibling (internal/experiments/untested_hunks.py) was killed
+WHAT THIS IS NOT. A risk score. Its hunk-level sibling was killed
 as a predictor of later fixes (hq_123: lift 0.81). This only makes the kernel's
 own claim, "a relevant test is green", true by measurement instead of by
 declaration. Measured before building (2026-10-09, four landed commits here):
@@ -41,7 +44,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .scratch import _TEST_PATH, _apply, _rebase, _run, link_env_dirs, scratch_copy, tree_spellings
+from .scratch import _TEST_PATH, Copy, _apply, _rebase, _run, tree_spellings, without_git_env
 
 FLAG = "TRINITY_VERIFY_DIFFERENTIAL"       # "0" turns it off; on by default
 _STATUS = {"green": "vacuous", "failed": "detects", "invalid": "no_load", "timeout": "timeout"}
@@ -91,19 +94,19 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
         return dict(base, reason="no green test criterion to check")
     patch_text, n_files = source_patch(diff)
     if not n_files:
-        return dict(base, reason="the change touches only test files")
+        return dict(base, reason="the change touches only test files" if re.search(r"(?m)^diff --git ", diff) else
+                    "the diff has no `diff --git` headers, so its source cannot be told from its tests")
     spellings = tree_spellings(cwd)
     cwd = Path(cwd).resolve()
     with tempfile.TemporaryDirectory(prefix="trinity-differential-") as tmp:
         work = Path(tmp) / "tree"
-        scratch_copy(cwd, work)
-        link_env_dirs(cwd, work)
+        copy = Copy(cwd, work)
 
         def rebase(value: str) -> str:
             for sp in spellings:
                 value = _rebase(value, sp, str(work))
             return value
-        env2 = {k: rebase(v) for k, v in (env or os.environ).items()}
+        env2 = {k: rebase(v) for k, v in without_git_env(env or os.environ).items()}
         env2["PYTHONDONTWRITEBYTECODE"] = "1"      # a stale .pyc would hide the revert
         status: dict[str, str] = {}
         live = []
@@ -120,7 +123,9 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
                         seconds=round(time.time() - t0, 1))
         p = Path(tmp) / "source.patch"
         p.write_text(patch_text)
-        if not _apply(p, work, reverse=True):
+        # Between the passes, not between the tests: a later test may need what an earlier one built.
+        copy.restore()
+        if not copy.save(lambda: _apply(p, work, reverse=True)):
             return dict(base, reason="the change's source does not reverse-apply to this tree",
                         status=status, seconds=round(time.time() - t0, 1))
         for cid, c in live:
@@ -132,6 +137,7 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
         # that loads them from the copy must go red; one still green never loaded them.
         suspects = [(cid, c) for cid, c in live if status[cid] == "vacuous"]
         if suspects:
+            copy.restore()
             for rel in _changed_paths(patch_text):
                 # Code only: removing a changed config or data file could fail the test for an
                 # unrelated reason and leave a false "vacuous" standing (Codex's verify read).
@@ -141,15 +147,16 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
                 if target.is_file() or target.is_symlink():
                     target.unlink()
             for cid, c in suspects:
-                if _run([c], work, env2, timeout) == "green":
-                    status[cid] = "not_loaded"
+                without = _run([c], work, env2, timeout)
+                if without in ("green", "timeout"):        # a control that timed out controls nothing
+                    status[cid] = "not_loaded" if without == "green" else "timeout"
     measured = any(s in _MEASURED for s in status.values())
     return {"ran": measured, "basis": "measured" if measured else "declared",
             "status": status, "source_files": n_files, "seconds": round(time.time() - t0, 1),
             **({} if measured else {"reason": _why_unmeasured(status)})}
 
 
-_MEASURED = ("detects", "no_load", "vacuous")
+_MEASURED = ("detects", "no_load", "vacuous", "not_loaded")
 
 
 _CODE_SUFFIXES = {".py", ".pyx", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rb", ".go",
@@ -171,22 +178,20 @@ def _changed_paths(patch_text: str) -> list[str]:
 def _why_unmeasured(status: dict[str, str]) -> str:
     n_rep = sum(s == "not_reproduced" for s in status.values())
     n_out = sum(s == "timeout" for s in status.values())
-    n_nl = sum(s == "not_loaded" for s in status.values())
     # The copy carries what git carries (scratch.py): a test that needs an ignored file (a local
     # fixture, a built extension, .env) is green in the tree and red in the copy. Say so, since
     # the fix is the user's: track the file or build it in the test command.
     parts = ([f"{n_rep} not reproduced in the scratch copy, which carries only what git carries "
               "(a test that needs an ignored file cannot be measured)"] if n_rep else []) + \
-            ([f"{n_out} timed out"] if n_out else []) + \
-            ([f"{n_nl} load the code from outside the tree (an editable install?), so no revert "
-              "can reach them"] if n_nl else [])
+            ([f"{n_out} timed out"] if n_out else [])
     return "no green test could be measured: " + (", ".join(parts) or "none ran")
 
 
 def relevance(runs: list[dict], blocking: set[str], measured: dict | None) -> bool | None:
     """Kernel relevance from the measurement, or None to keep the declared value.
-    Relevant when a blocking test is red (STOP stands) or a green blocking test is not
-    vacuous."""
+    Relevant when a blocking test is red (STOP stands) or a green blocking test was seen to depend on the
+    change. Not relevant when one was seen NOT to and none was: a test green with the changed files gone kept its
+    declared relevance, and counted (release sweep, 2026-12-26)."""
     if not measured or not measured.get("ran"):
         return None
     status = measured.get("status") or {}
@@ -197,4 +202,6 @@ def relevance(runs: list[dict], blocking: set[str], measured: dict | None) -> bo
         return None
     if any(r["green"] is False for r in runs if r["id"] in blocking):
         return True
-    return any(status.get(i) != "vacuous" for i in ids)
+    if any(status.get(i) in ("detects", "no_load") for i in ids):
+        return True
+    return False if any(status.get(i) in ("vacuous", "not_loaded") for i in ids) else None

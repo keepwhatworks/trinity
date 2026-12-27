@@ -121,30 +121,11 @@ def _scan_cta_verbs() -> list[tuple[str, str, int]]:
 # human review rather than by this file. A CTA a user copies out of the README
 # dead-ends exactly as hard as one copied out of an error message.
 #
-# Scope mirrors `test_retired_names_registry`'s rule rather than inventing a
-# second one: docs that DECLARE `class: live` in their frontmatter, plus the
-# four instructional files that carry no frontmatter at all. Historical- and
-# aspirational-class docs are excluded there for the same reason they are here
-# — they narrate retirements and forecast unbuilt verbs in present tense, and
-# that is correct for them.
-_UNFRONTMATTERED = ("README.md", "CLAUDE.md", "AGENTS.md")
-# `class: live` but exempt, each for a stated reason:
-_LIVE_BUT_EXEMPT = {
-    # Timestamped release notes: an entry naming a verb that was current at
-    # THAT entry's release date is correct, not drift (principle #8).
-    "CHANGELOG.md",
-}
-
-
+# CHANGELOG.md is left out: an entry naming a verb that was current at that release is correct.
 def _instructional_docs() -> list[Path]:
-    out = [REPO / n for n in _UNFRONTMATTERED]
-    out += sorted((REPO / ".claude" / "skills").rglob("SKILL.md"))
-    for path in sorted((REPO / "docs").glob("*.md")):
-        if path.name in _LIVE_BUT_EXEMPT:
-            continue
-        if "class: live" in path.read_text(errors="replace")[:400]:
-            out.append(path)
-    return [p for p in out if p.exists()]
+    private = [p for p in (REPO / "AGENTS.md", *sorted((REPO / ".claude" / "skills").rglob("SKILL.md"))) if p.exists()]
+    return [REPO / "README.md", REPO / "CONTRIBUTING.md", *sorted((REPO / "docs").glob("*.md")),
+            *sorted((REPO / "skills").rglob("SKILL.md")), *private]     # the public export drops AGENTS.md and .claude/
 
 
 def _scan_doc_cta_verbs() -> list[tuple[str, str, int]]:
@@ -166,18 +147,15 @@ def _scan_doc_cta_verbs() -> list[tuple[str, str, int]]:
 
 def test_every_doc_cta_resolves_to_a_real_subcommand():
     """A `trinity-local <verb>` a reader is told to run in the README, CLAUDE.md,
-    a skill file, or a live-class doc must be a verb the parser accepts.
+    a skill file or docs/ must be a verb the parser accepts.
 
-    Mutation: restore any of the three CTAs this guard was written against
-    (`trinity-local consolidate` in docs/three-tier-architecture.md, the
-    un-struck `pairs-export` in docs/spec-v1.md, or the removed router's README
-    steps) and this REDs on that file and line.
+    Mutation: tell a reader to run `trinity-local consolidate` in any of them and this REDs on that file and line.
     """
     valid = _live_subcommands()
     docs = _instructional_docs()
     # (A) the scan reaches real files and finds real CTAs — a guard over an
     # empty file set passes vacuously, which is this repo's signature failure.
-    assert len(docs) >= 10, f"doc scan collapsed to {len(docs)} file(s): {docs}"
+    assert len(docs) >= (10 if (REPO / "internal").is_dir() else 5), f"doc scan collapsed to {len(docs)} file(s): {docs}"
     ctas = _scan_doc_cta_verbs()
     assert len(ctas) >= 20, (
         f"found only {len(ctas)} backtick-wrapped CTAs across {len(docs)} docs — "
@@ -200,9 +178,8 @@ def test_no_engine_string_names_a_retired_verb_backticked_or_not():
     months. A registered retired CLI name after `trinity-local ` is dead advice in
     any form; matching only registered names keeps prose like "trinity-local from"
     out of it."""
-    from trinity_local.retired_names import all_names, get
+    from trinity_local.retired_names import RETIRED_VERBS as retired
 
-    retired = {n.removeprefix("trinity-local ") for n in all_names() if get(n).kind == "cli"}
     assert "consolidate" in retired and "doctor" in retired, sorted(retired)
     pattern = re.compile(r"trinity-local[ \t]+(" + "|".join(map(re.escape, sorted(retired))) + r")\b(?!-)")
     hits = []

@@ -22,8 +22,8 @@ def _argv(monkeypatch, *, clean, args=None):
 
     seen: list[list[str]] = []
 
-    def fake(self, command, cwd, *, timeout=None):
-        seen.append(list(command))
+    def fake(self, command, cwd, *, timeout=None, prompt=""):
+        seen.append([*command, prompt])
         return ProviderResult(provider="codex", stdout="ok", stderr="", returncode=0)
 
     monkeypatch.setattr(BaseProvider, "_run_command", fake)
@@ -49,7 +49,7 @@ def test_every_codex_dispatch_drops_user_config_rules_and_acting_features(patch_
     assert set(CODEX_OFF_FEATURES) <= _features_off(argv)
     assert 'web_search="disabled"' in argv and 'shell_environment_policy.inherit="core"' in argv
     assert argv[argv.index("--sandbox") + 1] == "read-only"
-    assert argv[-1] == "a prompt", "the prompt stays last"
+    assert argv[-2:] == ["-", "a prompt"], "Codex reads the prompt from stdin"
 
 
 def test_only_readers_lose_the_shell(patch_trinity_home, monkeypatch):
@@ -61,7 +61,7 @@ def test_only_readers_lose_the_shell(patch_trinity_home, monkeypatch):
 
 def test_members_keep_the_code_mode_host_that_carries_their_shell(patch_trinity_home, monkeypatch):
     # codex-cli 0.177.3 routes every shell call through the code-mode host; turning it off for members made
-    # each command fail closed while the set check above still passed. Readers
+    # each command fail closed while the set check above still passed (hq_149's pilot, amd_0849). Readers
     # lose it with their other tools; code_mode itself (model code run in the host) stays off for everyone.
     member = _features_off(_argv(monkeypatch, clean=False))
     reader = _features_off(_argv(monkeypatch, clean=True))
@@ -154,7 +154,7 @@ def test_live_the_shipped_argv_leaves_no_acting_tool(tmp_path):
 def test_live_a_member_can_read_its_cwd_and_write_nothing(tmp_path):
     """The other half, which argv checks cannot see: a member must actually be able to read the repo. On
     codex-cli 0.177.3 turning code_mode_host off made every command fail closed while the argv still read
-    as 'members keep the shell' (2026-12-14). Read-only must still hold."""
+    as 'members keep the shell' (hq_149's pilot, 2026-12-14). Read-only must still hold."""
     if not shutil.which("codex"):
         pytest.skip("codex CLI not installed")
     from trinity_local.config import load_config

@@ -35,11 +35,9 @@ state/
 .claude.json
 .playwright-mcp/
 *.png
-!docs/launchpad_example.png
 !docs/favicon.png
 !docs/og-card.png
 !docs/launch_assets/*.png
-!browser-extension/icons/*.png
 !internal/launch-copy/*.png
 mock_gen.py
 pylint_report.txt
@@ -47,15 +45,11 @@ pylint_report.txt
 # Personal-data guard (the 2026-05-31 corpus leak): never commit machine-mined
 # corpus briefs or raw ~/.trinity content. Enforcement is the docs/** PII grep in
 # tests/test_doc_count_consistency.py; these patterns are belt-and-suspenders.
-# Screenshots must be regenerated from a SYNTHETIC fixture, not ~/.trinity, so
-# the smoke/me-card PNG re-include exceptions were removed above.
 **/*corpus-gold*
 **/preference_acts*.jsonl
 conversations/
 
-# Node.js artifacts — optional browser-extension smoke-test deps
 node_modules/
-browser-extension/package-lock.json
 .agents/
 launch_councils/
 .antigravitycli/
@@ -65,9 +59,8 @@ launch_councils/
 # preference_acts*, *corpus-gold* — stays ignored above.
 
 # memory bake-off bulk artifacts (2026-08-01): derived caches + per-arm retrieval
-# dumps, ~235MB total, fully regenerable from prep_corpus.py + the arm scripts.
-# The verdict artifacts (FINDINGS.md, score_summary.json, score_posthoc.json)
-# and every .py instrument ARE committed.
+# dumps, ~235MB on the machine that ran it. The code and verdicts are archived
+# (internal/ARCHIVE.tsv).
 internal/experiments/memory_bakeoff/*.npy
 internal/experiments/memory_bakeoff/*.jsonl
 internal/experiments/memory_bakeoff/results/retrieval_*.jsonl

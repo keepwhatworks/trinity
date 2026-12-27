@@ -133,17 +133,6 @@ section + section { border-top: 1px solid var(--border); }
 .product-card h2 { font-family: var(--display); font-size: 34px; font-weight: 600; letter-spacing: -0.015em; margin-bottom: 14px; }
 .product-card .tagline { font-size: 16.5px; color: var(--text-secondary); margin-bottom: 20px; line-height: 1.6; }
 .product-card .install { background: var(--surface-muted); border: 1px solid var(--border); border-radius: 14px; font-family: var(--mono); font-size: 13px; color: var(--text-secondary); padding: 15px 18px; margin-bottom: 18px; overflow-x: auto; user-select: all; line-height: 1.5; }
-/* Product proof-shot — the launchpad, framed to match the card tokens (14px
-   radius, hairline border, soft shadow). Show-don't-tell on the conversion
-   surface; self-hosted PNG under docs/, so the no-CDN promise holds. */
-.product-card .product-shot { margin: 2px 0 22px; position: relative; }
-/* The asset is a FULL-PAGE launchpad capture (very tall) — crop to a hero band
-   (the "Run a council" top) so it reads as a clean product shot, not a long
-   thumbnail. object-position:top keeps the strongest region in frame. */
-.product-card .product-shot img { display: block; width: 100%; height: auto; max-height: 430px; object-fit: cover; object-position: top center; border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-soft); }
-/* Soft fade at the crop edge so the clip reads as intentional, not cut off. */
-.product-card .product-shot::after { content:""; position:absolute; left:1px; right:1px; top:1px; height:430px; border-radius:14px; pointer-events:none; background:linear-gradient(to bottom, transparent 78%, color-mix(in srgb, var(--surface) 88%, transparent)); }
-.product-card .product-shot figcaption { font-size: 13px; color: var(--text-muted); margin-top: 11px; line-height: 1.5; }
 .product-card .features { list-style: none; margin: 22px 0; display: grid; grid-template-columns: 1fr 1fr; gap: 13px 30px; }
 .product-card .features li { font-size: 14px; color: var(--text-secondary); padding-left: 22px; position: relative; line-height: 1.5; }
 .product-card .features li::before { content: "→"; position: absolute; left: 0; color: var(--accent); font-weight: 600; }

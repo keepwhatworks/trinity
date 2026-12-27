@@ -53,6 +53,16 @@ class TestRateLimitDetection:
         assert failure.kind != DispatchErrorKind.RATE_LIMITED
 
 
+    def test_a_file_the_member_read_is_not_a_usage_limit(self):
+        """Codex prints its session on stderr. A crash after reading code about rate limits parked the lab for 45
+        minutes. MUTATION: search the whole text again and this is RATE_LIMITED."""
+        session = "if hit_rate_limit(resp): backoff()  # rate limit, billing\n" + "reading a file\n" * 40
+        assert classify_dispatch_failure(provider="codex", returncode=1, stderr=session + "panic: index out of bounds").kind \
+            == DispatchErrorKind.UNKNOWN
+        assert classify_dispatch_failure(provider="codex", returncode=1, stderr=session + "You've hit your usage limit.\n\n").kind \
+            == DispatchErrorKind.RATE_LIMITED
+
+
 class TestBillingDetection:
     @pytest.mark.parametrize("stderr", [
         "Your credit balance is too low to access this feature.",

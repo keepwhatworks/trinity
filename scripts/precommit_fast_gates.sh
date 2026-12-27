@@ -5,7 +5,6 @@
 # The full suite stays the PUSH gate (exit-code discipline); this hook kills the
 # one incident class that slipped through THREE times the week of 2026-07-11:
 # byte-mirror drift — an edit landing on one copy of a mirrored file.
-#   * schemas/*.json            → skills/trinity/schemas/*.json   (2 incidents)
 #   * config.example.json       → src/trinity_local/data/config.example.json
 #     (1 incident — shipped red because the push chained ahead of the gate)
 # Canonical direction is left→right: the top-level file is the one you edit;
@@ -33,12 +32,6 @@ sync_pair() {
 
 # config.example mirror
 sync_pair config.example.json src/trinity_local/data/config.example.json
-
-# schemas mirror (every canonical schema file)
-for f in schemas/*.json; do
-  [ -e "$f" ] || continue
-  sync_pair "$f" "skills/trinity/schemas/$(basename "$f")"
-done
 
 if [ "$fixed" -eq 1 ]; then
   echo "pre-commit: mirror drift auto-fixed and re-staged (nothing to do manually)."

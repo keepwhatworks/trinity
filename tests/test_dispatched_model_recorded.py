@@ -149,7 +149,7 @@ class TestWhatTheCouncilActuallyRecords:
         assert unpinned_label is None
 
     def test_the_effort_tier_survives(self, monkeypatch):
-        """model_identity keys on model x size x EFFORT, and for agy the effort lives
+        """a record keeps the model, its size and its EFFORT, and for agy the effort lives
         inside the model string. Dropping it silently merges two cells."""
         monkeypatch.setattr(P, "read_agy_active_model_raw", lambda: "Gemini 3.7 Flash (Low)")
         # agy gained a --model flag on 2026-09-04 and Trinity pins it, so a config

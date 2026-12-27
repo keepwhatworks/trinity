@@ -62,17 +62,6 @@ class TestAntigravityParser:
         )
         assert parse_antigravity_session(p) is None
 
-    def test_iter_finds_transcripts(self, tmp_path):
-        from trinity_local.ingest import iter_antigravity_sessions
-
-        brain = tmp_path / "brain"
-        _write_transcript(brain, "c1", [
-            {"type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"}])
-        _write_transcript(brain, "c2", [
-            {"type": "USER_INPUT", "content": "<USER_REQUEST>bye</USER_REQUEST>"}])
-        sessions = list(iter_antigravity_sessions(root=brain))
-        assert {s.session_id for s in sessions} == {"c1", "c2"}
-
 
 class TestCouncilAndE2ENoiseFiltered:
     def test_council_dispatch_and_e2e_dropped_real_kept(self):
@@ -92,20 +81,3 @@ class TestCouncilAndE2ENoiseFiltered:
             assert _is_user_facing_prompt(SessionMessage(role="user", text=t)) is False, t
         for t in keep:
             assert _is_user_facing_prompt(SessionMessage(role="user", text=t)) is True, t
-
-
-class TestAntigravityInDefaultSources:
-    def test_antigravity_is_a_default_source(self):
-        from trinity_local.incremental_ingest import DEFAULT_SOURCES
-
-        assert "antigravity" in DEFAULT_SOURCES
-
-    def test_dispatch_wired(self):
-        from trinity_local.watch_runtime import _parse_source_path, _source_root
-
-        assert _source_root("antigravity").name == "brain"
-        # _parse_source_path routes antigravity to the parser (no raise).
-        import inspect
-
-        src = inspect.getsource(_parse_source_path)
-        assert "antigravity" in src and "parse_antigravity_session" in src

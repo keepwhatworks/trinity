@@ -22,9 +22,13 @@ verb strips the conflicting inline flag in the same write.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import tempfile
+from pathlib import Path
 
-from ..config import config_path, load_config, project_root, trinity_home
+from ..config import _reconcile_effort_arg, _reconcile_model_arg, config_path, load_config, project_root, trinity_command, trinity_home
+from .install import NotChanged, _change_user_file, _read_user_file
 
 # Top-level scalar keys a user may set. Anything else is refused rather than
 # written: a typo'd key in a JSON file is silently ignored by load_config, so
@@ -93,27 +97,6 @@ def _coerce(value: str, kind):
     return value
 
 
-def _strip_inline_model(args: list) -> list:
-    """Drop `--model X` / `--model=X` from an args list.
-
-    Mirrors `_reconcile_model_arg`'s parsing so the stripped shape is exactly
-    what that function would have lifted. Without this, writing `model` leaves
-    the old inline flag winning at dispatch.
-    """
-    out, i = [], 0
-    while i < len(args):
-        a = args[i]
-        if a == "--model" and i + 1 < len(args):
-            i += 2
-            continue
-        if isinstance(a, str) and a.startswith("--model="):
-            i += 1
-            continue
-        out.append(a)
-        i += 1
-    return out
-
-
 def _apply(raw: dict, assignment: str) -> str:
     if "=" not in assignment:
         raise ValueError(f"expected KEY=VALUE, got {assignment!r}")
@@ -126,6 +109,8 @@ def _apply(raw: dict, assignment: str) -> str:
             raise ValueError(
                 f"unknown setting {key!r} (known: {', '.join(sorted(_SCALAR_KEYS))}, "
                 "or providers.<name>.<field>)")
+        if key == "default_primary_provider" and value and value not in (have := raw.get("providers") or {}):
+            raise ValueError(f"no provider {value!r} in config (have: {', '.join(sorted(have)) or 'none'})")
         raw[key] = _coerce(value, _SCALAR_KEYS[key])
         return f"{key} = {raw[key]!r}"
 
@@ -141,15 +126,43 @@ def _apply(raw: dict, assignment: str) -> str:
                 "command and args stay hand-edited)")
         providers[name][field] = _coerce(value, _PROVIDER_KEYS[field])
         note = ""
-        if field == "model":
-            before = list(providers[name].get("args") or [])
-            after = _strip_inline_model(before)
-            if after != before:
-                providers[name]["args"] = after
-                note = "  (stripped the conflicting inline --model so dispatch matches what is recorded)"
+        # The parsing load_config uses, so a flag it would obey is a flag this takes out.
+        if field in ("model", "effort"):
+            entry = providers[name]
+            command, args = list(entry.get("command") or []), list(entry.get("args") or [])
+            if field == "model":
+                _, new_command, new_args = _reconcile_model_arg(command, args, None)
+            else:
+                (_, new_command), (_, new_args) = _reconcile_effort_arg(command, None), _reconcile_effort_arg(args, None)
+            if (new_command, new_args) != (command, args):
+                entry["command"], entry["args"] = new_command, new_args
+                note = f"  (stripped the conflicting inline {field} flag so dispatch matches what is recorded)"
         return f"providers.{name}.{field} = {providers[name][field]!r}{note}"
 
     raise ValueError(f"unrecognized key {key!r}")
+
+
+def change_settings(path: Path, assignments: list[str]) -> list[str]:
+    """Set each KEY=VALUE in the config at `path` and return the lines that say so. ValueError: nothing was changed."""
+    try:
+        before, text = _read_user_file(path)
+        raw = json.loads(text)
+    except (NotChanged, ValueError) as exc:
+        raise ValueError(f"{path} cannot be read ({exc}); `{trinity_command()} config --init` keeps it aside and starts again") from exc
+    applied = [f"set {_apply(raw, assignment)}" for assignment in assignments]
+    backup = path.with_suffix(".json.bak")
+    coming = None           # beside the backup until the change is made: a refused one must not cost the backup there is
+    try:
+        fd, coming = tempfile.mkstemp(dir=path.parent, prefix=f".{backup.name}.")
+        os.close(fd)
+        shutil.copy2(path, coming)          # with its mode: the copy is as private as the config
+        _change_user_file(path, before, json.dumps(raw, indent=2) + "\n", backup=False)
+        os.replace(coming, backup)
+    except (OSError, NotChanged) as exc:
+        if coming:
+            Path(coming).unlink(missing_ok=True)
+        raise ValueError(str(exc)) from exc
+    return [*applied, f"wrote {path}  (previous version at {backup.name})"]
 
 
 def handle_config(args) -> int:
@@ -188,23 +201,21 @@ def handle_config(args) -> int:
         path = target
 
     if args.assignments:
+        made = False
+        if not path.exists() and not explicit:      # advice names this command alone, also before there is a config
+            from ..setup_check import ensure_new_user_config
+            made = ensure_new_user_config() and config_path(explicit).read_bytes()
+            path = config_path(explicit)
         if not path.exists():
-            print(f"no config at {path} — run `trinity-local config --init` first")
+            print(f"no config at {path} — run `{trinity_command()} config --init` first")
             return 1
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        applied = []
-        for assignment in args.assignments:
-            try:
-                applied.append(_apply(raw, assignment))
-            except ValueError as exc:
-                print(f"refused: {exc}")
-                return 1
-        backup = path.with_suffix(".json.bak")
-        shutil.copyfile(path, backup)
-        path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-        for line in applied:
-            print(f"set {line}")
-        print(f"wrote {path}  (previous version at {backup.name})")
+        try:
+            print("\n".join(change_settings(path, args.assignments)))
+        except ValueError as exc:
+            if made and path.exists() and path.read_bytes() == made:
+                path.unlink(missing_ok=True)
+            print(f"refused: {exc}")
+            return 1
 
     cfg = load_config(explicit, required=False)
     rows = []
@@ -230,7 +241,7 @@ def handle_config(args) -> int:
         return 0
 
     print(f"config: {path}{'' if path.exists() else '  (not created yet — using bundled defaults)'}")
-    print(f"default chair: {chair or '(none — first available provider)'}")
+    print(f"default chair: {chair or '(none set: Claude, then Codex, then the others)'}")
     print()
     for row in rows:
         mark = "on " if row["enabled"] else "off"
@@ -239,5 +250,5 @@ def handle_config(args) -> int:
         print(f"  {mark}  {row['provider']:<12} "
               f"{row['model'] or '(cli default)'}{effort}{chair_mark}")
     if not path.exists():
-        print("\nrun `trinity-local config --init` to create a config you can edit")
+        print(f"\nrun `{trinity_command()} config --init` to create a config you can edit")
     return 0

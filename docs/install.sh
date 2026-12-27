@@ -15,11 +15,13 @@
 set -eu
 
 REPO="keepwhatworks/trinity"
+YOURS="$PATH"      # what your terminal looks in; this script adds to its own copy below
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "-> installing uv (Python tool manager from astral.sh)"
   curl -LsSf https://astral.sh/uv/install.sh | env UV_PRINT_QUIET=1 sh   # its own PATH notes would read as a to-do; we set PATH below
-  PATH="$HOME/.local/bin:$PATH"; export PATH
+  # where uv's installer puts it, in its order
+  PATH="${UV_INSTALL_DIR:+$UV_INSTALL_DIR:}${XDG_BIN_HOME:+$XDG_BIN_HOME:}${XDG_DATA_HOME:+$XDG_DATA_HOME/../bin:}$HOME/.local/bin:$PATH"; export PATH
 fi
 
 if [ -n "${TRINITY_SOURCE:-}" ]; then
@@ -32,7 +34,8 @@ else
     TAGS="$(curl -fsSL "https://api.github.com/repos/$REPO/tags")" \
       || { echo "could not reach GitHub to find the newest Trinity release (see the error above); set TRINITY_REF=vX.Y.Z to skip the lookup" >&2; exit 1; }
     # Newest vMAJOR.MINOR.PATCH by numeric fields (plain POSIX sort; no `sort -V`).
-    REF="$(printf '%s\n' "$TAGS" | sed -n 's/.*"name": *"v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' \
+    # One field a line first: a reply without line breaks gave only its last tag.
+    REF="$(printf '%s\n' "$TAGS" | tr ',{' '\n\n' | sed -n 's/.*"name": *"v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' \
       | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)"
     [ -z "$REF" ] || REF="v$REF"
   fi
@@ -41,7 +44,7 @@ else
   # A release may carry a wheel that holds Trinity's telemetry key (it is never in git, so the
   # source tarball cannot). Prefer that wheel; a missing release or asset keeps the tarball.
   if REL="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$REF" 2>/dev/null)"; then
-    WHL="$(printf '%s\n' "$REL" | sed -n 's/.*"browser_download_url": *"\([^"]*\.whl\)".*/\1/p' | head -1)"
+    WHL="$(printf '%s\n' "$REL" | tr ',{' '\n\n' | sed -n 's/.*"browser_download_url": *"\([^"]*\.whl\)".*/\1/p' | head -1)"
     [ -z "$WHL" ] || SOURCE="$WHL"
   fi
 fi
@@ -50,9 +53,17 @@ echo "-> installing trinity-local (${REF:-local checkout})"
 uv tool install --quiet --force --python ">=3.10" "$SOURCE"
 
 BIN="$(uv tool dir --bin)"
-case ":$PATH:" in
-  *":$BIN:"*) ;;
-  *) PATH="$BIN:$PATH"; export PATH; uv tool update-shell >/dev/null 2>&1 || true ;;
+case ":$YOURS:" in
+  *":$BIN:"*)
+     FIRST="$(PATH="$YOURS"; command -v trinity-local || true)"
+     [ -z "$FIRST" ] || [ "$FIRST" = "$BIN/trinity-local" ] \
+       || echo "-> another trinity-local comes first on your PATH: $FIRST. Remove it, or type $BIN/trinity-local" ;;
+  *) PATH="$BIN:$PATH"; export PATH
+     if uv tool update-shell >/dev/null 2>&1; then
+       echo "-> open a new terminal before typing trinity-local (this one does not look in $BIN yet)"
+     else
+       echo "-> your terminal does not look in $BIN. Add this line to your shell's startup file: export PATH=\"$BIN:\$PATH\""
+     fi ;;
 esac
 
-trinity-local install
+"$BIN/trinity-local" install     # the one just installed: an older one may come first on PATH

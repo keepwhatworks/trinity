@@ -59,13 +59,13 @@
         "reasoning",
         "research"
       ],
-      "model": "gemini-3.8-flash-high"
+      "model": "gemini-4-neon-xhigh"
     },
     "codex": {
       "type": "codex",
       "enabled": true,
       "label": "Codex",
-      "model": "gpt-5.6-sol",
+      "model": "gpt-6.2-sol",
       "command": [
         "codex",
         "exec"
@@ -75,7 +75,7 @@
         "read-only",
         "--skip-git-repo-check",
         "--model",
-        "gpt-5.6-sol"
+        "gpt-6.2-sol"
       ],
       "task_types": [
         "coding",

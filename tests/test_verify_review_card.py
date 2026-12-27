@@ -58,8 +58,9 @@ class TestConcernsReachTheHuman:
             _read("claude", "anthropic", {"c1": True}, why="looks right"),
             _read("codex", "openai", {"c1": False}, why="the real concern"),
         ]))
-        assert "the real concern" in card
-        assert "looks right" not in card
+        said, concerns = card.split("drew a concern")
+        assert "the real concern" in concerns and "looks right" not in concerns
+        assert "anthropic passed it and adds: looks right" in said      # it may say the diff addresses reviewers
 
 
 class TestNoManufacturedConcerns:
@@ -104,7 +105,7 @@ class TestDegradationIsVisible:
 
     def test_an_irrelevant_test_says_so(self):
         card = render_card(_out(kernel={"ran": True, "relevant": False, "green": True}))
-        assert "does NOT exercise the changed files" in card
+        assert "not seen to depend on this change" in card
 
     def test_a_doubter_with_no_why_is_marked_not_dropped(self):
         card = render_card(_out(reads=[
@@ -125,11 +126,25 @@ class TestEvidenceFirst:
     def test_criteria_no_test_runs_are_listed_as_unverified(self):
         card = render_card(_out(criteria=[{"id": "T1", "kind": "test", "statement": "suite"},
                                           {"id": "J1", "kind": "judgment", "statement": "No duplicated spec."}]))
-        assert "unverified: 1 criteria nothing tested against this change" in card and "[J1] No duplicated spec." in card
+        assert "unverified: 1 criteria without a test seen to depend on this change" in card and "[J1] No duplicated spec." in card
         assert "[T1]" not in card.split("unverified:")[1]
 
     def test_verify_returns_the_unverified_ids(self, tmp_path):
         from trinity_local import verify as v
         out = v.verify([{"id": "T1", "kind": "test", "statement": "s", "command": "true"},
                         {"id": "J1", "kind": "judgment", "statement": "j"}], "", "", tmp_path, run_panel=False)
-        assert out["unverified"] == ["J1"]
+        assert out["unverified"] == ["T1", "J1"]        # there is no diff, so nothing shows T1 depends on it
+
+
+class TestAnObjectionThatDoesNotCount:
+    def test_it_is_shown_and_nothing_was_flagged_is_not_said(self):
+        lost = {**_read("codex", "openai", {}, error="the CLI failed (rc=1)", raw_tail='"c1": "FAIL"} it leaks'),
+                "said_fail": True}
+        card = render_card(_out(reads=[_read("claude", "anthropic", {"c1": True}), lost]))
+        assert "codex said FAIL in a read that does not count" in card and "it leaks" in card
+        assert "nothing was flagged" not in card
+
+    def test_a_review_that_left_no_lab_out_says_so(self):
+        out = {**_out(reads=[_read("claude", "anthropic", {"c1": True})]), "excluded_lab": {"lab": None}}
+        assert "no lab was left out" in render_card(out)
+        assert "no lab was left out" not in render_card({**out, "excluded_lab": {"lab": "openai"}})

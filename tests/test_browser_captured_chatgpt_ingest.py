@@ -18,7 +18,7 @@ import pytest
 
 from trinity_local.incremental_ingest import ingest_recent
 from trinity_local.ingest import parse_captured_chatgpt_conversation
-from trinity_local.memory.store import iter_prompt_nodes
+from trinity_local.prompt_store import read_prompts
 
 
 @pytest.fixture
@@ -142,7 +142,7 @@ def test_ingest_recent_picks_up_chatgpt_capture(isolated_trinity_home):
     assert result.scanned == 1, f"expected 1 file scanned, got {result.to_dict()}"
     assert result.added >= 1
 
-    nodes = [n for n in iter_prompt_nodes(limit=None) if n.transcript_id == "conv-real"]
+    nodes = [n for n in read_prompts() if n.transcript_id == "conv-real"]
     assert nodes, "PromptNode for conv-real not found"
     texts = [n.text for n in nodes]
     assert any("What is Trinity Local?" in t for t in texts), (
@@ -165,17 +165,3 @@ def test_ingest_recent_skips_chatgpt_stream_sidecar_files(isolated_trinity_home)
 
     assert result.scanned == 1
     assert result.skipped_parse == 0
-
-
-def test_default_sources_includes_browser_chatgpt():
-    """Regression guard: browser_chatgpt must stay in DEFAULT_SOURCES
-    alongside browser_claude so MCP hot-path ingest picks up new
-    captures from both providers without CLI flags."""
-    from trinity_local.incremental_ingest import DEFAULT_SOURCES
-    assert "browser_chatgpt" in DEFAULT_SOURCES, (
-        "browser_chatgpt dropped from DEFAULT_SOURCES; v1.6 chatgpt "
-        "captures would stop flowing through MCP-hot-path ingest."
-    )
-    assert "browser_claude" in DEFAULT_SOURCES, (
-        "browser_claude dropped from DEFAULT_SOURCES — same regression."
-    )

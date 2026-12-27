@@ -52,7 +52,6 @@ def test_council_dispatch_passes_task_as_single_argv_element(monkeypatch):
     # circuit a claude dispatch before any command is built).
     monkeypatch.setattr(providers, "run_with_runtime_env", fake_run_with_runtime_env)
     monkeypatch.setattr(providers, "which_on_runtime_path", lambda *_: "/usr/bin/claude")
-    monkeypatch.setattr(providers.CLIProvider, "_try_sampling", lambda *_: None)
 
     providers.CLIProvider(_config()).run(_EVIL, Path("."))
 
@@ -60,11 +59,9 @@ def test_council_dispatch_passes_task_as_single_argv_element(monkeypatch):
     kwargs = captured["kwargs"]
     # 1. argv LIST, not a shell string — the structural guarantee.
     assert isinstance(command, list), f"dispatch built a non-list command ({type(command).__name__}) — shell-injection risk"
-    # 2. The metacharacter task is exactly ONE element (not split, not interpolated
-    #    into a flag) — so the shell never sees it.
-    assert command.count(_EVIL) == 1 and command[-1] == _EVIL, (
-        f"the task is not a single trailing argv element: {command!r}"
-    )
+    # 2. The metacharacter task goes in on stdin, whole, and is in no argument: the shell never sees it, and
+    #    neither does anyone who lists the machine's processes.
+    assert kwargs.get("input") == _EVIL and _EVIL not in command, (command, kwargs.get("input"))
     # 3. shell=True is NEVER passed — the actual injection invariant.
     assert kwargs.get("shell") is not True, "run_with_runtime_env called with shell=True — command injection"
     # 4. No element is the joined shell expression (defense against a string-join refactor).

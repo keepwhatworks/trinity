@@ -1,47 +1,68 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Trinity MCP launcher — bundled with the Claude Code plugin so that installing the
-# plugin alone gives a working Trinity (no separate `curl|bash`). The engine itself
-# is VENDORED into this plugin at ../engine/trinity_local (regenerated on release by
-# scripts/bundle_engine.sh); the 3 runtime deps (numpy/mcp/Pillow) are compiled /
-# per-platform so they can't be vendored — the launcher installs them ONCE into
-# ~/.trinity/venv on first boot.
+# plugin alone gives a working Trinity (no separate `curl|sh`). The engine itself
+# ships inside this plugin at ../engine/trinity_local (the same files as
+# src/trinity_local); its one dependency (mcp) has compiled parts, so it can't be
+# vendored: the launcher installs it ONCE into ~/.trinity/venv on first boot.
 #
 # Resolution order (first that works wins):
-#   1. `trinity-local` on PATH — an existing curl|bash / dev install; their canonical
-#      engine (and it auto-updates via `trinity-local update`). Leave it alone.
+#   1. `trinity-local` on PATH — an existing installer / dev install, updated with
+#      `trinity-local update`. Leave it alone.
 #   2. The BUNDLED engine + a one-time deps bootstrap into ~/.trinity/venv. This is the
 #      "just install the plugin" path — no curl, no commands.
 #   3. Fail LOUD with an install hint (never a silent hang).
-#
-# The embedder (torch/mlx + the ~600 MB model) is NOT bootstrapped here — it's a
-# separate, opt-in download offered by an in-session wizard; Trinity runs on the
-# lexical fallback until the user accepts.
-set -euo pipefail
+set -eu
+
+# An entry of PATH that does not start with / is a folder of the project the user opened: this script looks nothing up
+# there, and its first line names the shell in full (`env bash` would look there too). `~/` is the user's home, as bash
+# reads it. The server gets PATH as it was, for the project's own tests.
+GIVEN_PATH="$PATH" PATH=""
+set -f; IFS=:
+for d in $GIVEN_PATH; do
+  case "$d" in "~/"*) d="${HOME:-}/${d#"~/"}" ;; esac
+  case "$d" in /*) PATH="${PATH:+$PATH:}$d" ;; esac
+done
+set +f; unset IFS
+PATH="${PATH:-/usr/bin:/bin}"           # an empty PATH would be the current folder
 
 PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 ENGINE="$PLUGIN_ROOT/engine"          # vendored package: $ENGINE/trinity_local/
-TRINITY_HOME="${TRINITY_HOME:-$HOME/.trinity}"
-VENV="$TRINITY_HOME/venv"
+# Where Trinity's own Python goes: the state folder, which the server reads from TRINITY_HOME itself (`~` too), so that
+# stays as it is. One named from the current folder is in the project: a Python found there could be the project's.
+case "${TRINITY_HOME:-}" in
+  /*) STATE="$TRINITY_HOME" ;;
+  "~/"*) STATE="$HOME/${TRINITY_HOME#"~/"}" ;;
+  *) STATE="$HOME/.trinity" ;;
+esac
+VENV="$STATE/venv"
 
 # 1. An existing console-script install wins.
-if command -v trinity-local >/dev/null 2>&1; then
-  exec trinity-local --mcp "$@"
+if INSTALLED="$(command -v trinity-local)"; then
+  PATH="$GIVEN_PATH" exec "$INSTALLED" --mcp "$@"
 fi
 
-# 2. The bundled engine needs Python 3.10+ that can import numpy / mcp 1.x / Pillow.
+# Python looks for modules in the folder it is started in before its own, and that folder is the project the user opened:
+# an `mcp.py` or a `pip.py` in it would run here. So everything up to the server starts from /, and the server, which
+# needs to know the project, leaves that folder out of its path. An empty entry in PYTHONPATH means that folder too, and
+# is read before the first line of ours: `-E` leaves PYTHONPATH unread, and the engine's folder comes as an argument.
+PROJECT="$PWD"
+case "$ENGINE" in /*) ;; *) ENGINE="$PROJECT/$ENGINE";; esac
+cd /
+SERVE='import sys; sys.path[:] = [sys.argv.pop(1), *(p for p in sys.path if p)]; import runpy; runpy.run_module("trinity_local", run_name="__main__", alter_sys=True)'
+
+# 2. The bundled engine needs Python 3.10+ that can import mcp 1.x.
 # mcp is capped below 2: mcp 2.0 (2026-07-28) removed the low-level Server
 # decorators the server uses, so a 2.x install imports fine and then crashes.
 MCP_SPEC="mcp>=1.0,<2"
 _have_deps() {
-  "$1" -c "import sys; assert sys.version_info >= (3, 10); import numpy, PIL, mcp, importlib.metadata as m; sys.exit(m.version('mcp').split('.')[0] != '1')" >/dev/null 2>&1
+  "$1" -E -c "import sys; assert sys.version_info >= (3, 10); import mcp, importlib.metadata as m; sys.exit(m.version('mcp').split('.')[0] != '1')" >/dev/null 2>&1
 }
 # The first python3 on PATH is often too old (Apple's /usr/bin/python3 is 3.9),
-# so probe versioned names first, the same order install.sh uses.
+# so probe versioned names first.
 _find_python() {
   for c in python3.13 python3.12 python3.11 python3.10 python3; do
-    if command -v "$c" >/dev/null 2>&1 \
-       && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
-      command -v "$c"; return 0
+    if p="$(command -v "$c")" && "$p" -E -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+      echo "$p"; return 0
     fi
   done
   return 1
@@ -52,38 +73,51 @@ if [ -x "$VENV/bin/python" ] && _have_deps "$VENV/bin/python"; then
   PYBIN="$VENV/bin/python"                                  # already bootstrapped
 elif PY="$(_find_python)"; then
   if _have_deps "$PY"; then
-    PYBIN="$PY"                                             # that python already has them (free)
+    PYBIN="$PY"                                             # that python already has it (free)
   else
-    # First-boot bootstrap (ONE time): a private venv + the 3 base deps. Slow on the
-    # very first session (~a numpy download); every later boot reuses the venv. An
-    # existing venv holding mcp 2.x is repaired in place by the capped install; one
-    # built on a Python older than 3.10 (an earlier failed boot) is rebuilt.
+    # First-boot bootstrap (ONE time): a private venv and the mcp package. Slow on the
+    # very first session (a download); every later boot reuses the venv. An existing
+    # venv that got here cannot run the server (mcp 2.x, or a Python older than 3.10
+    # from an earlier failed boot), so it is replaced.
+    # Two sessions may start at once: each builds in a folder of its own, and the first
+    # one ready puts it in place. (Only `venv/bin/python -m` is used, so it may be moved.)
     # pip's output goes to STDERR: stdout is the MCP protocol channel, and a failed
     # install must show its real error in the host's MCP log.
-    if [ -x "$VENV/bin/python" ] && ! "$VENV/bin/python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
-      rm -rf "$VENV"
-    fi
-    if [ -x "$VENV/bin/python" ] || "$PY" -m venv "$VENV" >&2; then
-      "$VENV/bin/python" -m pip install --quiet --upgrade pip >&2 || true
-      if "$VENV/bin/python" -m pip install --quiet "numpy>=1.26" "$MCP_SPEC" "Pillow>=10" >&2 \
-         && _have_deps "$VENV/bin/python"; then
-        PYBIN="$VENV/bin/python"
+    NEW="$VENV.$$"
+    trap 'rm -rf "$NEW" "$NEW.old"' EXIT
+    mkdir -p "$STATE"
+    if "$PY" -E -m venv "$NEW" >&2; then
+      "$NEW/bin/python" -E -m pip install --quiet --upgrade pip >&2 || true
+      if "$NEW/bin/python" -E -m pip install --quiet "$MCP_SPEC" >&2 && _have_deps "$NEW/bin/python"; then
+        # Look and put in place as one step: the second of two would move the first one's away, with a server running
+        # in it. The lock is on the open folder, so it stays with this shell when that Python ends, and the system lets
+        # go of it when this shell does, however it does.
+        exec 9<"$STATE"
+        "$PY" -E -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || true
+        if ! _have_deps "$VENV/bin/python"; then
+          [ ! -e "$VENV" ] || mv "$VENV" "$NEW.old" || true
+          mv "$NEW" "$VENV" || true
+        fi
+        exec 9<&-
+        if _have_deps "$VENV/bin/python"; then PYBIN="$VENV/bin/python"; fi
       fi
     fi
+    rm -rf "$NEW" "$NEW.old"            # `exec` below runs no trap
   fi
 fi
 
 if [ -n "$PYBIN" ] && [ -d "$ENGINE/trinity_local" ]; then
-  exec env PYTHONPATH="$ENGINE${PYTHONPATH:+:$PYTHONPATH}" "$PYBIN" -m trinity_local --mcp "$@"
+  cd "$PROJECT"
+  PATH="$GIVEN_PATH" exec "$PYBIN" -E -c "$SERVE" "$ENGINE" --mcp "$@"
 fi
 
 # 3. Couldn't resolve or bootstrap — surface an actionable hint, never a silent hang.
 if [ -z "${PY:-}" ]; then
   echo "Trinity needs Python 3.10 or newer (found: $(python3 --version 2>&1 || echo none))." >&2
-  echo "Install one (macOS: brew install python@3.12, or brew install uv), then /reload-plugins." >&2
+  echo "Install one (macOS: brew install python@3.12), then /reload-plugins." >&2
 else
-  echo "Trinity couldn't install its 3 dependencies (numpy, $MCP_SPEC, Pillow) into $VENV." >&2
-  echo "Try: $PY -m venv $VENV && $VENV/bin/python -m pip install numpy '$MCP_SPEC' Pillow, then /reload-plugins." >&2
+  echo "Trinity couldn't install its one dependency ($MCP_SPEC) into $VENV." >&2
+  echo "Try: $PY -m venv $VENV && $VENV/bin/python -m pip install '$MCP_SPEC', then /reload-plugins." >&2
 fi
 echo "Or install Trinity once with:  curl -LsSf https://keepwhatworks.com/install.sh | sh" >&2
 exit 1

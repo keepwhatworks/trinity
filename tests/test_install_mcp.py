@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
-
 
 @pytest.fixture
 def home(patch_trinity_home: Path) -> Path:
@@ -14,11 +14,8 @@ def home(patch_trinity_home: Path) -> Path:
         (patch_trinity_home / d).mkdir(exist_ok=True)
     return patch_trinity_home
 
-
 def _run_install(monkeypatch, home_dir: Path, scope: str = "user"):
     from types import SimpleNamespace
-
-    import sys
 
     from trinity_local.commands import install as _install
     from trinity_local.commands.install import handle_install_mcp
@@ -32,7 +29,6 @@ def _run_install(monkeypatch, home_dir: Path, scope: str = "user"):
         lambda: (str(sys.executable), ["-m", "trinity_local.main", "--mcp"]),
     )
     handle_install_mcp(SimpleNamespace(scope=scope))
-
 
 def test_resolve_mcp_command_prefers_wrapper(monkeypatch, tmp_path):
     # The launch-blocker fix (v1.7.78): a harness must spawn the ABSOLUTE
@@ -83,9 +79,17 @@ def test_resolve_mcp_command_prefers_wrapper(monkeypatch, tmp_path):
     empty_home = tmp_path / "emptyhome"
     empty_home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: empty_home)
-    _cmd3, args3 = _install._resolve_mcp_command()
-    assert args3 == ["-m", "trinity_local.main", "--mcp"]
+    bare = tmp_path / "python3"
+    monkeypatch.setattr(sys, "executable", str(bare))
+    assert _install._resolve_mcp_command() == (str(bare), [*_install._SAFE_START, "--mcp"])
 
+    monkeypatch.setattr("shutil.which", lambda *a, **k: "bin/trinity-local")     # through a relative entry in PATH
+    assert _install._resolve_mcp_command()[0] == str(bare), "a host starts it in another folder"
+
+    # 4. The program next to the running Python, in an environment that is not on PATH.
+    bare.with_name("trinity-local").write_text("#!/bin/sh\n")
+    bare.with_name("trinity-local").chmod(0o755)
+    assert _install._resolve_mcp_command() == (str(bare.with_name("trinity-local")), ["--mcp"])
 
 class TestInstallMcp:
     def test_writes_claude_and_gemini_json_configs(self, home: Path, monkeypatch, capsys):
@@ -136,7 +140,7 @@ class TestInstallMcp:
         t.write_text(bad, encoding="utf-8")
         assert _write_json_mcp_config(t, {"command": "x"}) is False
         assert t.read_text(encoding="utf-8") == bad
-        assert len(list(home.glob("*.bak"))) == 1
+        assert not list(home.glob("*.bak")), "nothing was changed, so there is nothing to back up"
 
     def test_skipped_harness_is_named_in_summary(self, home: Path, monkeypatch, capsys):
         """A corrupt ~/.claude.json is backed-up-and-skipped (not clobbered) —
@@ -194,7 +198,6 @@ class TestInstallMcp:
         assert (tmp_path / ".cursor" / "mcp.json").exists(), (
             "project-scoped install-mcp must write .cursor/mcp.json too"
         )
-
 
 class TestUninstall:
     """100-persona audit P30/P57/P85: removing Trinity required hand-
@@ -257,7 +260,8 @@ class TestUninstall:
         """--include-data removes ~/.trinity/ (the corpus)."""
         trinity_dir = tmp_path / "trinity_home_uninstall"
         trinity_dir.mkdir()
-        (trinity_dir / "marker.txt").write_text("data here")
+        (trinity_dir / "prompts").mkdir()
+        (trinity_dir / "prompts" / "prompt_nodes.jsonl").write_text("data here")
         monkeypatch.setenv("TRINITY_HOME", str(trinity_dir))
         _run_install(monkeypatch, home)
 
@@ -421,7 +425,6 @@ class TestUninstall:
         assert ".gemini/settings.json" in out
         assert "config.toml" in out
 
-
 class TestInstallTrinitySkill:
     """install-mcp must drop ~/.claude/skills/trinity/SKILL.md so /trinity works
     without curl. Council council_d55953003bb29f9d (Claude won, high) named
@@ -436,7 +439,7 @@ class TestInstallTrinitySkill:
         assert skill_path.exists(), "install-mcp must drop SKILL.md into ~/.claude/skills/trinity/"
         content = skill_path.read_text()
         assert "name: trinity" in content
-        assert "trinity-local install-mcp" in content
+        assert "mcp__trinity-local__run_council" in content
 
     def test_skill_install_idempotent_when_unmodified(self, home: Path, monkeypatch, capsys):
         # First install drops the file; second install is a no-op.
@@ -448,6 +451,26 @@ class TestInstallTrinitySkill:
         assert skill_path.read_text() == first
         # No-op: install is announced but file isn't rewritten when content matches.
         # (We don't assert mtime equality — file may not be touched at all, OS-dependent.)
+
+    def test_a_skill_that_calls_removed_commands_is_replaced_and_kept_beside(self, home: Path, monkeypatch, capsys):
+        """Every version shipped before 2026-12-22 does; read as "local edits", it stayed and /trinity drove
+        ten removed commands."""
+        skill_path = home / ".claude" / "skills" / "trinity" / "SKILL.md"
+        skill_path.parent.mkdir(parents=True, exist_ok=True)
+        old = "---\nname: trinity\n---\nThen run `trinity-local portal-html --open-browser`.\n"
+        skill_path.write_text(old)
+        _run_install(monkeypatch, home)
+        assert "mcp__trinity-local__run_council" in skill_path.read_text()
+        assert skill_path.with_name("SKILL.md.old").read_text() == old
+        skill_path.write_text(old + "again\n")
+        _run_install(monkeypatch, home)
+        kept = sorted(p.read_text() for p in skill_path.parent.glob("SKILL.md.old*"))
+        assert kept == [old, old + "again\n"], "the second backup replaced the first"
+
+    def test_the_skill_we_ship_names_no_removed_command(self):
+        from trinity_local.retired_names import names_a_retired_verb
+        bundled = Path(__file__).resolve().parents[1] / "src/trinity_local/data/skills/trinity/SKILL.md"
+        assert not names_a_retired_verb(bundled.read_text()), "install would replace its own file every time"
 
     def test_skill_install_does_not_clobber_user_edits(self, home: Path, monkeypatch, capsys):
         # User has customized the skill — install-mcp must not silently overwrite.
@@ -461,7 +484,6 @@ class TestInstallTrinitySkill:
         assert skill_path.read_text() == custom, "user-edited SKILL.md must not be overwritten"
         out = capsys.readouterr().out
         assert "skipping" in out.lower() or "local edits" in out.lower()
-
 
 def test_local_repo_skill_matches_packaged_skill():
     """Repo .claude/skills/trinity/SKILL.md and src/trinity_local/data/skills/trinity/SKILL.md
@@ -482,7 +504,6 @@ def test_local_repo_skill_matches_packaged_skill():
         "must be byte-identical (sync the .claude/ copy from the package data after edits)"
     )
 
-
 def test_absent_harnesses_get_no_config_and_are_named(patch_trinity_home: Path, monkeypatch, capsys):
     """Found in a sandboxed install (2026-10-08): on a machine with no harness at all, install
     wrote ~/.claude.json, ~/.cursor/mcp.json, ~/.gemini/settings.json and ~/.codex/config.toml,
@@ -496,7 +517,6 @@ def test_absent_harnesses_get_no_config_and_are_named(patch_trinity_home: Path, 
     out = capsys.readouterr().out
     assert "Not found on this machine, so not registered: Claude Code, Antigravity / Gemini CLI, Cursor." in out
     assert "Restart Codex CLI to load" in out
-
 
 def test_uninstall_lists_each_file_once_and_names_the_program_removal(patch_trinity_home: Path, monkeypatch, capsys):
     """From the home folder, the project-scope .cursor/mcp.json is the user one: it was listed
@@ -513,14 +533,12 @@ def test_uninstall_lists_each_file_once_and_names_the_program_removal(patch_trin
     assert out.count("mcp.json") == 1, out
     assert "The trinity-local program itself stays installed; remove it with:" in out
 
-
 def test_project_scope_writes_the_user_skill_only_where_claude_code_is(patch_trinity_home: Path, monkeypatch, tmp_path):
     """verify (codex, 2026-10-08): project scope wrote ~/.claude/skills/trinity without Claude Code."""
     monkeypatch.setattr("trinity_local.runtime_env.which_on_runtime_path", lambda _name: None)
     monkeypatch.chdir(tmp_path)
     _run_install(monkeypatch, patch_trinity_home, scope="project")
     assert not (patch_trinity_home / ".claude").exists()
-
 
 def test_the_pip_uninstall_hint_keeps_the_interpreter_path_whole(monkeypatch):
     """The hint is pasted into a shell: an interpreter under a folder with a space or $(...)

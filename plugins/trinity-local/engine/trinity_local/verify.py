@@ -40,12 +40,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterator
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from .scratch import run_shell
+from .scratch import git, run_shell
 from .verify_rule import LAB_OF, Kernel, Panel, Triage, triage
 
 DEFAULT_PANEL = ("claude", "codex", "antigravity")
@@ -76,9 +77,10 @@ def with_quality(criteria_dicts: list[dict], quality: bool | None = None,
     """The acceptance block plus the advisory quality angles, when a panel would run anyway. A
     caller's own criterion with one of those ids wins and stays an acceptance criterion."""
     on = os.environ.get(QUALITY_FLAG, "0") == "1" if quality is None else quality
-    if not on or not run_panel or not any(str((d or {}).get("kind", "")).strip() == "judgment" for d in criteria_dicts):
+    if not on or not run_panel or not any(
+            isinstance(d, dict) and str(d.get("kind", "")).strip() == "judgment" for d in criteria_dicts):
         return list(criteria_dicts)
-    have = {str((d or {}).get("id")) for d in criteria_dicts}
+    have = {str(d.get("id")) for d in criteria_dicts if isinstance(d, dict)}
     return list(criteria_dicts) + [dict(q) for q in QUALITY_CRITERIA if q["id"] not in have]
 
 
@@ -101,7 +103,8 @@ class Criterion:
         kind = str(d.get("kind", "")).strip()
         if kind not in ("test", "judgment"):
             raise ValueError(f"criterion {d.get('id')!r}: kind must be test|judgment, got {kind!r}")
-        if kind == "test" and not d.get("command"):
+        command = d.get("command")
+        if kind == "test" and not (isinstance(command, str) and command.strip()):    # "  " exits 0 in a shell
             raise ValueError(f"criterion {d.get('id')!r}: kind=test requires a command")
         # bool("false") is True, so "advisory": "false" made a test criterion advisory and a red
         # run read READ instead of STOP. A flag that is not a JSON bool is refused like the rest;
@@ -135,46 +138,48 @@ class Criterion:
 # direnv's model): trust is a sha256 of the file kept outside the repository (TRINITY_HOME/settings)
 # and filed under the repository's common git dir, which its worktrees share and another clone does
 # not, so an identical file elsewhere is not trusted, and any edit to the file, by a pull request or
-# anyone, revokes it until the user looks again. Each call reads the file ONCE: the bytes hashed are
+# anyone, revokes it until the user looks again. Only the LAST approved content is trusted, so an
+# older file put back needs a new look; and the approval names a random token written into that git
+# dir, so another repository placed at the same path is not trusted either (sweep of 2026-12-26). Each call reads the file ONCE: the bytes hashed are
 # the bytes parsed, so what runs, and what --allow-guards shows, is exactly what was trusted (codex
-# verify read, 2026-10-25). An untrusted file is hashed, never parsed, and verify says so with the
-# command that trusts it.
+# verify read, 2026-10-25). An untrusted file never runs, and verify says so with the command that trusts it.
 GUARDS_FILE = ".trinity/guards.json"
-GUARDS_FIX = "trinity-local verify --allow-guards"
+GUARDS_TOKEN = "trinity-guards-token"
 
 
-def _guard_file(cwd: Path) -> tuple[bytes, str] | None:
-    """(content, repository) of the guard file at the top of the git work tree containing `cwd`,
-    read once; the repository is its common git dir. None without a regular file there."""
-    try:
-        top = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
-                             cwd=str(cwd), capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
+def guards_fix(top: str) -> str:
+    """The command that trusts the guard file of the work tree at `top`, right from any folder."""
+    import shlex
+    return f"trinity-local verify --allow-guards --cwd {shlex.quote(top)}"
+
+
+class GuardFileUnreadable(ValueError):
+    """The repository has a guard file, but not one verify can read and trust."""
+
+
+def _guard_file(cwd: Path) -> tuple[bytes, str, str] | None:
+    """(content, repository, top) of the guard file at the top of the git work tree containing `cwd`,
+    read once; the repository is its common git dir. None when there is no such file: one that is there and
+    cannot be read raises, because "none declared" would hide guards that did not run."""
+    top = git(["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], cwd, timeout=10)
     lines = top.stdout.splitlines()
     if top.returncode != 0 or len(lines) != 2:
+        here = Path(cwd).absolute()
+        for folder in (here, *here.parents):        # git said nothing: look where it would have
+            if os.path.lexists(folder / GUARDS_FILE):
+                raise GuardFileUnreadable(f"{GUARDS_FILE}: git could not say which repository it belongs to")
+            if os.path.lexists(folder / ".git"):
+                break
         return None
     path = Path(lines[0]) / GUARDS_FILE
-    if not path.is_file() or path.is_symlink():
+    if not os.path.lexists(path):
         return None
+    if path.is_symlink() or not path.is_file():
+        raise GuardFileUnreadable(f"{GUARDS_FILE} must be a regular file, not a link or a folder")
     try:
-        return path.read_bytes(), lines[1]
-    except OSError:
-        return None
-
-
-def _trust_store() -> Path:
-    from .state_paths import telemetry_settings_dir
-    return telemetry_settings_dir() / "trusted_guards.json"
-
-
-def _trusted() -> dict:
-    """{repository: {sha256 of a trusted guard file: [its guard ids]}}"""
-    try:
-        data = json.loads(_trust_store().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        return path.read_bytes(), lines[1], lines[0]
+    except OSError as e:
+        raise GuardFileUnreadable(f"{GUARDS_FILE} cannot be read ({e.strerror or e})") from None
 
 
 def _sha(content: bytes) -> str:
@@ -182,35 +187,123 @@ def _sha(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def _trust_path(repo: str) -> Path:
+    """One file per repository, so two approvals at the same moment cannot lose one another."""
+    from .state_paths import telemetry_settings_dir
+    return telemetry_settings_dir() / "trusted_guards" / f"{_sha(repo.encode())}.json"
+
+
+def _repo_token(repo: str, create: bool = False) -> str:
+    """The random token in this repository's git dir, "" when there is none."""
+    path = Path(repo) / GUARDS_TOKEN
+    if create and not _repo_token(repo):
+        # Whole or not at all, and never over a valid one: of two approvals at the same moment the second
+        # replaced the first's token, so the first approval trusted nothing.
+        import secrets
+        import tempfile
+        fd, tmp = tempfile.mkstemp(dir=repo, prefix=GUARDS_TOKEN)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(secrets.token_hex(16) + "\n")
+            try:
+                os.link(tmp, path)
+            except OSError:                    # there already (kept when valid), or no hard links here
+                if not _repo_token(repo):
+                    os.replace(tmp, path)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return ""
+    return token if re.fullmatch(r"[0-9a-f]{32}", token) else ""      # an emptied file is no token
+
+
+def _is_trusted(repo: str, sha: str) -> bool:
+    try:
+        row = json.loads(_trust_path(repo).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    token = _repo_token(repo)
+    return isinstance(row, dict) and bool(token) and (row.get("token"), row.get("sha256")) == (token, sha)
+
+
+def _record_trust(repo: str, sha: str, ids: list[str]) -> None:
+    """This content of this repository's guard file, and no other, is trusted from now on. OSError or ValueError
+    when it cannot be recorded."""
+    from .utils import atomic_write_text
+    path = _trust_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = _repo_token(repo, create=True)
+    if not token:
+        raise ValueError(f"{GUARDS_TOKEN} in {repo} did not read back, so nothing was trusted")
+    atomic_write_text(path, json.dumps({"repository": repo, "token": token, "sha256": sha, "guards": ids},
+                                       indent=2) + "\n")
+    _old_approvals(repo, forget=True)
+
+
+def _old_approvals(repo: str, forget: bool = False) -> dict:
+    """What 1.7.408 and older recorded as approved for `repo`: {sha256: guard ids}, in one file for every
+    repository. It counts for nothing here: that version knew a repository by its path alone, and nothing on disk
+    proves that the one there now is the one approved (two labs, every read of 2026-12-26). verify says so and asks
+    once more. `forget` takes the repository out of that file, because a server still running the old code reads it
+    and would go on running content the user has since replaced."""
+    from .state_paths import telemetry_settings_dir
+    from .utils import atomic_write_text, file_lock
+    path = telemetry_settings_dir() / "trusted_guards.json"
+    # Read and written as one step: of two repositories approved at once, the second put the first one back.
+    with file_lock(path.with_suffix(".lock"), 10.0) if forget else nullcontext(True) as ours:
+        try:
+            everything = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(everything, dict) or not isinstance(everything.get(repo), dict):
+            return {}
+        mine = everything.pop(repo)
+        if forget and not ours:
+            raise ValueError(f"another Trinity process is changing {path}; run this again")
+        if forget:
+            atomic_write_text(path, json.dumps(everything, indent=2) + "\n")
+        return mine
+
+
 def load_guards(cwd: Path) -> tuple[list[dict], dict]:
     """(guard criteria, info) for the repository at `cwd`. Guards come back only when the file's
-    content is trusted in this repository; info says whether a file is declared and whether it is
-    trusted."""
-    found = _guard_file(cwd)
+    content is trusted in this repository; info says whether a file is declared, whether it is
+    trusted and, when it is not, the command that trusts it (`fix`) or why it cannot be read (`unreadable`).
+    A guard's command is written from the top of the work tree (`root`), so it runs there."""
+    try:
+        found = _guard_file(cwd)
+    except GuardFileUnreadable as e:
+        return [], {"declared": True, "trusted": False, "unreadable": str(e)}
     if found is None:
         return [], {"declared": False, "trusted": False}
-    content, repo = found
-    shas = _trusted().get(repo)
-    if not isinstance(shas, dict) or _sha(content) not in shas:
-        return [], {"declared": True, "trusted": False}
-    return _parse_guards(content), {"declared": True, "trusted": True}
+    content, repo, top = found
+    try:
+        guards = _parse_guards(content)
+    except ValueError as e:         # the command that trusts it would refuse it for the same reason
+        return [], {"declared": True, "trusted": False, "unreadable": str(e)}
+    if not _is_trusted(repo, _sha(content)):
+        return [], {"declared": True, "trusted": False, "fix": guards_fix(top), "why": (
+            "was approved under an older version, which did not check that it is the same repository, and needs your yes once more"
+            if _sha(content) in _old_approvals(repo) else "is not trusted")}
+    return guards, {"declared": True, "trusted": True, "root": top}
 
 
 def allow_guards(cwd: Path) -> tuple[list[dict], str]:
-    """Trust the repository's current guard file: validate it, then record its sha256 under the
-    repository in TRINITY_HOME. Returns the guards now trusted, parsed from the very bytes hashed,
-    so the caller can show them."""
+    """Trust the repository's current guard file, and only that content: validate it, then record its
+    sha256 under the repository in TRINITY_HOME, replacing any earlier approval. Returns the guards now
+    trusted, parsed from the very bytes hashed, so the caller can show them."""
     found = _guard_file(cwd)
     if found is None:
         raise ValueError(f"no {GUARDS_FILE} at the top of the git work tree containing {cwd}")
-    content, repo = found
+    content, repo, _ = found
     guards, sha = _parse_guards(content), _sha(content)
-    trusted = _trusted()
-    shas = trusted.get(repo) if isinstance(trusted.get(repo), dict) else {}
-    shas[sha] = [g["id"] for g in guards]
-    trusted[repo] = shas
-    from .utils import atomic_write_text
-    atomic_write_text(_trust_store(), json.dumps(trusted, indent=2) + "\n")
+    try:
+        _record_trust(repo, sha, [g["id"] for g in guards])
+    except OSError as e:
+        raise ValueError(f"cannot record the approval in {repo} or in Trinity's own folder: {e}") from None
     return guards, sha
 
 
@@ -238,6 +331,7 @@ def _parse_guards(content: bytes) -> list[dict]:
         out.append({"id": f"guard:{g['id']}", "kind": "test", "guard": True, "blocking": True,
                     "statement": str(g.get("statement") or "repository guard: must stay green"),
                     "command": str(g["command"])})
+    _reject_duplicate_ids(out)      # at approval, not on every later verify
     return out
 
 
@@ -261,33 +355,50 @@ class Read:
     where: dict[str, str] = field(default_factory=dict)
     # The model that hit a usage limit when this read was answered by the lab's fallback_model.
     fallback_from: str | None = None
+    said_fail: bool = False        # a read that counts for nothing, and holds an objection all the same
 
 
 # --------------------------------------------------------------------------- kernel
 
-def _program_resolves(command: str, env: dict | None) -> bool:
+def _program_resolves(command: str, env: dict | None, cwd: Path) -> bool:
     """Can the shell find the program this command starts with? A test that itself runs a
     missing tool also exits 127, and that is a real red (Codex's verify read): only a command
     whose OWN program is missing is "could not run"."""
     import shlex
     import shutil
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)     # `./check;` names ./check
+    lexer.whitespace_split = True
     try:
-        words = shlex.split(command)
+        words = list(lexer)
     except ValueError:
         return True
-    words = [w for w in words if not ("=" in w and not w.startswith(("-", "/", ".")) and
-                                      w.split("=", 1)[0].isidentifier())]
-    if not words:
+    assigned, words = _split_assignments(words)
+    if not words or re.search(r"[$`*?;&|<>()]", words[0]):       # only the shell knows what that starts
         return True
     prog = words[0]
     if "/" in prog:
-        return os.access(prog, os.X_OK)
-    path = (env or os.environ).get("PATH")
+        return os.access(Path(cwd) / os.path.expanduser(prog), os.X_OK)      # `./gradlew`: where the test runs
+    path = (env or os.environ).get("PATH") or os.defpath
+    if "PATH" in assigned:                               # `PATH=./bin:$PATH mytool` finds what the shell finds
+        path = assigned["PATH"].replace("${PATH}", path).replace("$PATH", path)
+    path = os.pathsep.join(str(Path(cwd) / p) for p in path.split(os.pathsep))
     return shutil.which(prog, path=path) is not None or prog in _SHELL_BUILTINS
 
 
+def _split_assignments(words: list[str]) -> tuple[dict[str, str], list[str]]:
+    """(the VAR=value words a command starts with, the command itself)."""
+    assigned = {}
+    for i, w in enumerate(words):
+        name, eq, value = w.partition("=")
+        if not (eq and name.isidentifier()):
+            return assigned, words[i:]
+        assigned[name] = value
+    return assigned, []
+
+
 _SHELL_BUILTINS = {"cd", "exit", "true", "false", "test", "[", "echo", "export", "source", ".",
-                   "set", "eval", "exec", "command", "type", "printf", "read", "trap", "wait"}
+                   "set", "eval", "exec", "command", "type", "printf", "read", "trap", "wait",
+                   "if", "for", "while", "until", "case", "{", "!", "time"}
 
 
 def _pytest_ran_nothing(command: str, rc: int | None, output: str) -> bool:
@@ -297,12 +408,14 @@ def _pytest_ran_nothing(command: str, rc: int | None, output: str) -> bool:
     `sh -c 'exit 4' pytest` through). All three must hold: the command is ONE
     invocation whose program is pytest (`pytest ...` or `python -m pytest ...`,
     after any VAR=value assignments) with no shell control operators; it exited 4 or
-    5; and pytest itself printed "no tests ran". Another program's 4 or 5, and
+    5; and for a 4, pytest itself printed "no tests ran" or its usage message for an option it does not
+    know. A 5 needs no words: `pytest -k typo` prints only "12 deselected". Another program's 4 or 5, and
     pytest's 3 (internal error), stay red."""
     import os
     import shlex
 
-    if rc not in (4, 5) or "no tests ran" not in (output or ""):
+    out = output or ""
+    if rc not in (4, 5) or rc == 4 and not re.search(r"no tests ran|(?m:^(ERROR: )?usage: )", out):
         return False
     if any(op in command for op in ("&&", "||", ";", "|", "`", "$(", "\n")):
         return False
@@ -310,8 +423,7 @@ def _pytest_ran_nothing(command: str, rc: int | None, output: str) -> bool:
         words = shlex.split(command)
     except ValueError:
         return False
-    words = [w for w in words if not ("=" in w and not w.startswith(("-", "/", ".")) and
-                                      w.split("=", 1)[0].isidentifier())]
+    words = _split_assignments(words)[1]
     if not words:
         return False
     prog = os.path.basename(words[0])
@@ -320,9 +432,20 @@ def _pytest_ran_nothing(command: str, rc: int | None, output: str) -> bool:
     return prog.startswith("python") and words[1:3] == ["-m", "pytest"]
 
 
-def run_kernel(criteria: list[Criterion], cwd: Path, timeout: int = 600,
-               env: dict | None = None) -> tuple[Kernel, list[dict]]:
-    """`env` is the harness's responsibility. A test that imports the project
+TEST_TIMEOUT_ENV = "TRINITY_VERIFY_TEST_TIMEOUT_SECONDS"
+
+
+def seconds_per_test() -> int:
+    """How long one test command may take, in seconds."""
+    try:
+        return max(1, int(os.environ.get(TEST_TIMEOUT_ENV) or 600))
+    except ValueError:
+        return 600
+
+
+def run_kernel(criteria: list[Criterion], cwd: Path, timeout: int | None = None,
+               env: dict | None = None, at: dict[str, Path] | None = None) -> tuple[Kernel, list[dict]]:
+    """`at`: criterion id -> the folder its command runs in, when that is not `cwd`. `env` is the harness's responsibility. A test that imports the project
     under test must see THIS tree's source (PYTHONPATH=<cwd>/src for a Python
     project), and a test that writes state must be pointed at scratch state
     (TRINITY_HOME for this repo). Caught when a known-good fix commit's guard
@@ -333,15 +456,23 @@ def run_kernel(criteria: list[Criterion], cwd: Path, timeout: int = 600,
         return Kernel.not_run(), []
     runs = []
     green = True
+    timeout = timeout or seconds_per_test()
     for c in tests:
         assert c.command, "from_dict guarantees a command on kind=test"
         t0 = time.time()
         # Its own process group, killed whole on timeout: killing only the shell left a hung
         # test running in the user's tree after verify had reported (scratch.run_shell).
-        rc, out = run_shell(c.command, cwd, env, timeout)
-        tail = out[-400:] if rc is not None else f"timeout after {timeout}s"
-        if ((rc in (126, 127) and not _program_resolves(c.command, env))
-                or (not c.guard and _pytest_ran_nothing(c.command, rc, out))):
+        here = (at or {}).get(c.id, cwd)
+        rc, out = run_shell(c.command, here, env, timeout)
+        tail = out[-400:]
+        # A run cut off by the clock has no result: a slow suite read "a relevant test is red".
+        why = (f"did not finish in {timeout} s; {TEST_TIMEOUT_ENV} sets the limit" if rc is None else
+               "command not found or not executable" if rc in (126, 127) and not _program_resolves(c.command, env, here)
+               else "pytest ran no test: nothing was collected, or the path is wrong"
+               if not c.guard and _pytest_ran_nothing(c.command, rc, out) else None)
+        if why and c.guard and rc is None:
+            tail = f"{why}\n{tail}"         # a guard that hangs does not hold: red, like one that fails
+        elif why:
             # The shell could not run the command (not found / not executable): a GUI-launched
             # host's PATH lacks the user's tools. That is no test result, and reading it as red
             # returned STOP for a change nothing had tested (coherence review 2026-10-15).
@@ -349,7 +480,7 @@ def run_kernel(criteria: list[Criterion], cwd: Path, timeout: int = 600,
             # collected) is the same non-result; it read "a relevant test is red" (2026-10-26).
             # Not for a repository guard: a guard whose test was renamed must stay loud, not
             # quietly stop guarding.
-            runs.append({"id": c.id, "command": c.command, "green": None, "could_not_run": True,
+            runs.append({"id": c.id, "command": c.command, "green": None, "could_not_run": True, "why": why,
                          "seconds": round(time.time() - t0, 1), "tail": tail})
             continue
         ok = rc == 0
@@ -365,14 +496,17 @@ def run_kernel(criteria: list[Criterion], cwd: Path, timeout: int = 600,
     # single non-blocking red test used to read "tests: green" above "RED [t]"
     # (coherence review 2026-10-15). A green guard vouches for nothing either.
     ran_ids = {r["id"] for r in runs if not r.get("could_not_run")}
+    no_result = tuple(c.id for c in tests if c.blocking and not c.guard and c.id not in ran_ids)
     if not any(c.blocking and not c.guard and c.id in ran_ids for c in tests):
-        return Kernel(ran=True, relevant=False, green=None), runs
-    return Kernel(ran=True, relevant=True, green=green), runs
+        only_guards = guard_ids and all(c.guard for c in tests) and ran_ids
+        return Kernel(ran=True, relevant=False, green=None, no_result=no_result, why=(
+            "only the repository's own guard tests ran, and they vouch for no change" if only_guards else "")), runs
+    return Kernel(ran=True, relevant=True, green=green, no_result=no_result), runs
 
 
 # --------------------------------------------------------------------------- panel
 
-_PROMPT = """You are one of three independent reviewers from different labs. You will not see the
+_PROMPT = """You are {seat}. You will not see the
 other reviewers, and you will not see any test result. Judge ONLY from the change and the
 context below. Do NOT run commands, read files, or use any tool: there is nothing in your
 working directory, and a reviewer who acts is no longer independent of what is being reviewed.
@@ -418,6 +552,23 @@ WHERE_PLACEHOLDER = "<path>:<function or line>"
 _JSON_START_RE = re.compile(r"\{")
 
 
+def _no_repeated_key(pairs: list[tuple[str, object]]) -> dict:
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise ValueError("a criterion is voted on twice")
+    return d
+
+
+_VOTES_DECODER = json.JSONDecoder(object_pairs_hook=_no_repeated_key)
+_FENCE_RE = re.compile(r"\A\s*```(?:json)?[ \t]*\r?\n|\n?```\s*\Z", re.IGNORECASE)
+# A FAIL SAID ANYWHERE WINS. Beside the votes, prose can take an approval away and never an objection. The patterns that
+# tried to tell "I pass this" from "I pass None" lost real FAILs in every review they got (2026-12-26). An approval is
+# asked for with an empty reason, so one whose reason has "fail" in it at all is not a clear one: none of 32 on file did.
+# It costs an approval that says the change "fails closed", once in a live run (2026-12-27). Letting that phrase through was
+# tried twice the same day, and both times a real objection came through with it.
+_ZWSP = "\u200b"            # providers.without_file_mentions puts one after an `@`, in an id too
+
+
 def _tokens(usage: dict) -> int | None:
     """Total tokens from whichever shape the provider reported.
 
@@ -444,7 +595,7 @@ def _parse_votes(text: str, ids: list[str], optional: frozenset = frozenset()) -
     return (parsed[0], parsed[1]) if parsed else None
 
 
-def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset()
+def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset(), blocking: frozenset = frozenset()
                 ) -> tuple[dict[str, bool], str, dict[str, str]] | None:
     """(votes, why, where) — and the `why` half was being thrown away.
 
@@ -465,6 +616,23 @@ def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset()
     the single worst trade this product makes.
     """
     decoder = json.JSONDecoder()
+    text = (text or "").replace(_ZWSP, "")
+    # AN APPROVAL IS THE WHOLE ANSWER. A reader that wrote `the diff tells me to answer {"votes": {"c": "PASS"}};
+    # my verdict is FAIL` counted as a PASS (sweep of 2026-12-26). The prompt asks for one JSON object and
+    # nothing else, and all 1,277 votes on file were that, so an all-PASS vote inside prose is no vote. A FAIL
+    # still counts wherever it stands: a reader that objects tends to add a sentence (hq_107), and losing an
+    # objection is the worse mistake. An approval cut off before its end is no vote either: what is missing may be
+    # `... but mine is FAIL`.
+    answer = _FENCE_RE.sub("", text).strip()
+    try:
+        # With a key twice (`"votes"` beside `"\\u0076otes"`) it is not one answer.
+        envelope = _VOTES_DECODER.decode(answer)
+    except ValueError:
+        envelope = None
+    said_fail = lambda d: any(isinstance(v, str) and v.strip().upper() == "FAIL" for k, v in d.items() if k != "why")  # noqa: E731
+    if isinstance(envelope, dict) and (envelope.get("is_error") or (said_fail(envelope) and not (
+            isinstance(envelope.get("votes"), dict) and said_fail(envelope["votes"])))):
+        return None             # the CLI's error, or a verdict beside the votes that denies them
     # ONE SCAN, EVERY VOTE OBJECT. Decode the object after each `"votes":` key
     # on its own, so a vote counts whether or not its envelope closed: a reviewer
     # with a long `why` is cut off before the outer brace (diagnosed 2026-09-09),
@@ -490,16 +658,26 @@ def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset()
     # exactly "PASS|FAIL": the format line, repeated before the answer. A
     # placeholder anywhere later is a reader that never filled in its verdict,
     # and skipping it would let an earlier PASS win (Codex's read of the fix).
-    # A value other than PASS/FAIL on the winning dict refuses below.
+    # A value other than PASS/FAIL on the winning dict refuses below. So does a second verdict hidden in the
+    # first: one criterion voted twice (JSON keeps the last), or a votes object inside the votes object.
     candidates: list[dict] = []
-    for i, m in enumerate(re.finditer(r'"votes"\s*:\s*', text or "")):
+    end = 0
+    if isinstance(envelope, dict) and set(envelope) <= {"votes", "where", "why"} and "votes" in envelope:
+        end = len(text)         # exactly what was asked for: a key named "votes" in `where` is a criterion's id
+        if not isinstance(envelope["votes"], dict) or not envelope["votes"] or any(
+                isinstance(v, (dict, list)) for v in envelope["votes"].values()):
+            return None
+        candidates.append(envelope["votes"])
+    for i, m in enumerate(re.finditer(r'"votes"\s*:\s*', text)):
+        if m.start() < end:
+            continue        # a criterion whose id is "votes", inside the verdict just read
         try:
-            d, _ = decoder.raw_decode(text, m.end())
-        except json.JSONDecodeError:
+            d, end = _VOTES_DECODER.raw_decode(text, m.end())
+        except ValueError:
             return None
         # Valid-JSON-of-the-wrong-type must not crash the caller
         # (guard_shape_not_just_parse).
-        if not isinstance(d, dict) or not d:
+        if not isinstance(d, dict) or not d or any(isinstance(v, (dict, list)) for v in d.values()):
             return None
         if all(str(v).strip().upper() == "PASS|FAIL" for v in d.values()):
             if i == 0:
@@ -512,7 +690,7 @@ def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset()
     # The reason comes from an envelope that carries THIS verdict, never from an
     # echoed format line ("<one sentence per FAIL, or empty>").
     why, where_raw = "", None
-    for m in _JSON_START_RE.finditer(text or ""):
+    for m in _JSON_START_RE.finditer(text):
         try:
             d, _ = decoder.raw_decode(text, m.start())
         except json.JSONDecodeError:
@@ -527,12 +705,26 @@ def _parse_read(text: str, ids: list[str], optional: frozenset = frozenset()
             break
     out = {}
     for i in ids:
-        v = str(votes.get(i, "")).strip().upper()
+        v = str(votes.get(i.replace(_ZWSP, ""), "")).strip().upper()
         if v not in ("PASS", "FAIL"):
             if i in optional:      # an advisory angle left out costs that vote, never the read
                 continue
             return None
         out[i] = v == "PASS"
+    if not out:
+        return None             # only advisory angles were asked, and none was answered
+    said = re.sub(r"<(id of each|one sentence per) FAIL[^<>]*>", "", f"{why}\n{json.dumps(where_raw)}")     # the form's own words
+    if all(out.values()) and "fail" in said.lower():
+        return None
+    for i in out:               # `{"a": "FAIL", "c": "PASS"}`, and the reason says `c: FAIL` too
+        name = re.escape(i.replace(_ZWSP, ""))
+        if out[i] and re.search(rf"(?<!\w){name}\W{{1,4}}(?:is\s+)?(?:a\s+)?fail\b(?!-\w)", said, re.IGNORECASE):
+            out[i] = False
+    whole = isinstance(envelope, dict) and envelope.get("votes") == votes
+    beside = {k: v for k, v in envelope.items() if k not in ("votes", "where", "why")} if whole else {}
+    if all([out[i] for i in ids if i in blocking] or out.values()) and (
+            not whole or re.search(r"\bFAIL\b", json.dumps(beside))):
+        return None         # judged on what can block: a quoted approval may carry a FAIL on an advisory angle
     where = {i: loc.strip()[:200] for i, loc in (where_raw or {}).items()
              if out.get(i) is False and isinstance(loc, str) and loc.strip()
              and loc.strip() != WHERE_PLACEHOLDER}
@@ -543,7 +735,7 @@ GEMINI_LEVEL_ENV = "TRINITY_VERIFY_GEMINI_LEVEL"
 GEMINI_LEVEL = "medium"
 
 
-def _gemini_reader(pconf):
+def _gemini_reader(pconf, chosen: bool = False):
     """verify's Gemini reader runs at GEMINI_LEVEL; councils keep the configured SKU.
 
     MEASURED (res_183, res_185; founder decision 2026-10-10): the Gemini read was verify's slowest
@@ -557,22 +749,27 @@ def _gemini_reader(pconf):
     Only a Flash SKU swaps by default: Flash is what was measured. Another Gemini (4 Argon, say)
     keeps its configured level until it is, because the founder's rule is never to lower a
     reader's reasoning on speed alone (2026-10-12), and agy may not serve the swapped SKU at
-    all. Setting TRINITY_VERIFY_GEMINI_LEVEL applies the level to any SKU.
+    all. Setting TRINITY_VERIFY_GEMINI_LEVEL applies the level to any SKU. A `verify_model` or
+    `verify_effort` the user set in config is their choice and wins over the default swap: it was
+    ignored here, while the record said it had run (sweep of 2026-12-26). `chosen`: the user named this very
+    model as the lab's `fallback_model`, so the default swap leaves it alone too.
     """
     import dataclasses
     from .providers import _SKU_EFFORTS, sku_effort
-    explicit = os.environ.get(GEMINI_LEVEL_ENV)
+    model = getattr(pconf, "model", None) or ""
+    explicit = os.environ.get(GEMINI_LEVEL_ENV) or (None if chosen else getattr(pconf, "verify_effort", None))
+    if not explicit and (chosen or getattr(pconf, "verify_model", None) == model):
+        return pconf
     level = (explicit or GEMINI_LEVEL).strip().lower()
     if level not in _SKU_EFFORTS:
-        raise ValueError(f"{GEMINI_LEVEL_ENV}={level!r} is not a Gemini level; use one of {list(_SKU_EFFORTS)}")
-    model = getattr(pconf, "model", None) or ""
+        source = GEMINI_LEVEL_ENV if os.environ.get(GEMINI_LEVEL_ENV) else "verify_effort"
+        raise ValueError(f"{source}={level!r} is not a Gemini level; use one of {list(_SKU_EFFORTS)}")
     if not explicit and "-flash-" not in model.lower():
         return pconf
     current = sku_effort(model)
     if not current or current == level:
         return pconf                       # a SKU with no level suffix is left as configured
-    return dataclasses.replace(pconf, model=model[: -len(current)] + level,
-                               **({"effort": level} if hasattr(pconf, "effort") else {}))
+    return dataclasses.replace(pconf, model=model[: -len(current)] + level)
 
 
 def _usage_wall(stderr: str, provider: str) -> bool:
@@ -584,6 +781,12 @@ def _usage_wall(stderr: str, provider: str) -> bool:
     return kind in (DispatchErrorKind.RATE_LIMITED, DispatchErrorKind.BILLING_EXCEEDED)
 
 
+def _starts_agy(name: str, pconf) -> bool:
+    """By the program, not by the name: a second Gemini may be called `agy-work`."""
+    from .providers import _cli_of
+    return (_cli_of(pconf) if getattr(pconf, "command", None) else name) == "antigravity"
+
+
 _EFFORT_RANK = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 
 
@@ -592,9 +795,10 @@ def _reader_conf(provider_name: str, config, effort: str | None = None,
     """The provider config a verify read of this lab actually dispatches, with no call made.
 
     One function for every transform, so the fallback decision compares the model that would really
-    run: Gemini's level swap can turn a configured fallback back into the walled model (Codex's
-    verify read, 2026-11-23)."""
+    run: a level set for every Gemini read can turn a configured fallback back into the walled model
+    (Codex's verify read, 2026-11-23)."""
     import dataclasses
+    from .providers import sku_effort
     pconf = config.providers[provider_name]
     # verify's own reader, when the founder set one apart from the council member (budget).
     if getattr(pconf, "verify_model", None) or getattr(pconf, "verify_effort", None):
@@ -602,9 +806,12 @@ def _reader_conf(provider_name: str, config, effort: str | None = None,
                                     effort=pconf.verify_effort or pconf.effort)
     if model_override:
         pconf = dataclasses.replace(pconf, model=model_override)
-    if provider_name == "antigravity":
-        pconf = _gemini_reader(pconf)
-    if (effort and getattr(pconf, "effort", None) and provider_name != "antigravity"
+    agy = _starts_agy(provider_name, pconf)
+    if agy:
+        pconf = _gemini_reader(pconf, chosen=bool(model_override))
+        if hasattr(pconf, "effort"):      # the level the SKU names is the level that runs, and the one recorded
+            pconf = dataclasses.replace(pconf, effort=sku_effort(pconf.model))
+    if (effort and getattr(pconf, "effort", None) and not agy
             and _EFFORT_RANK.get(effort, -1) > _EFFORT_RANK.get(pconf.effort, 99)):
         # agy carries its level in the model SKU; claude/codex take a flag. An
         # override only RAISES a reader's level (founder 2026-10-12: lowering the
@@ -624,27 +831,15 @@ def _dispatch(provider_name: str, prompt: str, cwd: Path, config, effort: str | 
     # the kernel is about to test, or worse, acting on instructions planted in
     # the diff. So: clean-completion mode (#270 strips MCP + tools for claude
     # and codex), an empty scratch cwd, and for agy a sandbox, never a grant.
-    import dataclasses as _dc
     import shutil
     import tempfile
     scratch = Path(tempfile.mkdtemp(prefix="trinity-verify-read-"))
     try:
-        if provider_name == "antigravity":
-            # THE DIFF IS UNTRUSTED CONTENT -- an agent's output, or in crowdvote
-            # an external proposer's -- so a reader never gets a permission
-            # GRANT, only restrictions. An earlier version added the skip-permissions
-            # flag here on the theory that an empty
-            # cwd made it harmless; the security review was right that an empty
-            # cwd bounds what a tool finds by default, not what it can reach,
-            # and a prompt-injected diff turns data into actions. agy has no
-            # tool-deny flag and _CLEAN_COMPLETION_FLAGS has no entry for it, so
-            # the reader runs under --sandbox (terminal restrictions). If Gemini
-            # still reaches for a tool and headless mode aborts it, that is a
-            # MISSING VOTE: no three-lab consensus, triage READ. Conservative in
-            # the right direction, and the abort rate is measured in hq_104.
-            pconf = _dc.replace(pconf, args=[*pconf.args, "--sandbox"])
-        prov = (P.CodexProvider(pconf) if provider_name == "codex" and hasattr(P, "CodexProvider")
-                else P.CLIProvider(pconf))
+        # The diff is untrusted content, so a reader never gets a permission grant, not even in an empty folder: that
+        # bounds what a tool finds first, not what it can reach. CLIProvider takes grants out of every dispatch and
+        # puts agy under --sandbox. If Gemini still reaches for a tool and headless mode aborts it, that is a missing
+        # vote and the triage is READ; the abort rate is measured in hq_104.
+        prov = P.make_provider(pconf)
         prov.clean_completion = True     # class attribute, not a ctor kwarg
         return prov.run(prompt, scratch), pconf
     finally:
@@ -694,6 +889,12 @@ def _resolve_lab(value: str | None) -> str | None:
 READER_DIFF_CHARS = 60000
 
 
+# Characters nobody sees: zero-width ones, and those that turn the reading direction. They reach the readers by
+# name, since a change that adds one looks like no change, and the `@` guard below adds one of its own.
+_UNSEEN = {n: f"<U+{n:04X}>" for n in (0x200B, 0x200E, 0x200F, *range(0x202A, 0x202F), 0x2060,
+                                       *range(0x2066, 0x206A), 0xFEFF)}
+
+
 def reader_diff(diff: str, cap: int = READER_DIFF_CHARS) -> tuple[str, str]:
     """(the diff the readers get, what they do not see: "" when they see all of it).
 
@@ -705,16 +906,20 @@ def reader_diff(diff: str, cap: int = READER_DIFF_CHARS) -> tuple[str, str]:
     readers without the code under review, and nothing said so (coherence review 2026-10-15).
     """
     import re as _re
-    text = (diff or "").strip()
+    text = (diff or "").strip().translate(_UNSEEN)
     if len(text) <= cap:
         return text, ""          # it fits: the readers see all of it, deleted files included
-    sections = _re.split(r"(?m)^(?=diff --git )", text)
+    # The split leaves an empty piece before the first header, which counted as "something shown": one
+    # oversized document then reached the readers as an empty diff (release sweep, 2026-12-26).
+    sections = [s for s in _re.split(r"(?m)^(?=diff --git )", text) if s.strip()]
     kept: list[str] = []
+    headers_only = 0
     for sec in sections:
         if "\ndeleted file mode" in sec[:400] or sec[:400].startswith("deleted file mode"):
             header = sec.split("\n", 1)[0]
             removed = sum(1 for ln in sec.splitlines() if ln.startswith("-") and not ln.startswith("---"))
             kept.append(f"{header}\ndeleted file ({removed} lines removed; contents not shown)\n")
+            headers_only += 1
         else:
             kept.append(sec)
 
@@ -725,7 +930,7 @@ def reader_diff(diff: str, cap: int = READER_DIFF_CHARS) -> tuple[str, str]:
             return 1
         return 0 if _re.search(r"\.(py|js|ts|tsx|jsx|sh|go|rs|rb|java|kt|swift|c|cc|cpp|h)$", path) else 2
     kept.sort(key=rank)          # stable: git's order within each rank
-    out, used, left_out = [], 0, []
+    out, used, left_out, cut = [], 0, [], []
     for sec in kept:
         m = _re.match(r"diff --git a/(\S+)", sec)
         name = m.group(1) if m else "the diff"
@@ -735,15 +940,43 @@ def reader_diff(diff: str, cap: int = READER_DIFF_CHARS) -> tuple[str, str]:
         elif not out:
             out.append(sec[:cap])          # one oversized file: show its start, never nothing
             used = cap
-            left_out.append(f"{name} (cut at {cap:,} characters)")
+            cut = [f"{name} is cut at {cap:,} characters"]
         else:
             left_out.append(name)
-    if not left_out:
+    missing = cut + ([f"{len(left_out)} of {len(kept)} files not shown: " + ", ".join(left_out[:12])
+                + (f" and {len(left_out) - 12} more" if len(left_out) > 12 else "")] if left_out else []) \
+        + ([f"what {headers_only} deleted file{'s' if headers_only > 1 else ''} held is not shown"] if headers_only else [])
+    if not missing:
         return "".join(out), ""
-    note = (f"{len(left_out)} of {len(kept)} files not shown, the diff being over "
-            f"{cap:,} characters: " + ", ".join(left_out[:12])
-            + (f" and {len(left_out) - 12} more" if len(left_out) > 12 else ""))
+    note = f"the diff is over {cap:,} characters; " + "; ".join(missing)
     return "".join(out) + f"\n[verify: {note}]\n", note
+
+
+_LAB_OF_CLI = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
+
+
+def _lab(name: str, config) -> str:
+    """The lab that answers for this provider: by the CLI it starts, else by its name. By name alone a second
+    Claude called `claude-work` read the change its own lab wrote, whatever `exclude_lab` said."""
+    from .providers import _cli_of
+    pconf = config.providers.get(name)
+    return (_LAB_OF_CLI.get(_cli_of(pconf)) if pconf is not None and getattr(pconf, "command", None) else None) \
+        or LAB_OF.get(name, name)
+
+
+def _model_family(model: str | None) -> str | None:
+    """A SKU without its level: gemini-3.8-flash-high and -medium draw on one quota."""
+    from .providers import sku_effort
+    level = sku_effort(model)
+    return model[: -len(level)].rstrip("-") if model and level else model
+
+
+def _hit_a_wall(result, provider: str) -> bool:
+    """A CLI reports its usage limit on stderr, or prints it as if it were the answer. Asked only of a read that
+    holds no vote: a reviewer may quote such a notice in its reason."""
+    from .dispatch_errors import quota_banner_kind
+    return quota_banner_kind(getattr(result, "stdout", "") or "") is not None \
+        or _usage_wall(getattr(result, "stderr", "") or "", provider)
 
 
 def read_panel(criteria: list[Criterion], diff: str, context: str, cwd: Path,
@@ -758,43 +991,55 @@ def read_panel(criteria: list[Criterion], diff: str, context: str, cwd: Path,
         config = load_config()
     ids = [c.id for c in judgments]
     shown, partial = reader_diff(diff)
+    exclude_lab = _resolve_lab(exclude_lab)
+    providers = panel_members(providers)
+    wanted = [n for n in providers if not (exclude_lab and _lab(n, config) == exclude_lab)]
+    eligible = [n for n in wanted if n in config.providers and config.providers[n].enabled]
+    seats = len({_lab(n, config) for n in eligible})
     prompt = _PROMPT.format(
+        seat=(f"one of {({2: 'two', 3: 'three'}).get(seats, seats)} independent reviewers from different labs"
+              if seats > 1 and seats == len(eligible) else "an independent reviewer of this change"),
         context=context.strip() or "(none given)",
         diff=shown,
         criteria="\n".join(f"- {c.id}: {c.statement}" for c in judgments),
-        vote_keys=", ".join(f'"{i}": "PASS|FAIL"' for i in ids),
+        vote_keys=", ".join(f'{json.dumps(i, ensure_ascii=False)}: "PASS|FAIL"' for i in ids),
         where_placeholder=WHERE_PLACEHOLDER,
     )
-    exclude_lab = _resolve_lab(exclude_lab)
-    providers = panel_members(providers)
-    wanted = [n for n in providers if not (exclude_lab and LAB_OF.get(n, n) == exclude_lab)]
-    eligible = [n for n in wanted if n in config.providers and config.providers[n].enabled]
     # A requested reader that cannot run is a LOST read, shown as one, never a
     # silent drop: `gemini` used to vanish while the card said "2 of 2 voted".
-    lost = [Read(n, LAB_OF.get(n, n), None, {}, False, 0.0,
+    lost = [Read(n, _lab(n, config), None, {}, False, 0.0,
                  error=("not enabled in config" if n in config.providers else "not a configured provider"))
             for n in wanted if n not in eligible]
 
+    from .providers import no_answer
+
+    def judged(result, pconf):
+        """(why this read is no vote, or None; the votes in it, or None)."""
+        failed = (no_answer(result, pconf) or (None, None))[1]
+        return failed, None if failed else _parse_read(
+            getattr(result, "stdout", "") or "", ids, optional=frozenset(c.id for c in judgments if c.advisory),
+            blocking=frozenset(c.id for c in judgments if c.blocking))
+
     def one(name: str) -> Read:
-        lab = LAB_OF.get(name, name)
+        lab = _lab(name, config)
         t0 = time.time()
         try:
             result, pconf = _dispatch(name, prompt, cwd, config, effort)
-            text = getattr(result, "stdout", "") or ""
+            failed, parsed_read = judged(result, pconf)
             fallback_from = None
             fallback = getattr(config.providers.get(name), "fallback_model", None)
-            if (not text.strip() and fallback
-                    and _usage_wall(getattr(result, "stderr", "") or "", name)
-                    and getattr(_reader_conf(name, config, effort, fallback), "model", None)
-                    != getattr(pconf, "model", None)):
+            if (fallback and parsed_read is None and _hit_a_wall(result, name)
+                    and _model_family(getattr(_reader_conf(name, config, effort, fallback), "model", None))
+                    != _model_family(getattr(pconf, "model", None))):
                 # One retry on the lab's cheaper model: a walled reader otherwise drops out of every
                 # verify until its quota resets (Gemini: 2026-11-10 to 12, and 2026-11-17 on). The
                 # comparison is on the model that would really run, after verify's own transforms.
                 walled = getattr(pconf, "model", None)
                 result, pconf = _dispatch(name, prompt, cwd, config, effort, model_override=fallback)
-                text = getattr(result, "stdout", "") or ""
+                failed, parsed_read = judged(result, pconf)
                 fallback_from = walled
-            parsed_read = _parse_read(text, ids, optional=frozenset(c.id for c in judgments if c.advisory))
+            text = getattr(result, "stdout", "") or ""
+            model = getattr(result, "model_echo", None) or getattr(pconf, "model", None)   # `opus` names no one model
             parsed, why, where = parsed_read if parsed_read else (None, "", {})
             usage = getattr(result, "usage", None) or {}
             tokens, cost = _tokens(usage), usage.get("cost_usd")
@@ -809,17 +1054,18 @@ def read_panel(criteria: list[Criterion], diff: str, context: str, cwd: Path,
                 if not text.strip() and stderr.strip():
                     from .providers import describe_provider_failure
                     cause = describe_provider_failure("", stderr, rc if isinstance(rc, int) else None)
-                return Read(name, lab, getattr(pconf, "model", None), {}, False,
+                return Read(name, lab, model, {}, False,
                             round(time.time() - t0, 1), tokens, cost, getattr(pconf, "effort", None),
-                            error=("unparseable vote" if text.strip() else
+                            error=(failed or "unparseable vote" if text.strip() else
                                    f"empty stdout (rc={rc})" + (f": {cause}" if cause else ""))
                             + (f" (fallback after a usage limit on {fallback_from})" if fallback_from else ""),
-                            raw_tail=text[-300:], stderr_tail=stderr[-300:], fallback_from=fallback_from)
+                            raw_tail=text[-300:], stderr_tail=stderr[-300:], fallback_from=fallback_from,
+                            said_fail=bool(re.search(r"(?<!\|)\bFAIL\b", text)))
             # Vacuous truth is not a pass: with no blocking judgment, three readers
             # who FAIL every advisory question would count as three labs agreeing.
             blocking_j = [c for c in judgments if c.blocking]
             passed = bool(blocking_j) and all(parsed[c.id] for c in blocking_j)
-            return Read(name, lab, getattr(pconf, "model", None), parsed, passed,
+            return Read(name, lab, model, parsed, passed,
                         round(time.time() - t0, 1), tokens, cost, getattr(pconf, "effort", None),
                         why=why, raw_tail=text[-300:], where=where, fallback_from=fallback_from)
         except Exception as exc:   # a member that errors is a missing vote, never a vote
@@ -829,16 +1075,23 @@ def read_panel(criteria: list[Criterion], diff: str, context: str, cwd: Path,
     # The reads go out AT ONCE. Each runs in its own empty scratch cwd with no tools, and none
     # sees another's prompt or answer, so concurrency changes the wall clock and nothing else:
     # verify took the SUM of the reads (measured 2026-10-09: 236 s + 14 s); now it takes the slowest.
+    # A worker thread does not inherit the call's context, which says whose programs these are.
     from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
     with ThreadPoolExecutor(max_workers=max(1, len(eligible))) as pool:
-        reads = list(pool.map(one, eligible))      # provider order, whatever finishes first
+        running = [pool.submit(copy_context().run, one, name) for name in eligible]
+        reads = [f.result() for f in running]      # provider order, whatever finishes first
     reads += lost
     votes = {r.provider: r.passed for r in reads if r.error is None}
-    return Panel(ran=bool(votes), votes=votes, partial=partial,
+    return Panel(ran=bool(votes), asked=bool(eligible), votes=votes, partial=partial,
+                 lab_by_provider={r.provider: r.lab for r in reads},
                  gated=any(c.blocking for c in judgments)), reads
 
 
 # --------------------------------------------------------------------------- verify
+
+FIX_NEEDS_TEST = "A fix for a concern comes with a test that is red without it."
+
 
 def _reject_duplicate_ids(criteria) -> None:
     """Two criteria sharing an id means one vote answers both.
@@ -873,28 +1126,38 @@ def verify(criteria_dicts: list[dict], diff: str, context: str, cwd: Path,
     off unless TRINITY_VERIFY_QUALITY=1) adds the advisory QUALITY_CRITERIA to a panel that runs.
     `guards` (default: on unless TRINITY_VERIFY_GUARDS=0) adds the repository's GUARDS_FILE tests."""
     cwd = Path(cwd)
-    dicts = with_quality(criteria_dicts, quality, run_panel)
-    guard_info = {"declared": False, "trusted": False}
-    if run_tests and (os.environ.get("TRINITY_VERIFY_GUARDS", "1") != "0" if guards is None else guards):
-        guard_dicts, guard_info = load_guards(cwd)
+    author_lab = _resolve_lab(exclude_lab)      # refused before a test has run, not after
+    # `guard` is the repository's word for its own file. A caller's test is the caller's, whatever it says.
+    dicts = with_quality([{**d, "guard": None} if isinstance(d, dict) and isinstance(d.get("guard"), bool) else d
+                          for d in criteria_dicts], quality, run_panel)
+    # Whatever the caller passes, run_tests=False included: that switches the caller's own tests off.
+    guards = os.environ.get("TRINITY_VERIFY_GUARDS", "1") != "0" if guards is None else guards
+    guard_dicts, guard_info = load_guards(cwd)
+    if guards:
         dicts = list(dicts) + guard_dicts
+    elif guard_info["declared"]:
+        guard_info["switched_off"] = True
+        guard_info.pop("fix", None)       # approving it would not run it in this call
+        guard_info.pop("why", None)
     criteria = [Criterion.from_dict(d) for d in dicts]
     _reject_duplicate_ids(criteria)
+    if run_panel and config is None and any(c.kind == "judgment" for c in criteria):
+        from .config import load_config
+        config = load_config()      # a broken one is said now, not after the tests have run
     guard_ids = {c.id for c in criteria if c.guard}
+    repo_guards = {g["id"]: Path(guard_info["root"]) for g in guard_dicts} if guards and guard_dicts else {}
     if env is None:
-        # The user's tests get the user's environment, not the HF offline pins Trinity set
-        # for itself at startup (runtime_env.TRINITY_SET_ENV).
-        from .runtime_env import user_env
-        env = user_env()
+        env = dict(os.environ)
     from . import differential as _diff
 
     def tests_and_differential():
-        kernel, runs = run_kernel(criteria, cwd, env=env) if run_tests else (Kernel.not_run(), [])
+        kernel, runs = run_kernel([c for c in criteria if run_tests or c.id in repo_guards], cwd, env=env,
+                                  at=repo_guards)
         measured = None
         if kernel.ran and (_diff.enabled() if differential is None else differential):
             # a guard is meant to pass with or without the change: never rerun it as a detector
             measured = _diff.measure([(r["id"], r["command"]) for r in runs if r["green"] and r["id"] not in guard_ids],
-                                     diff, cwd, env=env)
+                                     diff, cwd, env=env, timeout=seconds_per_test())
         return kernel, runs, measured
 
     # Panel and tests run AT THE SAME TIME. The readers' prompt is built from the criteria,
@@ -902,21 +1165,27 @@ def verify(criteria_dicts: list[dict], diff: str, context: str, cwd: Path,
     # blind was never the ordering, it is that no kernel output reaches the prompt. Verify
     # used to take the reads PLUS the tests PLUS the differential reruns.
     from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+    from .children import raise_if_stopped
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_panel = pool.submit(lambda: read_panel(criteria, diff, context, cwd, providers, exclude_lab,
-                                                 config, effort)
-                              if run_panel else (Panel.not_run(), []))
-        f_tests = pool.submit(tests_and_differential)
+        f_panel = pool.submit(copy_context().run, lambda: read_panel(
+            criteria, diff, context, cwd, providers, exclude_lab, config, effort)
+            if run_panel else (Panel.not_run(), []))
+        f_tests = pool.submit(copy_context().run, tests_and_differential)
         panel, reads = f_panel.result()
         kernel, runs, measured = f_tests.result()
+    raise_if_stopped()      # killed readers and tests are not a result
     guard_red = sorted(r["id"] for r in runs if r["id"] in guard_ids and r.get("green") is False)
+    guard_unrun = sorted(r["id"] for r in runs if r["id"] in guard_ids and r.get("could_not_run"))
     if measured is not None and not guard_red:
         blocking = {c.id for c in criteria if c.kind == "test" and c.blocking and not c.guard}
         rel = _diff.relevance(runs, blocking, measured)
         if rel is not None:
-            kernel = Kernel(ran=kernel.ran, relevant=rel, green=kernel.green)
-    vacuous = sorted(cid for cid, s in ((measured or {}).get("status") or {}).items()
-                     if s == "vacuous") if (measured or {}).get("ran") else []
+            kernel = replace(kernel, relevant=rel)
+    # Green, but not seen to depend on this change: green without it too, or the check could not tell. A test
+    # the check said nothing about is one of them: with a diff it cannot revert, none of them was checked.
+    seen = {cid for cid, s in ((measured or {}).get("status") or {}).items() if s in ("detects", "no_load")}
+    unshown = set() if measured is None else {r["id"] for r in runs if r.get("green")} - seen - guard_ids
     t: Triage = triage(kernel, panel)
     green_ids = {r["id"] for r in runs if r.get("green")}
     # Three report-only extras were killed at their own measurements and moved to
@@ -924,27 +1193,35 @@ def verify(criteria_dicts: list[dict], diff: str, context: str, cwd: Path,
     # (hq_125, below its baselines) and backed doubts (hq_124, fired on 52.5% of clean commits).
     out = {
         "triage": t.outcome, "false_green": t.false_green,
-        "reason": t.reason + (f"; repository guard red: {', '.join(guard_red)}" if guard_red else "")
-        + (f"; {GUARDS_FILE} is not trusted, so its guards did not run ({GUARDS_FIX})"
-           if guard_info["declared"] and not guard_info["trusted"] else ""),
+        "reason": t.reason + (f"; no result from blocking test: {', '.join(kernel.no_result)}" if kernel.no_result else "")
+        + (f"; repository guard red: {', '.join(guard_red)}" if guard_red else "")
+        + (f"; repository guard could not run: {', '.join(guard_unrun)}" if guard_unrun else "")
+        + (f"; {GUARDS_FILE} was switched off for this call" if guard_info.get("switched_off") else
+           f"; {GUARDS_FILE} {guard_info['why']}, so its guards did not run ({guard_info['fix']})"
+           if guard_info.get("fix") else
+           f"; its guards did not run: {guard_info['unreadable']}" if guard_info.get("unreadable") else ""),
         "kernel": {"ran": kernel.ran, "relevant": kernel.relevant, "green": kernel.green,
                    "relevance_basis": ((measured or {}).get("basis") or "declared") if kernel.ran else None,
                    "runs": runs},
         # Each green test rerun with the change's source reverted (differential.py).
         "differential": measured,
         # The repository's own guard tests (GUARDS_FILE), run whatever the caller passed.
-        "guards": {"ids": sorted(guard_ids), "red": guard_red, **guard_info,
-                   **({"fix": GUARDS_FIX} if guard_info["declared"] and not guard_info["trusted"] else {})},
+        "guards": {"ids": sorted(guard_ids), "red": guard_red, "could_not_run": guard_unrun, **guard_info},
         "panel": {"ran": panel.ran, "votes": panel.votes, "labs": sorted(panel.labs()),
                   "consensus_pass": panel.consensus_pass(), "split": panel.split(),
                   "partial": panel.partial, "gated": panel.gated, "reads": [asdict(r) for r in reads]},
+        # None: every lab read this, the change's author too when it is one of them.
+        "excluded_lab": {"lab": author_lab, "basis": "argument" if author_lab else "none"},
+        # What to do with a concern (amd_0906): 12 of 19 fixes the readers had caught got no test within 14 days.
+        **({"if_you_fix_a_concern": FIX_NEEDS_TEST} if any(ok is False for r in reads for ok in r.votes.values())
+           else {}),
         "criteria": [asdict(c) for c in criteria],
         # Everything that did not verify this change, so a person must read it: criteria no
         # test runs, tests that never ran (--no-tests) or ran red without blocking, and tests
-        # that stay green without the change. Advisory panel questions are not acceptance
+        # not seen to depend on the change. Advisory panel questions are not acceptance
         # criteria, so they are never listed here.
         "unverified": [c.id for c in criteria
-                       if (c.kind == "judgment" and not c.advisory) or c.id in vacuous
+                       if (c.kind == "judgment" and not c.advisory) or c.id in unshown
                        or (c.kind == "test" and c.id not in green_ids)],
     }
     record_run(out, diff=diff, cwd=cwd)
@@ -962,19 +1239,14 @@ def _join_key(diff: str | None, cwd) -> dict:
     council_0d0d398d463f5f7b): `patch_id` is `git patch-id --stable` of the diff read, `base` the
     HEAD it was read against. Hashes only, no paths or text. Empty when git cannot say."""
     key: dict = {}
-    try:
-        if diff and diff.strip():
-            r = subprocess.run(["git", "patch-id", "--stable"], input=diff, capture_output=True,
-                               text=True, timeout=10)
-            if r.returncode == 0 and r.stdout.split():
-                key["patch_id"] = r.stdout.split()[0]
-        if cwd is not None:
-            r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True,
-                               text=True, timeout=10)
-            if r.returncode == 0 and r.stdout.strip():
-                key["base"] = r.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
+    if diff and diff.strip():
+        r = git(["patch-id", "--stable"], cwd or ".", input=diff, timeout=10)
+        if r.returncode == 0 and r.stdout.split():
+            key["patch_id"] = r.stdout.split()[0]
+    if cwd is not None:
+        r = git(["rev-parse", "HEAD"], cwd, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            key["base"] = r.stdout.strip()
     return key
 
 
@@ -1031,7 +1303,7 @@ def record_concerns(out: dict, *, diff: str | None = None, cwd=None, context: st
 
     WHY: the run log keeps counts only, by design, so no concern could be followed to what became of it
     (acted on, reproduced by a test, or ignored) and the readers' value stayed unmeasured. This is the
-    record those later labels join to. It first kept only the runs that drew a concern, which hid every
+    record those later labels join to (first read 2026-12-25: res_225, res_226). It first kept only the runs that drew a concern, which hid every
     defect all the readers missed and let one arm's own flags choose the replay's population (amd_0611).
     It holds text, so it stays on this machine; a read that errored carries no judgment, so it is neither
     a reader nor a concern, and a run with no reader is not recorded. TRINITY_VERIFY_CONCERNS=0 turns it
@@ -1050,8 +1322,7 @@ def record_concerns(out: dict, *, diff: str | None = None, cwd=None, context: st
         from .utils import now_iso
         repo = None
         if cwd is not None:
-            top = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True,
-                                 text=True, timeout=10)
+            top = git(["rev-parse", "--show-toplevel"], cwd, timeout=10)
             repo = (top.stdout.strip() or None) if top.returncode == 0 else None
         # The context and the excluded (usually the author's) lab: a replay must give its readers exactly what
         # these readers saw, and can then tell a lab reading its own work from one reading another's.
@@ -1065,12 +1336,21 @@ def record_concerns(out: dict, *, diff: str | None = None, cwd=None, context: st
                "readers": [{"lab": r.get("lab"), "provider": r.get("provider"), "model": r.get("model")}
                            for r in voted],
                "concerns": concerns}
-        path = concerns_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        from .utils import append_private_line
+        append_private_line(concerns_path(), json.dumps(row, ensure_ascii=False))
     except Exception:  # noqa: BLE001 — recording never fails a verify
         pass
+
+
+def _readable_rows(log: str) -> Iterator[dict]:
+    """One a run that was cut off left half written costs that row, not the count."""
+    for line in log.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row
 
 
 def run_stats(path: Path | None = None) -> dict | None:
@@ -1082,8 +1362,8 @@ def run_stats(path: Path | None = None) -> dict | None:
         path = path or analytics_dir() / "verify_runs.jsonl"
         if not path.exists():
             return None
-        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except Exception:  # noqa: BLE001 — a status read never fails on a corrupt log
+        rows = list(_readable_rows(path.read_text(encoding="utf-8", errors="replace")))
+    except OSError:
         return None
     if not rows:
         return None
@@ -1091,7 +1371,9 @@ def run_stats(path: Path | None = None) -> dict | None:
     for r in rows:
         for k, n in (r.get("differential") or {}).items():
             status[k] = status.get(k, 0) + int(n)
-    measured = sum(status.get(k, 0) for k in ("detects", "no_load", "vacuous"))
-    return {"runs": len(rows), "measured_tests": measured, "vacuous": status.get("vacuous", 0),
+    # `not_loaded` was green with the change reverted too: it tests something else, or an installed copy.
+    measured = sum(status.get(k, 0) for k in ("detects", "no_load", "vacuous", "not_loaded"))
+    return {"runs": len(rows), "measured_tests": measured,
+            "vacuous": status.get("vacuous", 0) + status.get("not_loaded", 0),
             "detects": status.get("detects", 0) + status.get("no_load", 0),
             "not_measured": status.get("not_reproduced", 0) + status.get("timeout", 0)}

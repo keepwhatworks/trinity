@@ -1,68 +1,30 @@
----
-class: aspirational
----
-
 # Trinity for teams
 
 > **One product. Free for individuals. The same MCP runs in your org. You pay
 > for support, not a different app.**
 
 Trinity convenes Claude, ChatGPT, and Gemini in a structured council so your team
-sees where the models agree and where they split, then learns which model wins
-which kind of work.
+sees where the models agree and where they split before a plan is built, and gets a
+second lab's read of a change before it ships.
 
 Trinity is not a separate enterprise SKU. A platform team deploys the *exact
 same artifact* an individual installs with one curl line: the plugin, the MCP
-server, the Chrome extension, the `~/.trinity/` data contract. There is no
+server, the `~/.trinity/` files. There is no
 "Trinity Enterprise" fork to maintain, no feature wall, no second codebase. What
 an enterprise buys is **support**, not software (an open-core / Red-Hat shape).
 
 This page is written for the platform owner, eng leader, and security reviewer.
-The README and the website lead with the audience-neutral benefit: *proof of
-which model wins **your** kind of work*. That benefit reads identically
-for an individual choosing a model and a platform team routing per-token spend.
 
 ---
 
-## The same benefit, two scales
+## What a team gets
 
-The core artifact is the **personalized eval**. Trinity scores providers on your
-own *rejection signal*: the times someone on your team **rewrote** a model's
-answer (REFRAME / REDIRECT / COMPRESSION / SHARPENING). It is the one benchmark a
-model vendor and a request-router (OpenRouter / Portkey / LiteLLM / Bedrock)
-**cannot** reconstruct. The correction happens in the editor, never as an API
-call a gateway could log.
-
-- **For an individual**, that proof answers *"which model should I ask?"* within
-  the flat-rate subscription they already pay for.
-- **For an enterprise**, the *same* proof answers *"which model should we route to,
-  per token?"* There, it lands directly on the bill.
-
-Same artifact, same wording, two scales. That's why there's one product.
-
----
-
-## Why routing is the lever at org scale
-
-Individuals dispatch through their own flat-rate consumer subscriptions
-(Claude Pro / Code, ChatGPT Plus, etc.), so their marginal cost is ~$0. There is
-no per-token bill. That is exactly why the consumer surfaces carry **no** cost
-framing.
-
-Enterprises are different: they dispatch against **per-token API pricing**, with no
-subscription flat rate to hide behind. And the per-token price of frontier models
-spans a wide band. The most expensive frontier tier can run **20–40×** the
-price of a strong high-volume model. At a billion tokens a month, sending work to
-the flagship that a cheaper model wins on *your* rejection signal is the single
-largest avoidable line item.
-
-Trinity is the layer that decides **which model gets which task**, learned from
-your team's own corrections rather than a vendor's leaderboard. The chairman's pick
-agrees with the side your team's own later work takes 63% of the time, measured
-on the reference corpus. Your team's number accrues from its own councils. The
-per-model trust ledger (`trust`)
-turns that into a reusable rule. Routing to the cheapest model that *still wins
-your work* is where the spend story and the quality story become the same story.
+- **A council on a plan.** Claude, ChatGPT and Gemini answer the same question
+  independently. A chairman reports what they agree on and where they split.
+- **A check on a change.** `verify` runs the tests you give it and asks labs other than
+  the author's to read the diff. It says stop or read, never approved.
+- **A record.** Every council is a file on the developer's machine, and `trust` finds
+  past disagreements by topic.
 
 > Trinity does **not** add a hosted API tier or a per-call billing controller.
 > Dispatch rides your own provider credentials. There is no Trinity-operated
@@ -75,7 +37,7 @@ your work* is where the spend story and the quality story become the same story.
 
 | | Individuals | Enterprises |
 |---|---|---|
-| The app + MCP + extension | Free, forever | The **same** artifact |
+| The MCP server + CLI + plugin | Free, forever | The **same** artifact |
 | Dispatch | Your own flat-rate subscriptions (~$0 marginal) | Your own per-token API credentials |
 | Data | Stays on the machine | Stays on the machine |
 | **What you pay for** | Nothing | **Support**: deployment, SLAs, upgrade guidance, security review, roadmap input |
@@ -91,11 +53,15 @@ not a license key.
 The privacy properties are not an enterprise add-on. They are architectural, and
 they hold for every user:
 
-- **Transcripts never leave the machine.** Ingest, embedding, theme assignment,
-  search, and clustering run locally on pure embeddings + heuristics. The outbound
-  calls are the council member/chairman dispatches, which ride *your* provider
-  credentials, and the anonymous categorical telemetry below.
-- **No LLM calls outside councils.** No background model calls, no hosted controller.
+- **Transcripts stay on the machine.** Reading, storing and searching them runs locally, with no model.
+  What does go out goes to the labs you signed in to, on *your* credentials, and only when someone asks:
+  a council sends the question, and to the lab that chairs it also the answers and, once there is a lens, its
+  one-paragraph portrait of the user and up to six of its trade-offs; `verify` sends the diff, what it should do and any context given with it;
+  `trinity-local lens` sends a sample of the
+  user's own prompts (80 unless `--sample-size` says otherwise) and up to 200 of their replies, with the start of
+  the model answer before each, to one of their labs, and to the next when a call fails. Beside that there is only the anonymous telemetry below.
+- **No large-model calls outside councils, `verify` and the lens build.** Nothing calls a model in the background,
+  and there is no hosted controller.
 - **Prompt content never uploads.** Telemetry is categorical-only and on by default, off
   with one command (routing labels: `task_type`, `winner`, `member_count`, `mode`, and once
   per install the install channel and first-use surface). Never prompt text.
@@ -105,8 +71,8 @@ they hold for every user:
   key and sends nothing.
   Disable it with `trinity-local telemetry-disable`, or for a fleet, install from source
   or a mirror without the key.
-- **Local-first inference.** The embedding model (~600 MB, one-time) runs on your
-  hardware. The Hugging Face Hub is pinned offline after the first download.
+- **Nothing to host.** No server, no listening port and no model to download. Every model
+  call is one of the CLIs you already run.
 - **At rest:** `~/.trinity/` lives on the user's disk under normal filesystem
   permissions. Deploy with a restrictive umask (e.g. `077`) per your standard for
   developer machines. (At-rest encryption is the host's responsibility today, not

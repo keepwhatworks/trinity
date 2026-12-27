@@ -31,6 +31,8 @@ both; a greedy bound drops them.)
 """
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from trinity_local.commands.install import _write_codex_toml_mcp_config
@@ -191,3 +193,79 @@ def test_codex_reinstall_strips_quoted_and_nested_prior_forms_and_parses(tmp_pat
     assert servers["github"]["command"] == "gh-mcp"
     assert servers["github"]["args"] == ["serve"]
     assert parsed["model"] == "gpt-5.5"
+
+
+@pytest.mark.parametrize("header", ["[mcp_servers.other]", "  [mcp_servers.other]", "[ mcp_servers.other ]", "[-other]",
+                                    "\t[[skills]]", '["quoted"]', "[other] # [not] a header", "  [ 'x' . y ]"])
+@pytest.mark.parametrize("ours", ["[mcp_servers.trinity-local]", '  [mcp_servers."trinity-local"]', "[ mcp_servers . trinity-local ]"])
+def test_uninstall_keeps_the_next_section_however_it_is_written(tmp_path, ours, header):
+    """TOML allows an indented or spaced header. The strip looked only for `[` at the start of a line and a
+    letter after it, so it took every section below Trinity's with it (release sweep, 2026-12-26)."""
+    from trinity_local.commands.install import _remove_trinity_from_codex_toml
+    target = tmp_path / "config.toml"
+    target.write_text(f'model = "m"\n\n{ours}\ncommand = "x"\nargs = [\n  "--mcp",\n  "[x]"\n]\n\n'
+                      f'  [mcp_servers.trinity-local.env]\n  A = "1"\n\n{header}\nkeep = "me"\n')
+    _remove_trinity_from_codex_toml(target, [], False)
+    assert target.read_text() == f'model = "m"\n\n{header}\nkeep = "me"\n'
+
+
+NOTE = 'note = """\n[mcp_servers.trinity-local]\ncommand = "x"\nargs = []\n"""\nmodel = "m"\n'
+DOTTED = 'mcp_servers.trinity-local.command = "x"\nmodel = "m"\n'
+PROFILE = '[profiles]\ntrinity-local = { model = "mine" }\n'
+BROKEN = '[mcp_servers.trinity-local]\ncommand = "x"\nenv = {}\n[foo] oops\nkeep = 1\n'
+
+
+@pytest.mark.parametrize("content,parser", [(NOTE, True), (DOTTED, True), (PROFILE, True), (BROKEN, True),
+                                            (NOTE, False), (DOTTED, False), (PROFILE, False)])
+def test_a_config_we_cannot_check_is_left_alone(tmp_path, capsys, monkeypatch, content, parser):
+    """Three reviews of the fix above each found another spelling the pattern got wrong. So no unchecked edit."""
+    from trinity_local.commands.install import _remove_trinity_from_codex_toml, _write_codex_toml_mcp_config
+    if parser:
+        pytest.importorskip("tomllib")
+    else:
+        monkeypatch.setitem(sys.modules, "tomllib", None)    # what Python 3.10 has
+    target = tmp_path / "config.toml"
+    target.write_text(content)
+    _remove_trinity_from_codex_toml(target, [], False)
+    assert target.read_text() == content and "by hand" in capsys.readouterr().out
+    assert _write_codex_toml_mcp_config(target, "x", []) is False and target.read_text() == content
+    assert [p.name for p in tmp_path.iterdir()] == ["config.toml"], "a refusal leaves no backup behind"
+
+
+@pytest.mark.parametrize("parser", [True, False])
+def test_an_install_never_writes_a_config_that_does_not_parse(tmp_path, monkeypatch, parser):
+    if parser:
+        pytest.importorskip("tomllib")
+    else:
+        monkeypatch.setitem(sys.modules, "tomllib", None)
+    from trinity_local.commands.install import _write_codex_toml_mcp_config
+    target = tmp_path / "config.toml"
+    target.write_text('mcp_servers = { other = { command = "keep" } }\n')
+    assert _write_codex_toml_mcp_config(target, "x", []) is False
+    assert target.read_text() == 'mcp_servers = { other = { command = "keep" } }\n'
+
+
+def test_an_install_adds_nothing_to_a_config_that_is_already_broken(tmp_path, capsys):
+    """An open multi-line string swallows whatever comes after it: our block went in, and Codex saw none of it."""
+    pytest.importorskip("tomllib")
+    from trinity_local.commands.install import _write_codex_toml_mcp_config
+    target = tmp_path / "config.toml"
+    target.write_text('model = "m"\nnote = """never closed\n')
+    assert _write_codex_toml_mcp_config(target, "x", []) is False and "by hand" in capsys.readouterr().out
+    assert target.read_text() == 'model = "m"\nnote = """never closed\n'
+
+
+@pytest.mark.parametrize("parser", [True, False])
+def test_what_trinity_wrote_comes_out_and_comments_stay(tmp_path, monkeypatch, parser):
+    from trinity_local.commands.install import _remove_trinity_from_codex_toml, _write_codex_toml_mcp_config
+    if parser:
+        pytest.importorskip("tomllib")
+    else:
+        monkeypatch.setitem(sys.modules, "tomllib", None)
+    target = tmp_path / "config.toml"
+    target.write_text('model = "m"\n')
+    assert _write_codex_toml_mcp_config(target, "it's", ["--mcp"]) and _write_codex_toml_mcp_config(target, "y", ["--mcp"])
+    assert target.read_text().count("trinity-local") == 1
+    target.write_text(target.read_text() + '\n# mine\n[a]\nb = 1\n')
+    _remove_trinity_from_codex_toml(target, [], False)
+    assert target.read_text() == 'model = "m"\n\n# mine\n[a]\nb = 1\n'

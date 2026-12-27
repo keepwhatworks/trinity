@@ -11,9 +11,9 @@ These tests pin the pinning.
 """
 from __future__ import annotations
 
-import subprocess
 
 
+from trinity_local import children
 from trinity_local import providers as P
 from trinity_local.config import ProviderConfig
 
@@ -36,7 +36,7 @@ def _argv_for(config, monkeypatch, prompt="PROMPT"):
             returncode, stdout, stderr = 0, "ok", ""
         return R()
 
-    monkeypatch.setattr(subprocess, "run", spy)
+    monkeypatch.setattr(children, "run", spy)
     # The argv is what is under test, not whether agy is installed: without this the test passed only where agy
     # is on the PATH, and a CI runner has none (2026-10-26).
     monkeypatch.setattr(P, "which_on_runtime_path", lambda name: f"/usr/local/bin/{name}")
@@ -100,7 +100,7 @@ class TestProvenanceMatchesTheInvocation:
         cfg = _agy()
         cfg = ProviderConfig(
             name="someone_elses_cli", type=cfg.type, enabled=True, label="x",
-            command=cfg.command, args=[], task_types=set(),
+            command=["their-cli", "-p"], args=[], task_types=set(),
             model="x", effort=None)
         assert P.injects_model_flag(cfg) is False
         assert P.model_provenance(cfg, echo=None) != "pinned"

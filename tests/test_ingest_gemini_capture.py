@@ -1,9 +1,7 @@
 """End-to-end ingest test for v1.8 browser-captured gemini.google.com conversations.
 
-Task #135: closes the gemini.js capture gap. The browser extension's
-``adapters/gemini.js`` writes adapter_stream payloads with best-effort
-``assistant_text`` extraction from Google's batchexecute RPC frames.
-The capture host lands them at
+The browser extension (removed 2026-12-22) saved adapter_stream payloads with best-effort
+``assistant_text`` from Google's batchexecute RPC frames, at
 ``~/.trinity/conversations/gemini/<conv_id>.stream.json``.
 
 Unlike claude.ai / chatgpt.com (whose canonical fetches return the full
@@ -21,7 +19,7 @@ import pytest
 
 from trinity_local.incremental_ingest import ingest_recent
 from trinity_local.ingest import parse_captured_gemini_conversation
-from trinity_local.memory.store import iter_prompt_nodes
+from trinity_local.prompt_store import read_prompts
 
 
 @pytest.fixture
@@ -35,7 +33,7 @@ def _adapter_payload(
     assistant_text: str = "Trinity Local lets you keep the supervision signal local.",
     user_text: str = "How does Trinity handle supervision signal?",
 ) -> dict:
-    """Shape matches what browser-extension/adapters/gemini.js emits.
+    """Shape matches what the old extension's gemini.js wrote.
 
     See gemini.js::adapt — `kind: "adapter_stream"`, `conv_id` from the
     user's URL, best-effort `assistant_text` extracted from batchexecute
@@ -150,7 +148,7 @@ def test_ingest_recent_picks_up_gemini_capture(isolated_trinity_home):
     assert result.scanned == 1, f"expected 1 file scanned, got {result.to_dict()}"
     assert result.added >= 1
 
-    nodes = [n for n in iter_prompt_nodes(limit=None) if n.transcript_id == "conv-real"]
+    nodes = [n for n in read_prompts() if n.transcript_id == "conv-real"]
     assert nodes, "PromptNode for conv-real not found"
     # The assistant turn made it through ingest with its text intact.
     texts = [n.text for n in nodes]
@@ -176,15 +174,3 @@ def test_ingest_recent_includes_stream_json_for_gemini(isolated_trinity_home):
     # The .stream.json file was scanned (not silently filtered out).
     assert result.scanned == 1
     assert result.skipped_parse == 0
-
-
-def test_default_sources_includes_browser_gemini():
-    """Regression guard: browser_gemini must stay in DEFAULT_SOURCES
-    alongside browser_claude / browser_chatgpt so MCP hot-path ingest
-    picks up new Gemini captures without CLI flags.
-    """
-    from trinity_local.incremental_ingest import DEFAULT_SOURCES
-    assert "browser_gemini" in DEFAULT_SOURCES, (
-        "browser_gemini dropped from DEFAULT_SOURCES; v1.8 gemini "
-        "captures would stop flowing through MCP-hot-path ingest."
-    )

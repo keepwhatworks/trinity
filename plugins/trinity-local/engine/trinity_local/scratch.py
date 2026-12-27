@@ -15,15 +15,12 @@ difference made a test read wrong (the environment-fidelity class):
   the shell left `sleep`, a server, or a test runner writing into the copy while it
   was deleted.
 
-These helpers lived in untested.py beside the killed hunk check (hq_123); that check
-moved to internal/experiments/untested_hunks.py (coherence review 2026-10-15).
 """
 from __future__ import annotations
 
 import os
 import re
 import shutil
-import signal
 import stat
 import subprocess
 from pathlib import Path
@@ -39,6 +36,35 @@ _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|_test\.
 # not NOTICE the behaviour; it never ran it (council_1cef1a962d6c9a28).
 _INVALID = re.compile(r"SyntaxError|IndentationError|TabError|ERROR collecting|errors during collection"
                       r"|ImportError while importing")
+# pytest's own words for a run without a test in it.
+_RAN_NOTHING = re.compile(r"no tests ran|INTERNALERROR|Interrupted: |(?m:^(ERROR: )?usage: )"
+                          r"|(?m:^(?!.*\b(?:passed|failed)\b).*\b\d+ (?:deselected|errors?)\b)")
+
+
+# What `git rev-parse --local-env-vars` lists: they point git at a repository, whatever folder it runs in.
+_GIT_LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                  "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+                  "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+                  "GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_INTERNAL_SUPER_PREFIX", "GIT_NAMESPACE")
+
+
+def without_git_env(env) -> dict:
+    """`env` without the variables that name a repository. Verify started from a git hook has them, and then
+    `git add -A` in the scratch copy wrote the USER'S index (release sweep, 2026-12-26)."""
+    return {k: v for k, v in env.items() if k not in _GIT_LOCAL_ENV}
+
+
+def git(args: list[str], cwd, *, input: str | None = None, timeout: float = 120) -> subprocess.CompletedProcess:
+    """Run git in the repository `cwd` is in, whatever the caller's environment says. A missing git or a
+    timeout is a failed run (returncode 1), never an exception. Any file name survives the round trip. It belongs
+    to the run that started it (children.py): cancelling verify waited minutes for a `git add` of a large tree."""
+    from . import children
+    try:
+        return children.run(["git", *args], cwd=str(cwd), input=input, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, encoding="utf-8", errors="surrogateescape", timeout=timeout,
+                            env=without_git_env(os.environ))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(["git", *args], 1, "", str(exc))
 
 
 def _rebase(value: str, src: str, dst: str) -> str:
@@ -64,29 +90,27 @@ def run_shell(command: str, cwd: Path, env: dict | None, timeout: float) -> tupl
     `subprocess.run(shell=True, timeout=...)` kills only the shell: `true && sleep 7` with a
     1 s timeout left the sleep running, and in the scratch copy an orphaned test kept
     writing while the copy was deleted (coherence review 2026-10-15)."""
-    proc = subprocess.Popen(command, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    from . import children
     try:
-        out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, out or ""
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        out, _ = proc.communicate()
-        return None, out or ""
+        done = children.run(command, shell=True, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+        return done.returncode, done.stdout or ""
+    except subprocess.TimeoutExpired as exc:
+        out = exc.output or ""
+        return None, out.decode("utf-8", "replace") if isinstance(out, bytes) else out
 
 
 def classify(rc: int | None, out: str) -> str:
     """One run's outcome: 'green' | 'failed' (a test failed) | 'invalid' (the code did not load)
     | 'timeout'. pytest exits 1 when tests fail, 2 on an interrupt or collection error, 3/4 on an
-    internal or usage error."""
+    internal or usage error, 5 when it selected none. `make test` exits 2 for an ordinary failing test, so 2 to 5
+    count as "ran nothing" only when the output says so. A shell's 126/127 ran nothing either."""
     if rc is None:
         return "timeout"
     if rc == 0:
         return "green"
-    return "invalid" if rc in (2, 3, 4) or _INVALID.search(out or "") else "failed"
+    ran_nothing = rc in (126, 127) or (rc in (2, 3, 4, 5) and _RAN_NOTHING.search(out or ""))
+    return "invalid" if ran_nothing or _INVALID.search(out or "") else "failed"
 
 
 def _run(commands: list[str], cwd: Path, env: dict | None, timeout: int) -> str:
@@ -99,29 +123,28 @@ def _run(commands: list[str], cwd: Path, env: dict | None, timeout: int) -> str:
 
 
 def _apply(patch: Path, cwd: Path, reverse: bool) -> bool:
-    args = ["git", "apply", "--whitespace=nowarn"] + (["-R"] if reverse else []) + [str(patch)]
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True).returncode == 0
+    return git(["apply", "--whitespace=nowarn", *(["-R"] if reverse else []), str(patch)], cwd).returncode == 0
 
 
 def _source_objects(cwd: Path) -> Path | None:
     """The source checkout's object store, for a worktree too (its .git is a file pointing at
     the common dir)."""
-    r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                       cwd=cwd, capture_output=True, text=True)
+    r = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd)
     objects = Path(r.stdout.strip()) / "objects" if r.returncode == 0 and r.stdout.strip() else None
     return objects if objects is not None and objects.is_dir() else None
 
 
 def _source_tracked(cwd: Path) -> list[str]:
     """Paths the source repo tracks (NUL-separated, so any filename survives)."""
-    r = subprocess.run(["git", "ls-files", "-z"], cwd=cwd, capture_output=True, text=True)
+    r = git(["ls-files", "-z"], cwd)
     return [p for p in r.stdout.split("\0") if p] if r.returncode == 0 else []
 
 
 def _git_visible(cwd: Path) -> list[str] | None:
     """Tracked files plus untracked files git does not ignore, or None outside a work tree."""
-    r = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                       cwd=cwd, capture_output=True, text=True)
+    # Compiled Python is no part of a change, and one made in the same second from a source of the same length is run in
+    # place of that source once the copy has it reverted. `--exclude` leaves out only what is not tracked.
+    r = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--exclude=__pycache__/"], cwd)
     return sorted({p for p in r.stdout.split("\0") if p}) if r.returncode == 0 else None
 
 
@@ -156,22 +179,75 @@ def _throwaway_repo(work: Path, borrow: Path | None = None, tracked: list[str] |
     `tracked` is the source's tracked paths: `add -A` honours .gitignore, so a file the source
     force-tracks would read untracked in the copy and a test asserting it is tracked would go red
     there. Those paths are force-added; ignored files the source does NOT track stay out."""
-    git = ["git", "-c", "user.name=trinity", "-c", "user.email=trinity@localhost",
-           "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
-           "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
-    subprocess.run(git + ["init", "-q"], cwd=work, capture_output=True, text=True)
+    own = _OWN_GIT
+    if git([*own, "init", "-q"], work).returncode != 0:
+        return                      # no git here: the copy still runs tests that do not call it
     if borrow is not None:
         (work / ".git" / "objects" / "info" / "alternates").write_text(f"{borrow}\n")
-    subprocess.run(git + ["add", "-A"], cwd=work, capture_output=True, text=True)
+    git([*own, "add", "-A"], work, timeout=600)
     present = [p for p in (tracked or []) if (work / p).exists() or (work / p).is_symlink()]
     if present:
         # --literal-pathspecs: a tracked name like "*.txt" is a filename, not a glob that would
         # force-add ignored files the source never tracked.
-        subprocess.run(git + ["--literal-pathspecs", "add", "-f", "--pathspec-from-file=-",
-                              "--pathspec-file-nul"], cwd=work,
-                       input="\0".join(present), capture_output=True, text=True)
-    subprocess.run(git + ["commit", "-q", "--no-verify", "-m", "scratch snapshot"], cwd=work,
-                   capture_output=True, text=True)
+        git([*own, "--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"], work,
+            input="\0".join(present), timeout=600)
+    git([*own, "commit", "-q", "--no-verify", "-m", "scratch snapshot"], work, timeout=600)
+
+
+_OWN_GIT = ["-c", "user.name=trinity", "-c", "user.email=trinity@localhost",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+            "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+
+
+class Copy:
+    """A scratch copy of `src` that can be put back to its last saved state.
+
+    What one run of the tests leaves behind (a flag file, a build, a commit) must not decide the next one: a test
+    that creates a file and fails when it finds one was said to detect whatever change it was run on, because the
+    control had made the file (release sweep, 2026-12-26). Outside git there is nothing to go back to, so the copy
+    is made again and `redo`, what `save` was given, is applied to it."""
+
+    def __init__(self, src: Path, work: Path) -> None:
+        self.src, self.work = Path(src), Path(work)
+        self._redo: list = []
+        self._make()
+
+    def _make(self) -> None:
+        scratch_copy(self.src, self.work)
+        link_env_dirs(self.src, self.work)
+        self._head = self._git("rev-parse", "HEAD").stdout.strip() if (self.work / ".git").is_dir() else ""
+        # Not in the snapshot and part of the copy all the same: the linked environments, a submodule's build.
+        self._kept = [p for p in self._git("ls-files", "-o", "--directory", "-z").stdout.split("\0") if p] \
+            if self._head else []
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        # A test can point the copy's repository at another folder, and `reset` and `clean` would follow it there.
+        # Named on the command line: `-c core.worktree=` does not win over the repository's own setting.
+        here = self.work.resolve()
+        return git([*_OWN_GIT, f"--git-dir={here / '.git'}", f"--work-tree={here}", *args], self.work, timeout=600)
+
+    def save(self, redo) -> bool:
+        """Make a change to the copy with `redo` and let `restore` come back to it. False when `redo` failed."""
+        if not redo():
+            return False
+        self._redo.append(redo)
+        if self._head:
+            self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in self._kept))
+            # Committed, so a test that only asks whether the tree is clean sees a clean one.
+            self._git("commit", "-q", "--no-verify", "--allow-empty", "-m", "scratch snapshot")
+            self._head = self._git("rev-parse", "HEAD").stdout.strip()
+        return True
+
+    def restore(self) -> None:
+        if self._head and self._git("reset", "-q", "--hard", self._head).returncode == 0:
+            keep = [a for p in self._kept for a in ("-e", "/" + re.sub(r"([\\*?\[\]!# ])", r"\\\1", p.rstrip("/")))]
+            if self._git("clean", "-ffdxq", *keep).returncode == 0:
+                link_env_dirs(self.src, self.work)
+                return
+        shutil.rmtree(self.work, ignore_errors=True)
+        self._make()
+        for redo in self._redo:
+            redo()
 
 
 def link_env_dirs(src: Path, work: Path) -> None:

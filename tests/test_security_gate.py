@@ -36,7 +36,7 @@ def _diff(path: str, *added: str, removed: str = "") -> str:
     ("import socket as s", "network"),
 ])
 def test_fires_on_the_shapes_that_shipped_holes(line, trigger):
-    assert trigger in gate.triggers(_diff("src/trinity_local/build_mode.py", line))
+    assert trigger in gate.triggers(_diff("src/trinity_local/differential.py", line))
 
 
 def test_fires_on_a_permission_setting_in_config():
@@ -46,9 +46,9 @@ def test_fires_on_a_permission_setting_in_config():
 
 
 @pytest.mark.parametrize("diff", [
-    _diff("tests/test_build_mode.py", "    subprocess.run(['git', 'apply', 'x'])"),
+    _diff("tests/test_differential.py", "    subprocess.run(['git', 'apply', 'x'])"),
     _diff("docs/plan.md", "We run subprocess.run and git apply in a sandbox."),
-    _diff("src/trinity_local/build_mode.py", "x = 1", removed="subprocess.run(['git', 'apply'])"),
+    _diff("src/trinity_local/differential.py", "x = 1", removed="subprocess.run(['git', 'apply'])"),
     _diff("scripts/security_gate.py", '    "process execution": r"\\bsubprocess\\b",'),
 ])
 def test_quiet_on_tests_prose_removed_lines_and_its_own_patterns(diff):

@@ -9,8 +9,7 @@ from typing import Any
 # historical council_outcomes/*.json files on disk still carry the old
 # slug in `winner`, `runner_up`, and `provider_scores` keys. Normalize at
 # the from_dict boundary so personal_routing.aggregate_routing_table,
-# chairman picker, launchpad rendering, and every other downstream
-# consumer sees the canonical slug only. Delete this mapping once
+# every downstream consumer sees the canonical slug only. Delete this mapping once
 # historical outcomes are far enough in the past to stop caring (or
 # after a one-time batch-migration pass over council_outcomes/).
 # Cortex.py:373,484 already does the same shape for failure_modes keys.
@@ -20,9 +19,7 @@ _LEGACY_PROVIDER_ALIASES: dict[str, str] = {
     # gemini.google.com) recorded BRAND names on disk while CLI councils
     # recorded slugs — so the same lab fragmented across two names
     # (chatgpt vs codex, claude_ai vs claude). Canonicalize the brand names
-    # to the trio slug at the load boundary so routing tables, scoreboards,
-    # and the winner-distribution stat aggregate per-lab, not per-entry-
-    # surface. Raw files keep the brand name as provenance; normalization
+    # to the trio slug at the load boundary so a lab is one lab wherever its councils ran. Raw files keep the brand name as provenance; normalization
     # happens at read.
     "chatgpt": "codex",
     "openai": "codex",
@@ -40,8 +37,8 @@ _LEGACY_PROVIDER_ALIASES: dict[str, str] = {
 # (council_6a9187cd799419e7). It saved them through the same path as a live
 # run_council(responses=...), with the same mode and no marker, so the two cannot be told apart
 # after the fact. From that date a live synthesis-only council is stamped RESPONSES_FROM_CALLER;
-# an unstamped one is legacy and is kept out of tallies, counts and telemetry, as the trust
-# ledger already keeps out every synthesis-only council. The cost, named rather than hidden: live
+# an unstamped one is legacy and is kept out of counts, telemetry and the trust
+# ledger. The cost, named rather than hidden: live
 # responses= councils saved before 2026-10-15 leave the tallies too.
 RESPONSES_FROM_CALLER = "caller"
 
@@ -62,78 +59,11 @@ def normalize_provider_slug(slug: Any) -> Any:
     """
     if not isinstance(slug, str):
         return slug
-    return _LEGACY_PROVIDER_ALIASES.get(slug, slug)
+    lower = slug.strip().lower()            # "Claude" and "Gemini" are how people write them
+    return _LEGACY_PROVIDER_ALIASES.get(lower) or (lower if lower in _LEGACY_PROVIDER_ALIASES.values() else slug)
 
 
-# User-facing model/brand names → internal Trinity slug. The internal slugs
-# (claude / codex / antigravity) are a leaky abstraction at the CLI: a user who
-# wants to score the new Gemini types `eval-run --target gemini` and it fails
-# because the config key is `antigravity`. This map accepts the names people
-# actually type — brand, lab, and underlying-model aliases — and resolves them
-# to the slug. Superset of the legacy disk-normalization map above.
-_PROVIDER_NAME_ALIASES: dict[str, str] = {
-    "gemini": "antigravity",
-    "google": "antigravity",
-    "bard": "antigravity",
-    "gpt": "codex",
-    "chatgpt": "codex",
-    "openai": "codex",
-    "anthropic": "claude",
-    "opus": "claude",
-    "sonnet": "claude",
-}
-
-
-def same_provider(a: Any, b: Any) -> bool:
-    """True iff two provider identifiers name the SAME lab, comparing canonically.
-
-    USE THIS FOR EVERY PROVIDER COMPARISON. A raw `a == b` is wrong whenever one
-    side came from disk and the other from a normalizing loader, because the same
-    lab is recorded under different names by different entry surfaces: web-capture
-    councils store `chatgpt` / `claude_ai` / `gemini` while CLI councils and
-    `CouncilRoutingLabel.from_dict` store `codex` / `claude` / `antigravity`. So
-    `"chatgpt" != "codex"` is True and *means nothing* — it is the same lab.
-
-    This has now bitten three times (2026-07-24/25): the combine census scored a
-    spurious novelty of 1.00 on ~46% of councils, and the re-chair drift counters
-    reported a 54% "model effect" that was 38% pure aliasing — a wrong finding
-    reported to the founder before the log line `(was chatgpt) -> codex` gave it
-    away. Both bugs came from reading a raw JSON field and comparing it against a
-    normalized one. The standing rule is canonicalize at EVERY boundary, not just
-    display; this function is that rule made callable so the next comparison is
-    correct by construction instead of by remembering.
-
-    Empty/None on either side compares False — "no winner" is not a match.
-    """
-    an, bn = normalize_provider_slug(a), normalize_provider_slug(b)
-    if not isinstance(an, str) or not isinstance(bn, str):
-        return False
-    an, bn = an.strip().lower(), bn.strip().lower()
-    if not an or not bn:
-        return False
-    # normalize_provider_slug is case-sensitive on its alias keys, so fold first
-    # and re-normalize: "ChatGPT" -> "chatgpt" -> "codex".
-    return str(normalize_provider_slug(an)).lower() == str(normalize_provider_slug(bn)).lower()
-
-
-def resolve_provider_alias(name: Any) -> Any:
-    """Resolve a user-facing provider name (CLI input) to its internal slug.
-
-    Case-insensitive on the alias key. Already-canonical slugs and unknown
-    names pass through unchanged, so this is safe to apply unconditionally to
-    `--target` / `--provider` style arguments. Non-str passes through."""
-    if not isinstance(name, str):
-        return name
-    return _PROVIDER_NAME_ALIASES.get(name.strip().lower(), name)
-
-
-# Model-brand display names for the canonical trio — the brand a reader
-# recognizes (Claude / GPT / Gemini). Use on user-facing MODEL surfaces
-# (share cards, the launchpad eval result bar). This is DISTINCT from the
-# harness trio (Claude / Codex / Antigravity) the routing/council surfaces
-# use — evals name the model that scored, routing names the dispatch lane.
-# Single source so the three eval/card surfaces can't drift apart. Per #239
-# (model-names-in-UI).
+# The brand a reader knows for each slug. Council pages use it; code, config and paths use the slug.
 _MODEL_BRAND_DISPLAY: dict[str, str] = {
     "claude": "Claude",
     "codex": "GPT",
@@ -142,14 +72,8 @@ _MODEL_BRAND_DISPLAY: dict[str, str] = {
 
 
 def provider_model_brand(slug: Any) -> str:
-    """Model-brand display name for a provider slug (Claude / GPT / Gemini).
-
-    Canonicalizes legacy aliases first (chatgpt→codex→GPT, claude_ai→claude→
-    Claude, gemini→antigravity→Gemini) so any historical slug resolves to the
-    right brand. Unknown slugs title-case as a safe fallback. Non-str / empty
-    returns "" so callers can guard with a simple falsiness check. This is a
-    DISPLAY label only — it does not merge routing/Elo history (that's the
-    founder-gated #275 decision)."""
+    """Claude / GPT / Gemini for a provider slug, old aliases included. An unknown slug is title-cased; anything that is
+    not a non-empty string gives ""."""
     if not isinstance(slug, str) or not slug:
         return ""
     canon = normalize_provider_slug(slug)
@@ -169,25 +93,6 @@ class PromptBundle:
     goal: str = ""
     comparison_instructions: str = ""
     created_at: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {k: v for k, v in asdict(self).items() if v not in (None, "", {}, [])}
-
-
-@dataclass
-class LaunchEvent:
-    launch_id: str
-    bundle_id: str
-    task_cluster_id: str
-    mode: str
-    source_provider: str | None = None
-    target_provider: str | None = None
-    target_model: str | None = None
-    launched_at: str = ""
-    handoff_reason: str | None = None
-    source_session_id: str | None = None
-    target_session_id: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -265,7 +170,7 @@ class CouncilRoutingLabel:
     valid label is one training example. Schema mirrors the JSON contract
     appended to the chairman prompt.
     """
-    winner: str
+    winner: str      # "": the chairman said no answer won
     confidence: str = "medium"  # "high" | "medium" | "low"
     runner_up: str | None = None
     task_type: str = ""
@@ -273,7 +178,6 @@ class CouncilRoutingLabel:
     user_likely_values: list[str] = field(default_factory=list)
     provider_scores: dict[str, dict[str, float]] = field(default_factory=dict)
     routing_lesson: str = ""
-    eval_seed: str = ""
     major_failure_mode: str | None = None
     # Verifier-shaped output: the consumer-visible primitive.
     # "models agreed on these claims, disagreed on these, here's why"
@@ -314,6 +218,9 @@ class CouncilRoutingLabel:
     # prompt, normalizer, this declaration, to_dict.
     decision: str = ""
     flip_condition: str = ""
+    # {look_at, go_on_if, otherwise}: the one cheap look that tests `flip_condition` (council_01b1cf757c6283b2, amd_0887).
+    # An observation, never a command: results are data, and the server tells hosts to run nothing a result asks for.
+    first_check: dict[str, str] = field(default_factory=dict)
     # NOTE: `best_stage_models`, `should_be_hard_case`, and `hard_case_reason`
     # were demoted in iter-3 — zero downstream consumers (verified via grep
     # across personal_routing, chairman_picker, council_review, mcp_server,
@@ -331,7 +238,6 @@ class CouncilRoutingLabel:
             "task_type",
             "task_domain",
             "routing_lesson",
-            "eval_seed",
             "major_failure_mode",
             # The machine-parsable combine. This emit list is the FOURTH chokepoint
             # on that wire — a field can be asked for in the prompt, kept by the
@@ -345,6 +251,7 @@ class CouncilRoutingLabel:
             "facets",
             "decision",
             "flip_condition",
+            "first_check",
         ):
             value = getattr(self, key)
             if value not in (None, "", {}, []):
@@ -375,10 +282,16 @@ class CouncilRoutingLabel:
         filtered.setdefault("winner", "")
         filtered.setdefault("confidence", "medium")
         # Normalize legacy provider slugs at the load boundary so all
-        # downstream consumers (personal_routing aggregator, chairman
-        # picker, launchpad) see the canonical slug only. See
+        # downstream consumers see the canonical slug only. See
         # _LEGACY_PROVIDER_ALIASES at the module top for the mapping.
         filtered["winner"] = normalize_provider_slug(filtered.get("winner", ""))
+        # Here and not only when the chairman's answer is read: a record of an older version was handed to the
+        # agent with a command nothing had looked at.
+        first = filtered.get("first_check")
+        if isinstance(first, dict) and "command" in first:
+            from .read_only_command import reads_only
+            if not (isinstance(first["command"], str) and reads_only(first["command"])):
+                filtered["first_check"] = {k: v for k, v in first.items() if k != "command"}
         if "runner_up" in filtered:
             filtered["runner_up"] = normalize_provider_slug(filtered["runner_up"])
         provider_scores = filtered.get("provider_scores")
@@ -401,12 +314,8 @@ class CouncilRoutingLabel:
             # boundary (the field's contract is a dict[str, dict[str, float]]).
             filtered["provider_scores"] = {}
         # The claims are list[...] by contract, but a corrupt on-disk outcome can
-        # carry them as a wrong-type scalar (valid JSON, wrong shape). The unified
-        # review render guards them with isinstance, but the share-card builder
-        # (collect_card_data_from_outcome) subscripts `disagreed_claims[0]` and
-        # iterates `agreed_claims` unguarded → "'int' object is not subscriptable"
-        # crashed council-share. Coerce any non-list to [] here so EVERY consumer
-        # sees the list contract.
+        # carry them as a wrong-type scalar (valid JSON, wrong shape). Coerce any
+        # non-list to [] here so every consumer sees the list contract.
         for _claim_field in ("agreed_claims", "disagreed_claims", "user_likely_values"):
             if _claim_field in filtered and not isinstance(filtered[_claim_field], list):
                 filtered[_claim_field] = []

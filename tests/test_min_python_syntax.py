@@ -12,7 +12,7 @@ booting the plugin launcher under an older interpreter.
 
 We can't always run a 3.10/3.11 interpreter in CI, so this guard detects the
 known post-3.10 GRAMMAR additions structurally via the 3.12 AST:
-  • PEP 701 (3.12): a backslash inside an f-string replacement field.
+  • PEP 701 (3.12): a backslash inside an f-string replacement field, or the f-string's own quote reused there.
   • PEP 695 (3.12): `type X = ...` aliases and generic `class C[T]` / `def f[T]`.
   • PEP 654 (3.11): `except*` exception groups.
 
@@ -24,8 +24,10 @@ see design_system.page_data_script_json) or, if the new syntax is wanted, RAISE
 from __future__ import annotations
 
 import ast
+import io
 import pathlib
 import sys
+import tokenize
 
 import pytest
 
@@ -42,10 +44,38 @@ _AST_TYPE_ALIAS = getattr(ast, "TypeAlias", ())
 _AST_TRY_STAR = getattr(ast, "TryStar", ())
 
 
+def _reused_quotes(text: str) -> list[int]:
+    """Lines where an f-string holds a string in the same quote. One sat in the 1.7.409 candidate with 4,924 tests
+    green; on 3.10 and 3.11 `status`, `plan` and the MCP server stopped at it (release sweep, 2026-12-26)."""
+    start, end = getattr(tokenize, "FSTRING_START", None), getattr(tokenize, "FSTRING_END", None)
+    if start is None:           # below 3.12 the file above would not have parsed
+        return []
+    bad, outer = [], []
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type in (tokenize.STRING, start):
+            quote = tok.string.lstrip("rRbBfFuU")
+            quote = quote[:3] if quote[:3] in ('"""', "'''") else quote[:1]
+            if any(q == quote[0] or q in tok.string for q in outer):
+                bad.append(tok.start[0])
+        if tok.type == start:
+            outer.append(quote)
+        elif tok.type == end:
+            outer.pop()
+    return bad
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="the samples do not parse below 3.12, which is the point")
+@pytest.mark.parametrize("line,bad", [
+    ('''x = f"{d["a"]}"''', True), ('''x = f"{f"{a}"}"''', True), ("""x = f'{d["a"]}'""", False),
+    ('''x = f"{d['a']}" "b"''', False), ('''x = f"""{d["a"]}"""''', False)])
+def test_guard_detects_a_reused_quote(line, bad):
+    assert bool(_reused_quotes(line)) is bad
+
+
 def _violations(path: pathlib.Path) -> list[str]:
     text = path.read_text(encoding="utf-8")
     tree = ast.parse(text)
-    out: list[str] = []
+    out = [f"{path.name}:{n} an f-string reuses its own quote inside the braces (PEP 701, 3.12+)" for n in _reused_quotes(text)]
 
     for node in ast.walk(tree):
         # PEP 701 — backslash in an f-string replacement field (3.12+ only).
@@ -133,6 +163,30 @@ _POST_310_STDLIB = {
 }
 
 
+def _falls_back_without(module: str, source: str) -> bool:
+    """Every import of `module` sits in the body of a `try` that catches ImportError."""
+    tree = ast.parse(source)
+    def imports(node):
+        return {n for n in ast.walk(node) if isinstance(n, ast.Import) and module in (a.name for a in n.names)}
+    guarded = set()
+    for t in ast.walk(tree):
+        if isinstance(t, ast.Try) and any(isinstance(n, ast.Name) and n.id == "ImportError"
+                                          for h in t.handlers if h.type for n in ast.walk(h.type)):
+            guarded |= {n for stmt in t.body for n in imports(stmt)}
+    return bool(guarded) and guarded == imports(tree)
+
+
+@pytest.mark.parametrize("source,ok", [
+    ("try:\n    import tomllib\nexcept (ImportError, ValueError):\n    x = 1\n", True),
+    ("import tomllib\n", False),
+    ("try:\n    import tomllib\nexcept ValueError:\n    x = 1\n", False),
+    ("try:\n    import tomllib\nexcept ImportError:\n    x = 1\nimport tomllib\n", False),
+    ("try:\n    x = 1\nexcept ImportError:\n    import tomllib\n", False),
+])
+def test_only_a_guarded_import_counts_as_a_fallback(source, ok):
+    assert _falls_back_without("tomllib", source) is ok
+
+
 def test_src_uses_no_stdlib_newer_than_declared_floor():
     """Runtime complement to the SYNTAX guard above: the OTHER way to break
     requires-python='>=3.10' is to call a stdlib name added in 3.11/3.12+ — it
@@ -145,7 +199,7 @@ def test_src_uses_no_stdlib_newer_than_declared_floor():
         text = f.read_text(encoding="utf-8")
         lines = text.splitlines()
         for pat, ver in _POST_310_STDLIB.items():
-            if pat in text:
+            if pat in text and not ("tomllib" in pat and _falls_back_without("tomllib", text)):
                 for i, line in enumerate(lines, 1):
                     if pat in line:
                         violations.append(f"{f.name}:{i}  {pat!r} — added in {ver}")

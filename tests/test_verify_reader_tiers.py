@@ -107,10 +107,9 @@ def test_only_a_usage_limit_triggers_the_retry(monkeypatch, tmp_path):
 
 
 def test_a_fallback_that_becomes_the_walled_model_is_not_retried(monkeypatch, tmp_path):
-    """Codex's verify read, 2026-11-23: verify swaps a Flash SKU to its own level, so a fallback of
-    gemini-3.8-flash-high runs as gemini-3.8-flash-medium, the very model that just hit the limit.
-    The retry decision must compare the model that would really run. MUTATION: compare the
-    configured fallback name instead and this retries the walled model."""
+    """Codex's verify read, 2026-11-23: verify reads a Flash SKU at its own level, and a fallback of
+    gemini-3.8-flash-high draws on the quota gemini-3.8-flash-medium just spent. MUTATION: compare the names
+    with their levels and this retries the walled model."""
     calls = []
 
     def fake(name, prompt, cwd, config, effort, model_override=None):
@@ -154,3 +153,19 @@ def test_config_sets_loads_and_clears_the_new_keys(tmp_path):
     _apply(raw, "providers.codex.verify_model=")
     path.write_text(json.dumps(raw))
     assert load_config(str(path)).providers["codex"].verify_model is None
+
+
+def test_a_configured_fallback_runs_as_configured(monkeypatch):
+    """The default level swap is for the member's own model; `fallback_model` names one exactly."""
+    monkeypatch.delenv(V.GEMINI_LEVEL_ENV, raising=False)
+    cfg = SimpleNamespace(providers={"antigravity": _pc("antigravity", "gemini-4-neon-xhigh", "xhigh",
+                                                        fallback_model="gemini-3.8-flash-high")})
+    got = V._reader_conf("antigravity", cfg, None, "gemini-3.8-flash-high")
+    assert (got.model, got.effort) == ("gemini-3.8-flash-high", "high")
+
+
+def test_a_gemini_level_that_cannot_be_applied_is_not_recorded():
+    """agy takes its level from the SKU: a `verify_effort` on a model without one changed only the record."""
+    cfg = SimpleNamespace(providers={"antigravity": _pc("antigravity", "gemini-9-plain", None, verify_effort="high")})
+    got = V._reader_conf("antigravity", cfg)
+    assert (got.model, got.effort) == ("gemini-9-plain", None)

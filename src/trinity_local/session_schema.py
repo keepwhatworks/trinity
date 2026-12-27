@@ -39,24 +39,28 @@ class SessionRecord:
     # How the session was started, from the transcript's own metadata: "interactive" (a person
     # at the CLI), "headless" (`claude -p` / `codex exec`), or None when the transcript does not
     # say. Stored at ingest because CLIs delete old transcripts, and the "only the founder" lens
-    # filter (me/authorship.py, amd_0310) still needs it after they are gone.
+    # filter (authorship.py, amd_0310) still needs it after they are gone.
     origin: str | None = None
+
+
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def is_known_effort(value: str | None) -> bool:
+    """True for a reasoning level. Ingest asks before storing a provider's field as an effort:
+    claude.ai's `thinking_mode` (auto, extended) and chatgpt's `thinking_effort` (extended,
+    standard) are other axes, and copying them would only look like coverage."""
+    return (value or "").strip().lower() in _EFFORTS
 
 
 @dataclass
 class PromptTurn:
-    """A single user-facing prompt extracted from a transcript, ready for embedding.
+    """A single user-facing prompt extracted from a transcript.
 
     Sidechain (subagent) turns and API-error responses are excluded by iter_prompt_turns.
 
-    ``model`` / ``effort`` are the RAW provider strings for the model that
-    answered this prompt — never normalised here. Feed them to
-    ``model_identity.parse_identity(model, effort)`` to get the canonical
-    family/tier/version/effort quadruple; that parse is total and returns the
-    "?" sentinel for anything it can't read, which is the honest outcome for
-    the provider vocabularies that don't map onto low/medium/high/xhigh/max
-    (chatgpt's ``thinking_effort: extended|standard``, claude.ai's
-    ``thinking_mode: auto|extended``). Both are OPTIONAL and are None on every
+    ``model`` / ``effort`` are the RAW provider strings for the model that answered this prompt,
+    never normalised here. Both are OPTIONAL and are None on every
     surface that doesn't record them — notably gemini.google.com captures,
     which carry no model or effort field anywhere in the payload. A None here
     means "not recorded", never "default model".
@@ -78,5 +82,5 @@ class PromptTurn:
     # How the session was started, from the transcript's own metadata: "interactive" (a person
     # at the CLI), "headless" (`claude -p` / `codex exec`), or None when the transcript does not
     # say. Stored at ingest because CLIs delete old transcripts, and the "only the founder" lens
-    # filter (me/authorship.py, amd_0310) still needs it after they are gone.
+    # filter (authorship.py, amd_0310) still needs it after they are gone.
     origin: str | None = None

@@ -2,40 +2,12 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
-from .model_identity import is_known_effort
-from .session_schema import PromptTurn, SessionMessage, SessionRecord
-
-
-def _safe_parse(
-    parse_fn: Callable[[Path], "SessionRecord | None"], path: Path
-) -> "SessionRecord | None":
-    """Isolate a single transcript's parse failure so it can't kill the whole
-    adapter's ingest.
-
-    Each `iter_*_sessions` walks ALL of a provider's transcripts (~/.codex,
-    ~/.claude/projects, …) — thousands of files. A single corrupt one (a
-    truncated/interrupted write leaving a wrong-shape or non-UTF8 line) used to
-    raise straight out of the iterator (e.g. `AttributeError: 'list' object has no
-    attribute 'get'` on a non-dict JSON line, or `UnicodeDecodeError` on bad
-    bytes), aborting ingest and silently dropping every later file. Skip the bad
-    file, log it (visible, not silent — guard_shape_not_just_parse class), keep
-    going. The per-line parsers also guard shape/encoding internally so a
-    *partially* corrupt file still recovers its good lines; this is the catch-all
-    for anything they miss."""
-    try:
-        return parse_fn(path)
-    except Exception as exc:  # noqa: BLE001 — one bad file must not abort ingest
-        print(
-            f"trinity ingest: skipped unparseable transcript {path}: "
-            f"{type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        return None
+from .dispatch_errors import quota_banner_kind
+from .session_schema import PromptTurn, SessionMessage, SessionRecord, is_known_effort
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -47,7 +19,7 @@ def _as_dict(value: Any) -> dict[str, Any]:
     `x = entry.get("message") or {}` idiom only catches FALSY values — a non-empty
     list slips through and crashes the next `.get` (`'list' object has no attribute
     'get'`, the guard_shape_not_just_parse class). That crash propagates out of the
-    per-line loop to `_safe_parse`, which then drops the WHOLE file — so a single
+    per-line loop to the caller, which then drops the WHOLE file — so a single
     odd line silently discards every good turn in that transcript. Coerce instead,
     so the bad line degrades to empty and the rest of the file still ingests."""
     return value if isinstance(value, dict) else {}
@@ -171,23 +143,6 @@ def parse_gemini_cli_session(path: Path, *, project_name: str | None = None) -> 
     )
 
 
-def iter_gemini_cli_sessions(root: Path | None = None) -> Iterator[SessionRecord]:
-    root = root or (Path.home() / ".gemini" / "tmp")
-    if not root.exists():
-        return
-    for project_dir in sorted(root.iterdir()):
-        chats_dir = project_dir / "chats"
-        if not chats_dir.is_dir():
-            continue
-        for session_file in sorted(chats_dir.glob("session-*.json")):
-            session = _safe_parse(
-                lambda p, _n=project_dir.name: parse_gemini_cli_session(p, project_name=_n),
-                session_file,
-            )
-            if session is not None:
-                yield session
-
-
 def parse_claude_code_session(path: Path) -> SessionRecord | None:
     try:
         fh = path.open("r", encoding="utf-8", errors="replace")
@@ -266,7 +221,7 @@ def parse_claude_code_session(path: Path) -> SessionRecord | None:
                     # answer; its effort is meaningless too, so drop the PAIR
                     # rather than keep a half-identity.
                     candidate_effort = None
-                if isinstance(candidate_model, str) and not is_synthetic:
+                if isinstance(candidate_model, str) and not is_synthetic and not is_api_error:
                     model = candidate_model or model
                     # Track the session-level pair together so the fallback in
                     # iter_prompt_turns can never mix model-from-here with
@@ -351,19 +306,6 @@ def parse_claude_code_session(path: Path) -> SessionRecord | None:
         # sdk-cli is `claude -p`, sdk-py/sdk-ts the Agent SDK; cli is a person in the TUI
         origin=(None if not entrypoint else "headless" if str(entrypoint).startswith("sdk") else "interactive"),
     )
-
-
-def iter_claude_code_sessions(root: Path | None = None) -> Iterator[SessionRecord]:
-    root = root or (Path.home() / ".claude" / "projects")
-    if not root.exists():
-        return
-    for project_dir in sorted(root.iterdir()):
-        if not project_dir.is_dir():
-            continue
-        for session_file in sorted(project_dir.glob("*.jsonl")):
-            session = _safe_parse(parse_claude_code_session, session_file)
-            if session is not None:
-                yield session
 
 
 # ---------------------------------------------------------------------------
@@ -609,16 +551,6 @@ def parse_codex_session(path: Path) -> SessionRecord | None:
     )
 
 
-def iter_codex_sessions(root: Path | None = None) -> Iterator[SessionRecord]:
-    root = root or (Path.home() / ".codex" / "sessions")
-    if not root.exists():
-        return
-    for session_file in sorted(root.rglob("rollout-*.jsonl")):
-        session = _safe_parse(parse_codex_session, session_file)
-        if session is not None:
-            yield session
-
-
 _AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 # agy records no model field anywhere in the transcript — the ONLY place the
@@ -627,9 +559,7 @@ _AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", r
 # Gemini 3.1 Pro (High)." Measured on the live corpus 2026-07-31: present in
 # 500/500 transcripts, exactly once each, always on user turn 0, values
 # "Gemini 3.1 Pro (High)" (499) and "Gemini 3.6 Flash (Low)" (1). The trailing
-# "(High)" is the effort, and model_identity._effort already reads that baked
-# parenthesised form, so the notice string is stored VERBATIM as the model and
-# left for parse_identity to decompose.
+# "(High)" is the effort; the notice string is stored VERBATIM as the model.
 #
 # This is running state, matching codex's turn_context: the notice announces
 # the model in force from that turn onward, so it is applied forward and never
@@ -732,9 +662,7 @@ def parse_antigravity_session(path: Path) -> SessionRecord | None:
                     role="assistant",
                     text=content.strip(),
                     timestamp=ts,
-                    # The effort rides inside the model string ("... (High)");
-                    # parse_identity reads it from there. Passing it separately
-                    # would be a second normalisation of the same fact.
+                    # The effort rides inside the model string ("... (High)").
                     model=model,
                     raw_type=kind,
                 )
@@ -772,16 +700,6 @@ ANTIGRAVITY_TRANSCRIPT_GLOB = "*/.system_generated/logs/transcript.jsonl"
 
 def antigravity_brain_root() -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "brain"
-
-
-def iter_antigravity_sessions(root: Path | None = None) -> Iterator[SessionRecord]:
-    root = root or antigravity_brain_root()
-    if not root.exists():
-        return
-    for transcript in sorted(root.glob(ANTIGRAVITY_TRANSCRIPT_GLOB)):
-        session = _safe_parse(parse_antigravity_session, transcript)
-        if session is not None:
-            yield session
 
 
 def parse_cowork_session(meta_path: Path) -> SessionRecord | None:
@@ -971,13 +889,12 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     # fired through the user's CLI: extractor calls, "You are ..." system
     # prompts, etc. Captured transcripts label them role=user because the CLI
     # sees them as the input, but they are not authored by the human and
-    # poison the autofill / replay / dream pipelines if indexed.
+    # would reach the lens as the user's words.
     lowered = text.lstrip().lower()
     if lowered.startswith(("you are ", "you will ")):
         return False
     # Structured-block markers a harness injects as role=user when its own
-    # tool-use / automation machinery turns. These poison the preference ledger +
-    # vocabulary if indexed as user voice. Per-source audit 2026-06-02 found each
+    # tool-use / automation machinery turns, not the user's voice. Per-source audit 2026-06-02 found each
     # source has its OWN block dialect the aggregate top-N missed: Codex emits
     # `<image …>` (43), `<turn_aborted>` (24), `<goal_context>` (21); Cowork emits
     # `<scheduled-task …>` (19) and `<uploaded_files>` (11). Verified pure blocks —
@@ -1027,8 +944,10 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
         return False
     # Trinity dispatch verbs that escape the "you are / you will " filter —
     # patterns observed in the audit (Subagent V tick).
-    if lowered.startswith(("look at these recurring", "read the image at",
-                            "for each durable fact")):
+    if lowered.startswith(("look at these recurring", "read the image at", "for each durable fact",
+                            # council_runner._NO_TOOLS_PREAMBLE: agy marks no session as headless, and the
+                            # dispatch ledger forgets after a week
+                            "answer from the text of this prompt only. do not run commands")):
         return False
     # Trinity's OWN test/dispatch sentinels that reach a provider CLI as
     # role=user (e.g. the antigravity E2E probe and council-readiness checks).
@@ -1040,10 +959,7 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
         return False
     # Agent-harness instruction files + environment-context blocks captured as
     # role=user (Codex injects `# AGENTS.md instructions for <path>`; Claude
-    # Code / Codex inject `<environment_context><cwd>…`). These slip the
-    # corpus-wide purity floor (#245, 1.7% < 5%) but CONCENTRATE into near-pure
-    # scaffolding basins (b19=94%, b22=90%) — #248. Paired with the per-basin
-    # concentration guard.
+    # Code / Codex inject `<environment_context><cwd>…`).
     if lowered.startswith(("# agents.md", "<environment_context>", "<instructions>",
                             "<cwd>", "<env>")):
         return False
@@ -1051,8 +967,7 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     # `/loop …`, the harness injects the expanded skill definition
     # (`# /loop — schedule a recurring or self-paced prompt\n\nParse …`) as the
     # turn text. That's the command DEFINITION, not the user's words — and it
-    # repeats verbatim every invocation (the /loop body alone appeared 283× in
-    # one basin, #248). Match a markdown heading whose first token is a slash
+    # repeats verbatim every invocation (the /loop body alone was stored 283 times). Match a markdown heading whose first token is a slash
     # command.
     if re.match(r"#\s*/[a-z][\w-]*\b", lowered):
         return False
@@ -1061,7 +976,7 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     # TASTE PROFILE about this person", "Find OPEN LOOPS in this session"). A
     # real prompt doesn't call its author "the human"/"this person" or talk
     # about "this session" in the third person; an imperative that does is the
-    # extractor talking, not the user. (b21 — the mixed extraction-prompt basin.)
+    # extractor talking, not the user.
     if lowered.startswith(
         ("find ", "identify ", "extract ", "list ", "compose ", "summarize ")
     ) and any(
@@ -1074,9 +989,7 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     # loop tooling still opens with — "The user has the following lens
     # (cross-domain constraints they live by): …". That's a GENERATED prompt
     # template (the lens piped back into a dispatch), captured role=user but
-    # never human-authored — the "generator over generated" recursion. 40 such
-    # nodes were the representative threads of a live basin (2026-06-01 topology
-    # audit). No human opens a prompt by narrating their own lens in 3rd person.
+    # never human-authored. No human opens a prompt by narrating their own lens in 3rd person.
     if lowered.startswith("the user has the following lens"):
         return False
     # Agent-ops / dispatch-test / automation prompts — harness or loop control,
@@ -1108,8 +1021,8 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
         return False
     # TRINITY'S OWN LEDGER RESOLVER, read back as the user's behaviour. This is the
     # worst instance of the generator-over-generated recursion found so far, because
-    # it contaminated the ONE behaviour-validated layer: `trust --build` dispatches
-    # `_EXTRACT_PROMPT` ("A technical decision was contested. The contested claim: …")
+    # it contaminated the ONE behaviour-validated layer: `trust --build` (removed
+    # 2026-12-22; its prompts are still in old transcripts) dispatched `_EXTRACT_PROMPT` ("A technical decision was contested. The contested claim: …")
     # via `claude -p`, the transcript is ingested as role=user, and the NEXT build's
     # `assemble_evidence` retrieves those prompts as "what the person did next".
     # Measured 2026-07-26: 118 such nodes, 37.1% of all evidence rows fed to the
@@ -1122,9 +1035,8 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     # "start new end to end flow" driver above.
     if lowered.startswith("ux-designer loop"):
         return False
-    # A replay task's instruction (`eval-replay`, replay_tasks._instruction), run headless
-    # through the user's own CLIs: hq_126 sends ~190 of them in one run, each landing
-    # role=user. Requires the template's restore sentence so a human who types "make the
+    # A replay task's instruction (`eval-replay`, removed 2026-12-22), run headless through
+    # the user's own CLIs: hq_126 sent ~190 of them in one run, each landing role=user. Requires the template's restore sentence so a human who types "make the
     # failing tests pass" is kept.
     if (lowered.startswith("# make the failing tests pass")
             and "do not edit the test files: they are restored" in lowered[:400]):
@@ -1176,10 +1088,9 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     if is_cross_provider_paste(text):
         return False
     # Trinity's OWN dispatches echoing back (2026-06-09). Every council member /
-    # chairman / eval-target / eval-judge prompt Trinity fires lands in that
-    # CLI's transcript as role=user — and the worst case defeats every shape
-    # heuristic above: eval items are the founder's ORIGINAL prompts replayed
-    # verbatim (one 42-item run measured 40 verbatim replica nodes). No filter
+    # chairman prompt Trinity fires lands in that CLI's transcript as role=user — and
+    # the worst case defeats every shape heuristic above: a task that quotes the
+    # founder's ORIGINAL prompt verbatim (one 42-item run measured 40 replica nodes). No filter
     # can tell the founder's voice from its replay — but Trinity KNOWS what it
     # dispatched: providers record a normalized hash at dispatch time
     # (dispatch_ledger), and this gate drops matching turns within the TTL
@@ -1233,20 +1144,24 @@ def _is_substantive_assistant(message: SessionMessage) -> bool:
         return False
     if message.extra.get("is_sidechain") or message.extra.get("is_api_error") or message.extra.get("is_synthetic"):
         return False
-    return bool(message.text and message.text.strip())
+    if message.raw_type == "reasoning":      # Codex's summary of its thinking, written before its answer
+        return False
+    return bool(message.text and message.text.strip()) and quota_banner_kind(message.text) is None
 
 
 def _attributed_identity(
     session: SessionRecord,
     messages: list[SessionMessage],
     msg_idx: int,
+    until: int,
 ) -> tuple[str | None, str | None]:
     """The (model, effort) that answered the user turn at ``msg_idx``.
 
     Attribution order, and why:
 
-      1. the next substantive assistant message — that IS the answer to this
-         prompt, so its model is the one that ran;
+      1. the next substantive assistant message before the user's next prompt
+         (``until``) — that IS the answer to this prompt, so its model is the
+         one that ran;
       2. the previous substantive assistant message — for a trailing prompt
          the user sent with no reply captured, the model in force is the one
          that just spoke;
@@ -1259,7 +1174,7 @@ def _attributed_identity(
     A source that has a model but no effort yields (model, None): effort
     unknown, not effort defaulted.
     """
-    for j in range(msg_idx + 1, len(messages)):
+    for j in range(msg_idx + 1, until):
         if _is_substantive_assistant(messages[j]) and messages[j].model:
             return messages[j].model, messages[j].effort
     for j in range(msg_idx - 1, -1, -1):
@@ -1271,19 +1186,18 @@ def _attributed_identity(
 
 
 def iter_prompt_turns(session: SessionRecord) -> Iterator[PromptTurn]:
-    """Yield clean user-facing prompts from a session, ready for embedding.
+    """Yield the user-facing prompts of a session.
 
     Excludes sidechain (subagent) turns, API-error responses, and empty messages.
     Each yielded turn includes the substantive assistant text immediately before
-    and after, for use when constructing TurnWindow embeddings, plus the
+    and after, plus the
     (model, effort) pair that answered it when the transcript records one
     (see ``_attributed_identity``). Surfaces that record neither — every
     gemini.google.com capture — yield None for both.
     """
     messages = session.messages
     user_indices = [i for i, m in enumerate(messages) if _is_user_facing_prompt(m)]
-    turn_index = 0
-    for msg_idx in user_indices:
+    for turn_index, (msg_idx, until) in enumerate(zip(user_indices, [*user_indices[1:], len(messages)])):
         msg = messages[msg_idx]
         preceding = ""
         for j in range(msg_idx - 1, -1, -1):
@@ -1291,11 +1205,11 @@ def iter_prompt_turns(session: SessionRecord) -> Iterator[PromptTurn]:
                 preceding = messages[j].text
                 break
         following = ""
-        for j in range(msg_idx + 1, len(messages)):
+        for j in range(msg_idx + 1, until):      # past the next prompt it answers that one
             if _is_substantive_assistant(messages[j]):
                 following = messages[j].text
                 break
-        model, effort = _attributed_identity(session, messages, msg_idx)
+        model, effort = _attributed_identity(session, messages, msg_idx, until)
         yield PromptTurn(
             transcript_id=session.session_id,
             provider=session.provider,
@@ -1309,7 +1223,6 @@ def iter_prompt_turns(session: SessionRecord) -> Iterator[PromptTurn]:
             effort=effort,
             origin=getattr(session, "origin", None),
         )
-        turn_index += 1
 
 
 # ---------------------------------------------------------------------------
@@ -1551,7 +1464,7 @@ def _chatgpt_conversation_dict_to_session(
         # the downstream role gate doesn't stop them. That text is not the user's
         # authored prompt and routinely holds PII (their name, profession,
         # preferences), so indexing it both poisons the lens with non-authored
-        # tokens AND leaks personal data into every surface (viewer, share cards).
+        # tokens AND leaks personal data into everything built from it.
         # Found 2026-06-09 dogfooding the chatgpt.com export parser. None of these
         # hidden nodes is part of the visible conversation, so dropping them
         # matches what the user actually saw + typed.
@@ -1855,167 +1768,11 @@ def _group_cells_into_sessions(cells: list[dict]) -> list[list[dict]]:
     return groups
 
 
-# ---------------------------------------------------------------------------
-# v="3" — embedding+time hybrid grouper (task #107)
-# ---------------------------------------------------------------------------
-# The pure time-proximity grouper above (v="2") doesn't reconstruct threads
-# correctly on real Takeout corpora:
-#   1. Cells with missing timestamps fragment (new group started on every None).
-#   2. User resumes a topic after >30 min — wrongly split into 2 sessions.
-#   3. User multitasks <30 min across unrelated topics — wrongly merged.
-#
-# The v="3" path embeds each cell's (prompt + " " + response) text via
-# nomic-768d, then sliding-window clusters cells in time order. A cell
-# attaches to the most-recent open cluster when BOTH:
-#   (a) cosine(cell, cluster_centroid) >= GEMINI_TAKEOUT_EMBED_SIMILARITY
-#   (b) time gap to cluster's last cell <= GEMINI_TAKEOUT_EMBED_MAX_WINDOW_SECONDS
-# Otherwise a new cluster is seeded.
-#
-# Threshold choice (0.55): synthetic-data validated. nomic-768d cosines on
-# topic-related prose typically land in 0.65–0.85; cross-topic cosines
-# land in 0.2–0.45. 0.55 is the midpoint of "clearly related" vs "clearly
-# unrelated" and tolerates the natural drift within a single conversation.
-# May need re-tuning once we see real-corpus distributions — flagged in
-# the task #107 commit.
-#
-# Time bound (24h): much larger than the v="2" 30-min gap so the embedding
-# signal can override "long gap" on resumed topics. Beyond 24h, even
-# strongly related cells are almost always a fresh session that happens
-# to be on a similar topic — the time bound is a safety net, not the
-# primary cluster signal.
-#
-# Embedding fallback: if MLX isn't installed, embeddings.embed_batch falls
-# back to a deterministic TF-IDF projection. TF-IDF cosines aren't directly
-# comparable to nomic cosines (different distributions), so when the
-# backend is "tfidf" we fall through to the v="2" path entirely (caller
-# checks embeddings.get_backend()).
-
-GEMINI_TAKEOUT_EMBED_SIMILARITY = 0.55
-GEMINI_TAKEOUT_EMBED_MAX_WINDOW_SECONDS = 24 * 3600
-
-
-def _group_cells_by_embedding(cells: list[dict]) -> list[list[dict]]:
-    """Embedding+time hybrid grouper (v="3" path, task #107).
-
-    Embeds each cell's (prompt + " " + response) text in ONE batched call,
-    then sliding-window clusters cells in time order using cosine similarity
-    against a running cluster centroid plus a generous time bound.
-
-    Cells with missing timestamps are filled with last_seen + 1 second so
-    they ride along with adjacent cells instead of fragmenting.
-    """
-    from datetime import timedelta
-
-    if not cells:
-        return []
-
-    # 1) Parse timestamps and assign placeholder timestamps to None values.
-    # Sort by parsed timestamp first (None goes to the end), then walk and
-    # fill None with last_seen + 1s. This keeps the time order stable while
-    # ensuring missing-timestamp cells join the most-recent group.
-    timed = [(_parse_cell_ts(c["ts_iso"]), c) for c in cells]
-    # Sort ascending; None timestamps push to the end of the corpus, but we
-    # patch them inline below so they join their physical neighbors instead.
-    timed.sort(key=lambda pair: pair[0] or _TAKEOUT_LAST)
-
-    last_seen: datetime | None = None
-    filled: list[tuple[datetime, dict]] = []
-    for ts, cell in timed:
-        if ts is None:
-            # No timestamp on this cell — anchor it to last_seen + 1s so
-            # it joins the previous cluster's time window. If last_seen is
-            # also None (first cell missing ts), use epoch as the anchor.
-            ts = (last_seen + timedelta(seconds=1)) if last_seen else datetime(1970, 1, 1, tzinfo=timezone.utc)
-        filled.append((ts, cell))
-        last_seen = ts
-
-    # Re-sort after filling so any "patched" timestamps land in proper order.
-    filled.sort(key=lambda pair: pair[0])
-
-    # 2) Embed every cell in ONE batched call (meta-principle: batch at
-    # the boundary; 10k cells × per-cell embed() would be ~10× slower).
-    from .embeddings import embed_batch
-    from .embeddings.backend_tfidf import cosine_similarity
-
-    texts = [
-        (cell["prompt"] + " " + cell["response"]).strip() or cell["native_id"]
-        for _, cell in filled
-    ]
-    vectors = embed_batch(texts)
-
-    # 3) Sliding-window cluster. Each cluster carries its centroid (running
-    # mean of member vectors) + the timestamp of its most-recent cell.
-    groups: list[list[dict]] = []
-    centroids: list[list[float]] = []
-    last_ts_per_group: list[datetime] = []
-
-    for (ts, cell), vec in zip(filled, vectors):
-        attached = False
-        # Scan clusters in reverse-chronological order (most-recent first)
-        # so resumed topics attach to the freshest matching cluster.
-        for idx in range(len(groups) - 1, -1, -1):
-            time_gap = (ts - last_ts_per_group[idx]).total_seconds()
-            if time_gap > GEMINI_TAKEOUT_EMBED_MAX_WINDOW_SECONDS:
-                continue
-            sim = cosine_similarity(vec, centroids[idx])
-            if sim >= GEMINI_TAKEOUT_EMBED_SIMILARITY:
-                groups[idx].append(cell)
-                # Update centroid as running mean.
-                n = len(groups[idx])
-                centroids[idx] = [
-                    (centroids[idx][i] * (n - 1) + vec[i]) / n
-                    for i in range(len(vec))
-                ]
-                last_ts_per_group[idx] = ts
-                attached = True
-                break
-        if not attached:
-            groups.append([cell])
-            centroids.append(list(vec))
-            last_ts_per_group.append(ts)
-
-    # 4) Emit groups in time order (sort by first-cell timestamp).
-    def first_ts(group: list[dict]) -> datetime:
-        for cell in group:
-            ts = _parse_cell_ts(cell["ts_iso"])
-            if ts is not None:
-                return ts
-        return _TAKEOUT_LAST
-    groups.sort(key=first_ts)
-    return groups
-
-
-def parse_gemini_takeout_html(
-    path: Path,
-    *,
-    use_embedding_grouping: bool = True,
-) -> Iterator[SessionRecord]:
+def parse_gemini_takeout_html(path: Path) -> Iterator[SessionRecord]:
     """Parse a Gemini Takeout MyActivity.html file.
 
-    Each outer-cell is one prompt+response activity entry. Google flattens
-    multi-turn conversations into independent cells, but the original threading
-    has to be reconstructed.
-
-    Two grouping strategies are available:
-
-    * ``use_embedding_grouping=True`` (default, v="3") — embed each cell via
-      nomic-768d and sliding-window cluster by cosine similarity + a 24h
-      time bound. Reconstructs threads correctly across (a) missing
-      timestamps, (b) >30min gaps with topic continuity, (c) topic-switch
-      multitasking inside a short window. Used when MLX embeddings are
-      available; falls back to v="2" when the active backend is TF-IDF
-      (whose cosines aren't directly comparable to nomic cosines, so the
-      0.55 threshold doesn't transfer).
-
-    * ``use_embedding_grouping=False`` (v="2") — pure time-proximity:
-      gap > 30 min OR missing timestamp starts a new session. Preserved
-      for back-compat / tests / embed-less environments.
-
-    The emitted SessionRecord carries source_format_version + a
-    ``reconstruction`` metadata key (``embedding+time`` or
-    ``time_proximity``) so downstream consumers can see which path
-    produced each session.
-    """
+    Google flattens each conversation into separate prompt-and-response cells and drops the
+    threading, so a gap of more than 30 minutes, or a cell without a time, starts a new session."""
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -2025,31 +1782,7 @@ def parse_gemini_takeout_html(
     if not cells:
         return
 
-    # Backend probe: nomic cosines and TF-IDF cosines aren't comparable, so
-    # the 0.55 threshold only transfers under the nomic backend. When the
-    # active backend is TF-IDF (MLX not installed / fallback), the v="3"
-    # path silently falls through to v="2" — back-compat parity for
-    # embed-less environments.
-    use_v3 = use_embedding_grouping
-    if use_v3:
-        try:
-            # The real probe, not get_backend(): the module can import with no model on disk,
-            # and then these cells are embedded by the TF-IDF fallback and grouped with a
-            # threshold calibrated for ModernBERT (coherence review 2026-10-15).
-            from .embeddings import mlx_actually_loaded
-            if not mlx_actually_loaded():
-                use_v3 = False
-        except Exception:
-            use_v3 = False
-
-    if use_v3:
-        groups = _group_cells_by_embedding(cells)
-        version_tag = "3"
-        reconstruction_kind = "embedding+time"
-    else:
-        groups = _group_cells_into_sessions(cells)
-        version_tag = "2"
-        reconstruction_kind = "time_proximity"
+    groups = _group_cells_into_sessions(cells)
 
     for group in groups:
         if not group:
@@ -2079,14 +1812,7 @@ def parse_gemini_takeout_html(
         if not messages:
             continue
 
-        metadata: dict[str, Any] = {
-            "cell_count": len(group),
-            "reconstruction": reconstruction_kind,
-        }
-        if version_tag == "3":
-            metadata["reconstruction_threshold"] = GEMINI_TAKEOUT_EMBED_SIMILARITY
-            metadata["reconstruction_window_seconds"] = GEMINI_TAKEOUT_EMBED_MAX_WINDOW_SECONDS
-
+        metadata: dict[str, Any] = {"cell_count": len(group), "reconstruction": "time_proximity"}
         yield SessionRecord(
             provider="gemini",
             session_id=session_id,
@@ -2101,7 +1827,7 @@ def parse_gemini_takeout_html(
             cli_name="gemini_takeout",
             cli_version=None,
             source_format="gemini_takeout_html",
-            source_format_version=version_tag,
+            source_format_version="2",
             metadata=metadata,
             messages=messages,
         )
@@ -2110,8 +1836,8 @@ def parse_gemini_takeout_html(
 # ---------------------------------------------------------------------------
 # Gemini browser-capture parser (v1.8, task #135)
 # ---------------------------------------------------------------------------
-# Captures from gemini.google.com arrive via the browser extension's
-# `adapters/gemini.js`. Unlike claude.ai / chatgpt.com (whose canonical
+# Captures from gemini.google.com were saved by the browser extension
+# removed on 2026-12-22 (its adapters/gemini.js). Unlike claude.ai / chatgpt.com (whose canonical
 # state endpoints return the full message tree), Google's `batchexecute`
 # RPC is reply-only on the response side — the user's prompt only lives
 # in the outbound REQUEST body. The adapter best-effort extracts both:
@@ -2147,7 +1873,7 @@ def parse_captured_gemini_conversation(path: Path) -> SessionRecord | None:
     """Parse a v1.8 browser-captured gemini.google.com conversation file.
 
     Wire shape is the adapter_stream payload written by
-    ``browser-extension/adapters/gemini.js`` — see module docstring above.
+    the old extension's ``adapters/gemini.js`` — see module docstring above.
     Returns None if the file isn't a recognizable Gemini capture (no
     provider field, wrong provider, no conv_id, no assistant_text).
     Callers that need to know WHICH of those it was should use

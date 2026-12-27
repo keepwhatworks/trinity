@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trinity-local"
-version = "1.7.408"
-description = "Cross-provider memory layer for Claude, Codex, and Gemini — local-first councils and personal benchmarks. Rides on your existing subscriptions."
+version = "1.8.0"
+description = "Ask Claude, Codex and Gemini at once and see where they split, before you commit to a plan or call a change done. Local, on the subscriptions you already have."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -23,7 +23,6 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.0,<2",  # <2: mcp 2.0 (2026-07-28) removed the low-level Server decorators the server uses. MCP-default install — Trinity is exposed as an MCP server to Claude Code / Codex CLI / Antigravity
-    "numpy>=1.26",  # Embedding matmul fast-path, k-means clustering, vocabulary stats — used across src/trinity_local/{embeddings,memory,me/basins,knn_analytics,vocabulary}
 ]
 
 [project.urls]
@@ -33,7 +32,6 @@ Issues = "https://github.com/keepwhatworks/trinity/issues"
 
 [project.scripts]
 trinity-local = "trinity_local.main:main"
-trinity-local-capture-host = "trinity_local.capture_host:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -45,15 +43,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 trinity_local = [
     "data/skills/**/*.md",
-    "data/vendor/*.js",
-    "data/vendor/*.woff2",     # Hanken Grotesk + JetBrains Mono — the launchpad/council/memory webfonts
-    "data/vendor/*.txt",       # the woff2 OFL licenses (ship with the fonts)
-    "data/fonts/*.ttf",        # Hanken + JetBrains variable TTFs — the PIL share-card fonts
-    "data/fonts/*.txt",        # the TTF OFL licenses
     "data/config.example.json",
-    "data/prompts/*.md",        # lens-prompt / eval-prompt bodies (were under docs/, never shipped)
-    "data/reference_evals.json", # launchpad benchmark chart (was at the repo root, never shipped)
-    "data/extension/page-hook.js", # extension repair's council context (copy of browser-extension/)
 ]
 
 [project.optional-dependencies]
@@ -61,30 +51,12 @@ trinity_local = [
 # TestNoUnusedImportsInTests). It MUST be a declared test dep: without it the
 # guard shells out to a missing `python -m pyflakes`, gets empty stdout, and
 # passes VACUOUSLY — a false green exactly in CI, which installs only `.[test]`.
-test = ["pytest>=7", "pyflakes>=3", "Pillow>=10"]  # Pillow: the share-card tests still exercise the [share] path in CI
-# Share cards (me-card / council-share PNGs) — demoted from core
-# 2026-07-10 per council_25c534c5f1bf826c: measured-dormant (2 PNGs ever, both
-# pre-launch experiments), so the image dependency doesn't belong in every
-# install. The commands degrade with a clear install hint when PIL is absent.
-share = ["Pillow>=10"]
-mlx = [
-    # Real Apple-MLX path (#244): mlx + mlx-embeddings run modernbert-embed-base
-    # natively on Apple Silicon (~6300 nodes/s). Markers gate them to arm64 macOS
-    # so non-Apple installs skip them and use the torch path below.
-    "mlx>=0.20; platform_system == 'Darwin' and platform_machine == 'arm64'",
-    "mlx-embeddings>=0.1; platform_system == 'Darwin' and platform_machine == 'arm64'",
-    # Cross-platform fallback (Linux/Windows CUDA/ROCm, Intel Mac): the same
-    # modernbert-embed-base on torch (standard arch — MPS-clean, no nomic_bert wedge).
-    "sentence-transformers>=2.2",
-    "einops",
-    "torch>=2.0",
-]
+test = ["pytest>=7", "pyflakes>=3"]
 
 [tool.pytest.ini_options]
 markers = [
-    "real_corpus: checks the real data distribution. Most read TRINITY_REAL_CORPUS, a copy of a real ~/.trinity, through the real_corpus_home fixture and skip without it; two topology classes read ~/.trinity/memories/topics.json read-only.",
-    "slow: tests that hit real Chrome / MLX / provider subprocesses; deselect with '-m \"not slow\"' for fast feedback. Run all with TRINITY_SLOW=1 or pytest -m slow.",
-    "browser: real-Chrome Playwright render tests (also 'slow'). Run in the dedicated CI 'browser' job via `pytest -m browser` after `playwright install chromium`; each skips cleanly when chromium is unavailable. These guard the production HTML surfaces (launchpad / memory viewer / live council) that the default suite never renders.",
+    "slow: tests that hit real Chrome or provider subprocesses; deselect with '-m \"not slow\"' for fast feedback. Run all with TRINITY_SLOW=1 or pytest -m slow.",
+    "browser: real-Chrome Playwright render tests of the public site (also 'slow'). Run in the CI 'browser' job via `pytest -m browser` after `playwright install chromium`; each skips cleanly when chromium is unavailable.",
 ]
 
 [tool.mypy]

@@ -1,18 +1,4 @@
-"""PromptTurn / PromptNode carry the model + effort that answered each turn.
-
-Before 2026-07-31 the corpus was a MIX of Haiku, Fable and Opus turns with no
-way to tell them apart. Measured baseline on the live store that day:
-53,427 nodes in ~/.trinity/prompts/prompt_nodes.jsonl, 0 carrying a model,
-0 carrying an effort — the keys did not exist in the record at all — even
-though every raw record except gemini.google.com's carries one. Model
-attribution is the cheapest handle on machine-text provenance — the
-embedding-based machine/human classifier measured FNR 0.415 against unseen
-generators, i.e. not usable as a wall — so the field has to be real.
-
-Those 53,427 nodes do NOT gain a model retroactively: the index is
-append-only and the fields fill going forward, on re-ingested turns only.
-`test_legacy_prompt_node_json_loads_without_model_or_effort` is what keeps
-them loadable in the meantime.
+"""A stored prompt carries the model and effort that answered it, where the transcript says.
 
 Every fixture here is the SHAPE observed on the live corpus (paths verified
 2026-07-31), not an invented one. The two things this file defends:
@@ -41,9 +27,7 @@ from trinity_local.ingest import (
     parse_claude_code_session,
     parse_codex_session,
 )
-from trinity_local.memory.schemas import PromptNode
-from trinity_local.model_identity import is_known_effort, known_efforts, parse_identity
-from trinity_local.session_schema import PromptTurn, SessionMessage, SessionRecord
+from trinity_local.session_schema import SessionMessage, SessionRecord, is_known_effort
 
 
 # ---------------------------------------------------------------------------
@@ -371,9 +355,8 @@ def test_browser_chatgpt_product_tier_words_are_not_efforts(tmp_path, word):
     """4,816 of 4,819 live thinking_effort values are these two words.
 
     They are OpenAI product tiers, not points on the low..max ladder. If they
-    landed in `effort`, this surface would report ~99% effort coverage that
-    parse_identity then throws away — the exact green-over-degenerate-data
-    shape this repo keeps re-shipping.
+    landed in `effort`, this surface would report ~99% effort coverage
+    made of words that name no level.
     """
     conv = _gpt_conv({"model_slug": "gpt-5-5-thinking", "thinking_effort": word})
     turns = list(iter_prompt_turns(parse_captured_chatgpt_conversation(
@@ -448,9 +431,7 @@ def test_antigravity_model_recovered_from_settings_notice(tmp_path):
     turns = list(iter_prompt_turns(parse_antigravity_session(_agy_file(tmp_path, lines))))
     assert len(turns) == 1
     assert turns[0].model == "Gemini 3.1 Pro (High)"
-    # The effort rides inside the model string; parse_identity is what reads it,
-    # so there is no second normalisation to keep in sync.
-    assert parse_identity(turns[0].model, turns[0].effort).effort == "high"
+    assert turns[0].effort is None, "the effort stays inside the model string"
 
 
 def test_antigravity_without_a_notice_stays_unknown(tmp_path):
@@ -505,7 +486,7 @@ def test_pair_is_never_assembled_from_two_different_messages():
         SessionMessage(role="assistant", text="the answer", model="claude-opus-5", effort=None),
     ]
     session = _session(messages, model="claude-opus-4-8", effort="max")
-    model, effort = _attributed_identity(session, messages, 1)
+    model, effort = _attributed_identity(session, messages, 1, len(messages))
     assert model == "claude-opus-5"
     assert effort is None, (
         "effort must come from the SAME message as the model — borrowing 'low' "
@@ -520,7 +501,7 @@ def test_attribution_prefers_the_answer_over_the_previous_turn():
         SessionMessage(role="user", text="the prompt"),
         SessionMessage(role="assistant", text="the answer", model="claude-opus-5", effort="xhigh"),
     ]
-    assert _attributed_identity(_session(messages), messages, 1) == ("claude-opus-5", "xhigh")
+    assert _attributed_identity(_session(messages), messages, 1, len(messages)) == ("claude-opus-5", "xhigh")
 
 
 def test_attribution_falls_back_to_the_previous_answer_then_the_session():
@@ -528,11 +509,11 @@ def test_attribution_falls_back_to_the_previous_answer_then_the_session():
         SessionMessage(role="assistant", text="earlier", model="claude-fable-5", effort="low"),
         SessionMessage(role="user", text="unanswered trailing prompt"),
     ]
-    assert _attributed_identity(_session(trailing), trailing, 1) == ("claude-fable-5", "low")
+    assert _attributed_identity(_session(trailing), trailing, 1, len(trailing)) == ("claude-fable-5", "low")
 
     bare = [SessionMessage(role="user", text="only a prompt")]
     session = _session(bare, model="claude-opus-4-8", effort="max")
-    assert _attributed_identity(session, bare, 0) == ("claude-opus-4-8", "max")
+    assert _attributed_identity(session, bare, 0, len(bare)) == ("claude-opus-4-8", "max")
 
 
 def test_attribution_returns_none_when_nothing_records_a_model():
@@ -540,49 +521,12 @@ def test_attribution_returns_none_when_nothing_records_a_model():
         SessionMessage(role="user", text="prompt"),
         SessionMessage(role="assistant", text="answer"),
     ]
-    assert _attributed_identity(_session(messages), messages, 0) == (None, None)
+    assert _attributed_identity(_session(messages), messages, 0, len(messages)) == (None, None)
 
 
 # ---------------------------------------------------------------------------
 # Consumers tolerate None / legacy records
 # ---------------------------------------------------------------------------
-
-def test_prompt_turn_and_node_default_to_none():
-    turn = PromptTurn(transcript_id="t", provider="claude", source_path="/x",
-                      turn_index=0, text="hi")
-    assert turn.model is None and turn.effort is None
-    node = PromptNode(id="n", transcript_id="t", provider="claude", source_path="/x",
-                      turn_index=0, text="hi", embedding=[], created_at="2026-07-30T00:00:00Z")
-    assert node.model is None and node.effort is None
-
-
-def test_legacy_prompt_node_json_loads_without_model_or_effort():
-    """Every node written before 2026-07-31 lacks these keys."""
-    legacy = {
-        "id": "n1", "transcript_id": "t1", "provider": "claude",
-        "source_path": "/x", "turn_index": 0, "text": "hi",
-        "embedding": [0.1, 0.2], "created_at": "2026-01-01T00:00:00Z",
-        "preceding_assistant_text": "", "following_assistant_text": "",
-    }
-    node = PromptNode.from_dict(legacy)
-    assert node.model is None and node.effort is None
-    assert node.to_dict()["model"] is None
-
-
-def test_prompt_node_round_trips_model_and_effort():
-    node = PromptNode(id="n", transcript_id="t", provider="codex", source_path="/x",
-                      turn_index=0, text="hi", embedding=[], created_at="2026-07-30T00:00:00Z",
-                      model="gpt-5.5", effort="xhigh")
-    assert PromptNode.from_dict(node.to_dict()).model == "gpt-5.5"
-    assert PromptNode.from_dict(node.to_dict()).effort == "xhigh"
-
-
-def test_parse_identity_tolerates_none_on_both_legs():
-    """The gemini path, end to end: no model, no effort, no exception, no guess."""
-    identity = parse_identity(None, None)
-    assert identity.family == "?" and identity.tier == "?"
-    assert identity.version == "?" and identity.effort == "?"
-    assert identity.is_full is False
 
 
 # ---------------------------------------------------------------------------
@@ -599,9 +543,37 @@ def test_is_known_effort_refuses_everything_else(word):
     assert not is_known_effort(word)
 
 
-def test_known_efforts_is_what_parse_identity_actually_parses():
-    """The gate and the parser must not drift apart — a gate that accepted a
-    word parse_identity then dropped would be a green over degenerate data.
-    """
-    for word in known_efforts():
-        assert parse_identity("claude-opus-5", word).effort == word
+# ---- whose answer it is (release sweep of 1.8.0, 2026-12-26) ------------------------------------
+
+def test_an_unanswered_prompt_does_not_get_the_next_ones_answer(tmp_path):
+    turns = list(iter_prompt_turns(_session([
+        SessionMessage(role="user", text="first question"),
+        SessionMessage(role="assistant", text="API error", model="m1", extra={"is_api_error": True}),
+        SessionMessage(role="user", text="second question"),
+        SessionMessage(role="assistant", text="the second answer", model="m2")])))
+    assert [(t.following_assistant_text, t.model) for t in turns] == [("", None), ("the second answer", "m2")]
+
+
+def test_a_summary_of_thinking_and_a_limit_notice_are_no_answers(tmp_path):
+    turns = list(iter_prompt_turns(_session([
+        SessionMessage(role="user", text="first question"),
+        SessionMessage(role="assistant", text="Thinking about it", raw_type="reasoning", model="m"),
+        SessionMessage(role="assistant", text="the answer", model="m"),
+        SessionMessage(role="user", text="second question"),
+        SessionMessage(role="assistant", text="You've hit your session limit \u00b7 resets 2:10pm (America/New_York)", model="m"),
+        SessionMessage(role="user", text="try that again please")])))
+    assert [t.following_assistant_text for t in turns] == ["the answer", "", ""]
+    assert turns[2].preceding_assistant_text == "the answer"
+
+
+def test_an_error_entry_does_not_name_the_model(tmp_path):
+    session = parse_claude_code_session(_claude_code_file(tmp_path, [
+        CLAUDE_CODE_LINES[0], {"type": "assistant", "isApiErrorMessage": True, "timestamp": "2026-07-30T10:00:09Z",
+                               "message": {"model": "claude-opus-5", "content": [{"type": "text", "text": "API Error"}]}}]))
+    assert session.model is None
+
+
+def test_a_council_request_to_agy_is_not_the_users_prompt():
+    from trinity_local.council_runner import _NO_TOOLS_PREAMBLE
+    from trinity_local.ingest import is_user_facing_text
+    assert not is_user_facing_text(_NO_TOOLS_PREAMBLE + "Which of the two plans is better?")

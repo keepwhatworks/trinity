@@ -1,16 +1,6 @@
-"""trinity-local install — discovery surface for install verbs.
+"""`trinity-local install`: sets Trinity up in every CLI it finds, then prints the check.
 
-The cron spec's 5-user-facing list
-mentions `install` as a single verb, but today the install module
-registers separate subparsers (install-mcp, install-extension,
-install-launcher, uninstall). This umbrella
-advertises them so `trinity-local install` is the discoverable entry
-point; the bare names still work (the launchpad's install-extension
-dispatch and the README's `install-mcp` examples don't break).
-
-Module name is `install_umbrella` to avoid colliding with the
-existing `install` module that registers the *-mcp/*-hooks/etc.
-subparsers.
+The pieces keep their own names (`install-mcp`, `uninstall`); this verb is the entry point.
 """
 from __future__ import annotations
 
@@ -23,11 +13,7 @@ _INSTALL_VERBS: list[tuple[str, str]] = [
     # `install` itself does the setup; these are the pieces it is made of, plus
     # the optional extras. One plain line each.
     ("install-mcp", "Register Trinity's MCP server in Claude Code, Codex, agy and Cursor (install runs this)."),
-    ("install-agent", "Add a trinity-verify sub-agent to .claude/agents and .codex/agents."),
-    ("install-skill", "Write your lens as a SKILL.md other agents can load."),
-    ("install-extension", "Connect the Chrome extension, which saves chats from claude.ai, chatgpt.com and gemini."),
-    ("install-launcher", "Add a desktop launcher for the local launchpad (Linux, Windows)."),
-    ("uninstall", "Remove Trinity's registrations and wrappers; your data in ~/.trinity stays."),
+    ("uninstall", "Lists what Trinity added to your agents; `uninstall --yes` takes it out. The program and your data stay."),
 ]
 
 
@@ -35,13 +21,12 @@ def register(subparsers) -> None:
     parser = subparsers.add_parser(
         "install",
         help="Set Trinity up for Claude Code, Codex and agy (registers it in each, then "
-             "checks). --check only reports. Optional verbs: install-skill, install-agent, "
-             "install-extension, install-launcher, uninstall.",
+             "checks). --check only reports. To remove it again: uninstall.",
     )
     parser.add_argument(
         "--check", action="store_true",
         help="Read-only: for Claude Code, Codex and agy, show whether each is installed, "
-             "signed in and registered, how many transcripts Trinity reads, and which "
+             "signed in and registered, how many transcript files it has, and which "
              "model each council seat runs. Changes nothing.",
     )
     parser.add_argument("--json", dest="as_json", action="store_true",
@@ -63,9 +48,11 @@ def handle_install_umbrella(args: SimpleNamespace) -> int:
     # for a brand-new user, then show the read-only check of what is now true.
     from types import SimpleNamespace as _NS
 
-    from ..setup_check import ensure_new_user_config, format_check, run_check
-    from .install import handle_install_mcp
-    handle_install_mcp(_NS(scope="user"))
+    from ..setup_check import ensure_new_user_config, format_check, replace_gone_gemini, run_check
+    from .install import handle_install_mcp, missing_chosen_config
+    refused = handle_install_mcp(_NS(scope="user"))
+    if missing_chosen_config():
+        return refused
     # The site's install command may carry TRINITY_CHANNEL; stored locally, nothing is sent here.
     try:
         import os as _os
@@ -74,25 +61,29 @@ def handle_install_umbrella(args: SimpleNamespace) -> int:
         remember_channel(_os.environ.get("TRINITY_CHANNEL"))
     except Exception:
         pass
-    note = ensure_new_user_config()
+    note = ensure_new_user_config() or replace_gone_gemini()
     if note:
         print(note)
     print()
-    print(format_check(run_check()))
+    print(format_check({**run_check(), "after_install": True}))
     print()
     print("Optional (run by name):")
     for name, summary in _INSTALL_VERBS[1:]:
         print(f"  trinity-local {name:<18} {summary}")
     print()
-    print(
-        "Setup is done; these verbs are optional. Re-check any time "
-        "(read-only): `trinity-local install --check`."
-    )
+    print(("Setup is not finished: see \"NOT registered\" above. " if refused else "")
+          + "Check again any time (it changes nothing): `trinity-local install --check`.")
     # The founder lock is "on by default, off with one command"; the one command has to be
     # visible at the moment the default takes effect, not only on the privacy page.
-    print(
-        "Anonymous telemetry is on: a few categorical labels per council and one first-use "
-        "event, never prompt content. See the bytes: `trinity-local telemetry-show --wire`. "
-        "Turn it off: `trinity-local telemetry-disable`."
-    )
-    return 0
+    from ..telemetry import sends_events, telemetry_destination
+    if not sends_events():
+        print("Anonymous telemetry is off; it stays off.")
+    elif not telemetry_destination():
+        print("Anonymous telemetry is on, but this build has no telemetry key, so it sends nothing.")
+    else:
+        print(
+            "Anonymous telemetry is on: a few categorical labels per council and one first-use "
+            "event, never prompt content. See the bytes: `trinity-local telemetry-show --wire`. "
+            "Turn it off: `trinity-local telemetry-disable`."
+        )
+    return 1 if refused else 0        # a CLI that got nothing is a failed install, for a script too

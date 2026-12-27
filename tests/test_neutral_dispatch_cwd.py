@@ -11,39 +11,11 @@ That is fine for a council answering a question about the repo. It is wrong for
 a stage whose output becomes a stored artifact: core.md is supposed to distil
 the FOUNDER, not the working notes of whoever last committed.
 
-Both polluted candidates were caught by the fail-closed core gate for an
-unrelated reason, which is luck standing in for a guard. This is the guard.
+tests/test_lens.py checks that the lens build uses this directory.
 """
 from __future__ import annotations
 
 import pathlib
-import re
-
-SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "trinity_local"
-
-
-class TestLensStagesDoNotDispatchFromTheProject:
-    def test_me_builder_has_no_project_cwd_dispatch(self):
-        s = (SRC / "me_builder.py").read_text()
-        bad = [ln.strip() for ln in s.splitlines()
-               if "Path.cwd()" in ln and ("run(" in ln or "_stage_run" in ln)]
-        assert not bad, (
-            "a lens stage dispatches from the project cwd, so the subprocess "
-            f"inherits CLAUDE.md, memory and git history: {bad}")
-
-    def test_distill_dispatches_neutral(self):
-        s = (SRC / "distill.py").read_text()
-        assert "neutral_dispatch_dir()" in s
-        assert not re.search(r'runner\.run\(prompt,\s*_Path\("\."\)\)', s), (
-            "distill is back to dispatching from '.', which is the project when "
-            "invoked from it — the res_090 vector")
-
-    def test_every_lens_stage_uses_the_helper(self):
-        s = (SRC / "me_builder.py").read_text()
-        assert s.count("neutral_dispatch_dir()") >= 4, (
-            "a stage was added or reverted without the neutral cwd; all four "
-            "lens-build dispatches must use it")
-
 
 class TestTheHelperIsSafeAndActuallyNeutral:
     def test_it_creates_a_real_empty_directory(self, tmp_path, monkeypatch):

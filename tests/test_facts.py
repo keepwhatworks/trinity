@@ -15,16 +15,6 @@ class TestFactValues:
 
         assert LANDING_DOMAIN == "keepwhatworks.com"
 
-    def test_chrome_extension_version_parses_from_manifest(self):
-        from trinity_local.facts import chrome_extension_version
-
-        version = chrome_extension_version()
-        # MV3 version format: dotted digits like "0.2.17"
-        assert version != "unknown"
-        assert "." in version
-        parts = version.split(".")
-        assert all(part.isdigit() for part in parts), f"Non-numeric part in {version!r}"
-
     def test_github_repo_url_well_formed(self):
         from trinity_local.facts import GITHUB_REPO_URL
 
@@ -38,26 +28,12 @@ class TestFactValues:
         from trinity_local.facts import INSTALL_COMMAND, LANDING_DOMAIN
         assert INSTALL_COMMAND == f"curl -LsSf https://{LANDING_DOMAIN}/install.sh | sh"
 
-    def test_chrome_extension_version_matches_manifest_directly(self):
-        """Drift guard: fact derivation must produce same value the
-        manifest holds. Catches a future facts.py bug that misreads
-        the JSON or returns a wrong key."""
-        import json
-        from pathlib import Path
-        from trinity_local.facts import chrome_extension_version
-
-        manifest = json.loads(
-            (Path(__file__).resolve().parents[1] / "browser-extension" / "manifest.json").read_text(encoding="utf-8")
-        )
-        assert chrome_extension_version() == manifest["version"]
-
 
 class TestFactsRegistry:
     def test_facts_registry_contains_expected_keys(self):
         from trinity_local.facts import FACTS
 
         assert "landing_domain" in FACTS
-        assert "chrome_extension_version" in FACTS
         assert "github_repo_url" in FACTS
         assert "install_command" in FACTS
 
@@ -86,23 +62,5 @@ class TestRendererWiring:
         spec.loader.exec_module(module)
 
         assert "landing_domain" in module.CANONICAL
-        assert "chrome_extension_version" in module.CANONICAL
-        # Counts should still be present
-        assert "test_count" in module.CANONICAL
-
-
-class TestBackCompat:
-    def test_landing_url_constant_still_resolves_to_canonical_domain(self):
-        """share_card_base.LANDING_URL is the import path many existing
-        share-card consumers use. Refactor must preserve it."""
-        from trinity_local.share_card_base import LANDING_URL
-        from trinity_local.facts import LANDING_DOMAIN
-
-        assert LANDING_URL == LANDING_DOMAIN
-        assert LANDING_URL == "keepwhatworks.com"
-
-    def test_footer_tagline_uses_canonical_domain(self):
-        from trinity_local.share_card_base import FOOTER_TAGLINE
-        from trinity_local.facts import LANDING_DOMAIN
-
-        assert LANDING_DOMAIN in FOOTER_TAGLINE
+        # The extractors survive the merge
+        assert "mcp_tool_count" in module.CANONICAL

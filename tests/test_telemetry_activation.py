@@ -38,8 +38,8 @@ def wire(monkeypatch):
     import urllib.request
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     real = T._send_event_to_ga4
-    monkeypatch.setattr(T, "_send_event_to_ga4", lambda n, p, settings=None, blocking=False:
-                        real(n, p, settings=settings, blocking=True))
+    monkeypatch.setattr(T, "_send_event_to_ga4", lambda n, p, blocking=False, **k:
+                        real(n, p, blocking=True, **k))
     return sent
 
 
@@ -112,8 +112,8 @@ def test_a_completed_council_fires_the_activation(wire, monkeypatch, patch_trini
     from trinity_local.council_runtime import create_prompt_bundle
     from trinity_local.providers import BaseProvider, ProviderResult
 
-    def fake_run(self, command, cwd, *, timeout=None):
-        chair = any("synthesizer" in str(a).lower() for a in command)
+    def fake_run(self, command, cwd, *, timeout=None, prompt=""):
+        chair = "synthesizer" in prompt.lower()
         return ProviderResult(provider=self.config.name, stdout=CHAIR if chair else "an answer",
                               stderr="", returncode=0)
     monkeypatch.setattr(BaseProvider, "_run_command", fake_run)
@@ -190,3 +190,41 @@ def test_a_verify_run_fires_the_activation(wire, tmp_path):
     from trinity_local import verify as V
     V.verify([], "", "", tmp_path, run_panel=False, run_tests=False)
     assert [e["params"]["surface"] for e in _events(wire, "activation")] == ["verify"]
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_a_send_that_finishes_late_keeps_the_opt_out(wire, monkeypatch, sent):
+    """The send takes seconds. A `telemetry-disable` run between its last read and its save was undone
+    (release sweep, 2026-12-26)."""
+    monkeypatch.setattr(T, "_send_event_to_ga4", lambda *a, **k: sent)
+    save, raced = T.save_telemetry_settings, []
+
+    def late_save(settings):
+        if not raced:
+            raced.append(1)
+            T.disable_telemetry()
+        return save(settings)
+
+    monkeypatch.setattr(T, "save_telemetry_settings", late_save)
+    T.record_activation("verify")
+    assert raced and T.load_telemetry_settings().sharing_enabled is False
+    T.enable_telemetry()
+    assert T.load_telemetry_settings().sharing_enabled is True, "the user can turn it back on"
+
+
+def test_an_opt_out_before_any_settings_exist_holds():
+    T.disable_telemetry()
+    T.telemetry_settings_path().unlink()
+    assert T.load_telemetry_settings().sharing_enabled is False
+
+
+@pytest.mark.parametrize("raced", [False, True])
+def test_an_opt_out_writes_through_no_link(tmp_path, monkeypatch, raced):
+    """`raced`: the link appears after the look at whether an opt-out is there."""
+    outside = tmp_path / "outside"
+    T._opt_out_path().symlink_to(outside)
+    if raced:
+        real, looks = T._opted_out, iter([False])
+        monkeypatch.setattr(T, "_opted_out", lambda: next(looks, None) is None and real())
+    T.disable_telemetry()
+    assert not outside.exists() and T.load_telemetry_settings().sharing_enabled is False

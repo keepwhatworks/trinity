@@ -76,7 +76,7 @@ def test_the_prompt_asks_where_and_the_read_carries_it(monkeypatch, tmp_path):
 def test_where_is_asked_for_before_why():
     """A long `why` is where a reply gets cut off. With `where` after it, a cut inside `where` would lose a
     `why` that was whole. MUTATION: put `where` after `why` in the format line and this reds."""
-    prompt = V._PROMPT.format(context="c", diff="d", criteria="- j: s", vote_keys='"j": "PASS|FAIL"',
+    prompt = V._PROMPT.format(seat="s", context="c", diff="d", criteria="- j: s", vote_keys='"j": "PASS|FAIL"',
                               where_placeholder=V.WHERE_PLACEHOLDER)
     (fmt,) = [ln for ln in prompt.splitlines() if ln.startswith('{"votes"')]
     assert fmt.index('"votes"') < fmt.index('"where"') < fmt.index('"why"')

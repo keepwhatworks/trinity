@@ -1,10 +1,6 @@
 """The founder-locks are hashed; silent drift in a lock-bearing region reds.
 
-P3 of the compression-turn plan, ordered by council_6ac26dafe733d16a: before any
-automated write to skill or lens files, a frozen partition must exist, because
-the locks LIVE in the files an optimizer would edit and an optimizer scoring
-throughput reads a lock as pure cost (the agent-skills survey's uncontrolled
-self-evolution failure, cited in CLAUDE.md commitment #1).
+The locks live in files an agent edits every day, and an edit that only meant to tidy one would read as progress.
 
 Amending a lock stays legal for a human: edit the region and run
 internal/experiments/refreeze.py in the same commit. The guard only makes the

@@ -47,9 +47,9 @@ def test_the_tests_run_while_the_panel_reads(monkeypatch, tmp_path):
         return _vote(name)
     real_kernel = V.run_kernel
 
-    def kernel(criteria, cwd, timeout=600, env=None):
+    def kernel(criteria, cwd, **how):
         barrier.wait()
-        return real_kernel(criteria, cwd, timeout=timeout, env=env)
+        return real_kernel(criteria, cwd, **how)
     monkeypatch.setattr(V, "_dispatch", fake)
     monkeypatch.setattr(V, "run_kernel", kernel)
     crit = [J, {"id": "t", "kind": "test", "statement": "s", "command": "true"}]

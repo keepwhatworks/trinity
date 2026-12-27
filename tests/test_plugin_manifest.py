@@ -73,12 +73,12 @@ def test_launcher_exists_and_is_executable():
     body = launcher.read_text(encoding="utf-8")
     # The resolution tiers + the honest failure must be present. Tier 1: an existing
     # console-script install. Tier 2: the BUNDLED engine (vendored at ../engine by
-    # scripts/bundle_engine.sh) run via a python that has the deps — bootstrapping a
-    # private ~/.trinity/venv with numpy/mcp/Pillow on first boot when needed. This
+    # the same files as src/trinity_local) run via a python that has the deps — bootstrapping a
+    # private ~/.trinity/venv with mcp on first boot when needed. This
     # is what makes "install the plugin → working Trinity" true with no curl.
-    assert "trinity-local --mcp" in body
-    assert "-m trinity_local --mcp" in body  # the bundled-engine tier (venv or system python)
-    assert "/engine" in body, "must run the engine VENDORED in the plugin (scripts/bundle_engine.sh)"
+    assert "command -v trinity-local" in body and '"$INSTALLED" --mcp' in body
+    assert 'run_module("trinity_local"' in body and "-m trinity_local" not in body  # the bundled engine, not the open project's
+    assert "/engine" in body, "must run the engine that ships in the plugin"
     assert "venv" in body and "pip install" in body, "must bootstrap deps on first boot"
     assert "exit 1" in body  # fails loudly with an install hint, never hangs silently
     # The stuck-user hint must NOT point at a dead PyPI page — there is no wheel
@@ -144,19 +144,13 @@ def test_launcher_is_valid_bash():
     assert r.returncode == 0, f"bin/trinity-mcp has a bash syntax error:\n{r.stderr}"
 
 
-def test_plugin_bundles_trinity_verify_agent_without_drift():
-    """The Trinity plugin ships the cross-provider verifier as an auto-discovered
-    subagent (plugins/trinity-local/agents/trinity-verify.md), so `/plugin install`
-    provides @trinity-verify alongside the MCP connector. The bundled copy is a STATIC
-    file, so guard it against drift from the renderer (`install-agent` regenerates it)."""
-    from trinity_local.agent_emit import VERIFIER_NAME, render_claude_subagent
-
-    bundled = PLUGIN / "agents" / f"{VERIFIER_NAME}.md"
-    assert bundled.exists(), "plugin must bundle agents/trinity-verify.md (auto-discovered)"
-    assert bundled.read_text(encoding="utf-8") == render_claude_subagent(), (
-        "plugin agents/trinity-verify.md drifted from the renderer — regenerate with "
-        "`trinity-local install-agent --print` or re-run the bundling step."
-    )
+def test_plugin_bundles_the_trinity_verify_agent():
+    """`/plugin install` provides @trinity-verify, an agent Claude Code finds by its name."""
+    text = (PLUGIN / "agents" / "trinity-verify.md").read_text(encoding="utf-8")
+    _, front, body = text.split("---\n", 2)
+    assert "\nname: trinity-verify\n" in "\n" + front and "mcp__trinity-local__verify" in front
+    assert "`exclude_lab` = the maker's lab" in body and "STOP: a relevant test is red" in body
+    assert "mcp__plugin_trinity-local_trinity-local__verify" in front, "what Claude Code calls it where only the plugin is installed"
 
 
 def test_no_review_gate_hook_shipped():

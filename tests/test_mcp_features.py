@@ -40,15 +40,14 @@ def live_session(monkeypatch):
     """Register a fake session + a real background loop, as handle_call_tool
     does, then tear both down. Yields the fake session."""
     from trinity_local import mcp_features
-    from trinity_local import mcp_sampling
 
     loop = asyncio.new_event_loop()
     t = threading.Thread(target=loop.run_forever, daemon=True)
     t.start()
 
     session = _FakeSession()
-    sess_token = mcp_sampling._active.set(
-        mcp_sampling._ActiveSampling(session=session, loop=loop)
+    sess_token = mcp_features._active.set(
+        mcp_features._ActiveSession(session=session, loop=loop)
     )
     mcp_features.set_request_context(request_id="req-1", progress_token="tok-1")
     # Reset the connection-wide log threshold to the default for each test.
@@ -57,7 +56,7 @@ def live_session(monkeypatch):
         yield session
     finally:
         mcp_features.clear_request_context()
-        mcp_sampling._active.reset(sess_token)
+        mcp_features._active.reset(sess_token)
         loop.call_soon_threadsafe(loop.stop)
 
 
@@ -220,7 +219,7 @@ def test_run_council_description_promises_only_returned_fields():
     for gone in ("facets", "provider_scores", "combined_answer", "grafts", "ask()", "HORIZON"):
         assert gone not in desc, gone
     src = __import__("inspect").getsource(mcp_server._outcome_summary)
-    for field in ("decision", "flip_condition", "agreed_claims", "disagreed_claims", "winner",
+    for field in ("decision", "flip_condition", "first_check", "agreed_claims", "disagreed_claims", "winner",
                   "runner_up", "confidence", "routing_lesson", "degraded", "failed_members",
                   "degraded_notice"):
         assert field in desc and re.search(rf'"{field}"', src), field

@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import subprocess
 import threading
 import time
@@ -178,9 +177,9 @@ def _council_with(monkeypatch, patch_trinity_home, codex_result):
     chair = ('Agreed claims\n- one\n\n```json\n{"winner":"claude","confidence":"medium",'
              '"task_type":"coding"}\n```\n')
 
-    def fake(self, command, cwd, *, timeout=None):
+    def fake(self, command, cwd, *, timeout=None, prompt=""):
         calls.append(self.config.name)
-        if any("synthesizer" in str(a).lower() for a in command):
+        if "synthesizer" in prompt.lower():
             return ProviderResult(provider=self.config.name, stdout=chair, stderr="", returncode=0)
         if self.config.name == "codex":
             return codex_result
@@ -218,7 +217,7 @@ def test_the_all_failed_error_names_each_reason(monkeypatch, patch_trinity_home)
     from trinity_local.council_runner import run_council
     from trinity_local.council_runtime import create_prompt_bundle
     from trinity_local.providers import BaseProvider, ProviderError, ProviderResult
-    monkeypatch.setattr(BaseProvider, "_run_command", lambda self, c, cwd, timeout=None: ProviderResult(
+    monkeypatch.setattr(BaseProvider, "_run_command", lambda self, c, cwd, timeout=None, prompt="": ProviderResult(
         provider=self.config.name, stdout="", stderr=f"{self.config.name} is signed out", returncode=1))
     with pytest.raises(ProviderError) as e:
         run_council(config=load_config(),
@@ -234,12 +233,23 @@ def test_a_live_council_is_not_called_stale_before_its_timeouts_run_out():
     assert _STALE_RUNNING_SECONDS >= 4 * DEFAULT_PROVIDER_TIMEOUT_SECONDS
 
 
-@pytest.mark.parametrize("payload,hinted", [({"council_run_id": "c1", "ok": True}, True),
-                                             ({"triage": "READ"}, False)])
-def test_onboarding_hints_ride_council_replies_only(monkeypatch, payload, hinted):
-    from trinity_local import mcp_server, tips
-    monkeypatch.setattr(mcp_server, "_extension_status_hint", lambda: {"hint": "x"})
-    monkeypatch.setattr(mcp_server, "_EXTENSION_HINT_SHOWN", False)
-    monkeypatch.setattr(tips, "next_tip", lambda **k: {"key": "create-lens"})
-    body = json.loads(mcp_server._text(dict(payload))["text"])
-    assert ("tip" in body) is hinted and ("extension_status" in body) is hinted
+def test_a_council_writes_no_record_nothing_reads(patch_trinity_home, monkeypatch):
+    from trinity_local.config import load_config
+    from trinity_local.council_runner import run_council
+    from trinity_local.council_runtime import create_prompt_bundle
+    from trinity_local.providers import BaseProvider, ProviderResult
+    chair = ('Agreed claims\n- one\n\n```json\n{"winner":"claude","confidence":"medium",'
+             '"task_type":"coding"}\n```\n')
+
+    def fake(self, command, cwd, *, timeout=None, prompt=""):
+        if "synthesizer" in prompt.lower():
+            return ProviderResult(provider=self.config.name, stdout=chair, stderr="", returncode=0)
+        return ProviderResult(provider=self.config.name, stdout="an answer", stderr="", returncode=0)
+    monkeypatch.setattr(BaseProvider, "_run_command", fake)
+    out = run_council(config=load_config(), bundle=create_prompt_bundle(task_cluster_id="c", task_text="q", goal="g"),
+                      member_providers=["claude", "codex"], primary_provider="claude", cwd=Path(patch_trinity_home))
+    assert out.outcome.council_run_id
+    home = Path(patch_trinity_home)
+    assert list(home.glob("council_outcomes/*.json")), "the canonical record is still written"
+    for dead in ("council_runs.jsonl", "launch_events.jsonl", "task_sync"):
+        assert not list(home.rglob(dead)), f"a council wrote {dead}, which nothing reads"

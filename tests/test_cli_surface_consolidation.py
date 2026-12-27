@@ -108,17 +108,6 @@ class TestHiddenCommandsStillCallable:
             "popup's ingest button dispatches to it."
         )
 
-    def test_download_embedder_still_callable(self):
-        assert self._can_parse("download-embedder"), (
-            "download-embedder must remain callable — the embedder "
-            "gate's error message points users at it."
-        )
-
-    # `test_replay_history_still_callable` retired 2026-05-27 alongside
-    # the `replay-history` CLI verb itself — the personal routing table
-    # now populates from normal council usage (see retired_names.py
-    # `commands.replay`).
-
 
 class TestInstallUmbrella:
     def test_install_no_args_sets_up_then_lists_verbs(self, capsys, monkeypatch):
@@ -140,10 +129,6 @@ class TestInstallUmbrella:
         assert rc == 0
         out = capsys.readouterr().out
         for verb in (                # install-mcp is what `install` runs, so it is not re-listed
-            "install-skill",   # lens→skill (loop primitive)
-            "install-agent",   # the cross-provider verifier sub-agent (loop primitive)
-            "install-extension",
-            "install-launcher",
             "uninstall",
         ):
             assert verb in out, (

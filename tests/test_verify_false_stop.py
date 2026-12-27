@@ -17,10 +17,10 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from trinity_local import runtime_env
 from trinity_local import verify as V
 from trinity_local.commands.verify import render_card
 
@@ -30,27 +30,6 @@ def _verify(cwd, criteria, **kw):
     kw.setdefault("quality", False)
     kw.setdefault("differential", False)
     return V.verify(criteria, "diff --git a/x b/x\n", "ctx", cwd, **kw)
-
-
-class TestTheUsersEnvironment:
-    def test_trinitys_own_pins_do_not_reach_the_users_tests(self, tmp_path, monkeypatch):
-        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-        monkeypatch.setattr(runtime_env, "TRINITY_SET_ENV", set())
-        runtime_env.set_default_env("HF_HUB_OFFLINE", "1")
-        try:
-            out = _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s",
-                                      "command": '[ -z "$HF_HUB_OFFLINE" ]'}])
-            assert out["kernel"]["green"] is True and out["triage"] != "STOP", out["kernel"]
-        finally:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-
-    def test_a_value_the_user_set_is_theirs_and_passes_through(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(runtime_env, "TRINITY_SET_ENV", set())
-        monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-        runtime_env.set_default_env("HF_HUB_OFFLINE", "0")       # already set: not Trinity's
-        out = _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s",
-                                  "command": '[ "$HF_HUB_OFFLINE" = "1" ]'}])
-        assert out["kernel"]["green"] is True
 
 
 class TestACommandThatCouldNotRun:
@@ -118,8 +97,6 @@ def test_a_test_that_imports_the_original_tree_is_not_called_vacuous(tmp_path):
     m = differential.measure([("t", cmd)], diff, root,
                              env={"PYTHONPATH": str(alias), "PATH": "/usr/bin:/bin"})
     assert m["status"] == {"t": "not_loaded"}, m
-    assert "outside the tree" in m.get("reason", "")
-    assert m["status"]["t"] != "vacuous"
 
 
 def test_a_test_that_could_not_run_does_not_make_the_kernel_relevant():
@@ -143,9 +120,11 @@ def test_a_test_that_runs_a_missing_tool_is_still_red(tmp_path):
     ("sh -c 'exit 127'", True),
     ("exit 127", True),
     ("/no/such/bin/pytest -q", False),
+    ("trinity-no-such-command-xyz; true", False),
+    ('"$CHECK"', True), ("`which make`", True), ("(exit 127)", True), ("if true; then exit 127; fi", True),
 ])
 def test_program_resolution(command, resolves):
-    assert V._program_resolves(command, {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}) is resolves
+    assert V._program_resolves(command, {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, Path.cwd()) is resolves
 
 
 def test_the_positive_control_removes_code_not_config(tmp_path):
@@ -171,3 +150,89 @@ def test_the_positive_control_removes_code_not_config(tmp_path):
     m = differential.measure([("t", cmd)], diff, root,
                              env={"PYTHONPATH": str(alias), "PATH": "/usr/bin:/bin"})
     assert m["status"] == {"t": "not_loaded"}, m
+
+
+@pytest.mark.parametrize("damaged", [b"{not json", b"\xff\xfe[]"])
+def test_a_criteria_file_that_cannot_be_read_is_refused_by_name(tmp_path, capsys, damaged):
+    from types import SimpleNamespace
+
+    from trinity_local.commands.verify import handle_verify
+    diff, criteria = tmp_path / "d.diff", tmp_path / "criteria.json"
+    diff.write_text("x")
+    criteria.write_bytes(damaged)
+    assert handle_verify(SimpleNamespace(diff=str(diff), criteria=str(criteria), context=None)) == 1
+    assert str(criteria) in capsys.readouterr().err
+
+
+def test_a_blank_command_is_refused_and_an_unknown_pytest_option_is_no_result(tmp_path):
+    """`"   "` exits 0 in a shell, a green nobody asked for; a mistyped option never ran a test."""
+    for blank in ("   ", ["true"]):
+        with pytest.raises(ValueError, match="requires a command"):
+            _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s", "command": blank}])
+    out = _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s",
+                              "command": f"{sys.executable} -m pytest --no-such-option"}])
+    assert out["triage"] == "READ" and out["kernel"]["runs"][0]["could_not_run"], out["reason"]
+
+
+def test_a_program_on_the_path_the_command_sets_is_found(tmp_path):
+    """`PATH=./bin:$PATH mytool` ran and exited 127 by itself: a red test, not a missing program."""
+    tool = tmp_path / "bin" / "mytool"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\nexit 127\n")
+    tool.chmod(0o755)
+    out = _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s", "command": "PATH=./bin:$PATH mytool"}])
+    assert out["triage"] == "STOP"
+
+
+def test_a_timeout_beside_a_vacuous_test_shows_nothing():
+    from trinity_local.differential import relevance
+    runs = [{"id": "a", "green": True}, {"id": "b", "green": True}]
+    assert relevance(runs, {"a", "b"}, {"ran": True, "status": {"a": "vacuous", "b": "timeout"}}) is False
+    assert relevance(runs, {"a", "b"}, {"ran": True, "status": {"a": "vacuous", "b": "no_load"}}) is True
+
+
+def test_a_program_with_shell_punctuation_after_it_did_run(tmp_path):
+    """`./check;` was looked for under that very name, so a check that ran and exited 127 read "could not run"."""
+    check = tmp_path / "check"
+    check.write_text("#!/bin/sh\nexit 127\n")
+    check.chmod(0o755)
+    for command in ("./check;", "./check&& true", 'CHECK=./check; "$CHECK"'):
+        out = _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s", "command": command}])
+        assert out["triage"] == "STOP", command
+
+
+def test_a_test_cut_off_by_the_clock_is_no_result(tmp_path, monkeypatch):
+    """A slow suite read "a relevant test is red". It has no result, and the answer names it and the limit."""
+    from trinity_local.commands.verify import render_card
+    monkeypatch.setenv(V.TEST_TIMEOUT_ENV, "1")
+    slow = {"id": "slow", "kind": "test", "statement": "s", "command": "sleep 20"}
+    out = _verify(tmp_path, [slow, {"id": "ok", "kind": "test", "statement": "s", "command": "true"}])
+    assert out["triage"] == "READ" and "no result from blocking test: slow" in out["reason"]
+    assert "did not finish in 1 s" in render_card(out) and V.TEST_TIMEOUT_ENV in render_card(out)
+    assert _verify(tmp_path, [slow, {"id": "red", "kind": "test", "statement": "s", "command": "false"}])["triage"] == "STOP"
+
+
+def test_pytest_that_deselected_everything_ran_nothing(tmp_path):
+    """With `-k typo` pytest exits 5 and prints only "1 deselected"."""
+    (tmp_path / "test_a.py").write_text("def test_a():\n    pass\n")
+    out = _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s",
+                              "command": f"{sys.executable} -m pytest -q -p no:cacheprovider -k typo test_a.py"}])
+    assert out["triage"] == "READ" and out["kernel"]["runs"][0]["could_not_run"], out["reason"]
+
+
+def test_a_misspelled_lab_is_refused_before_a_test_runs(tmp_path):
+    with pytest.raises(ValueError, match="names no known lab"):
+        _verify(tmp_path, [{"id": "t", "kind": "test", "statement": "s", "command": "touch ran"}], exclude_lab="antropic")
+    assert not (tmp_path / "ran").exists()
+
+
+@pytest.mark.parametrize("diff,criteria,said", [("", '[{"id": "j", "kind": "judgment", "statement": "s"}]', "is empty"),
+                                                ("+x\n", "[]", "at least one criterion")])
+def test_an_empty_review_is_refused(tmp_path, capsys, diff, criteria, said):
+    from types import SimpleNamespace
+
+    from trinity_local.commands.verify import handle_verify
+    (tmp_path / "d").write_text(diff)
+    (tmp_path / "c").write_text(criteria)
+    assert handle_verify(SimpleNamespace(diff=str(tmp_path / "d"), criteria=str(tmp_path / "c"), context=None)) == 1
+    assert said in capsys.readouterr().err

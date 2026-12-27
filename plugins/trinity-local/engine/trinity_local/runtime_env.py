@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import children
+
 
 def project_venv_root(python_executable: str | None = None) -> Path:
     executable = Path(python_executable or sys.executable)
@@ -43,7 +45,7 @@ def build_runtime_env(
     if current_path:
         parts.append(current_path)
     merged["PATH"] = ":".join(part for part in parts if part)
-    # Some entry points (notably the Chrome Native Messaging host) are
+    # Some entry points (a launchd job, some editors) are
     # spawned with a minimal env that omits TERM. Provider CLIs like
     # Gemini sniff TERM to decide color support and print
     # "Warning: 256-color support not detected" when it's missing. Use
@@ -95,43 +97,26 @@ def run_with_runtime_env(
     fails at once ("not logged in and no controlling terminal"). stdin is closed unless `input`
     is given: an inherited stdin is the MCP server's protocol stream.
 
-    Plain subprocess.run otherwise, deliberately (council_16373a1d8ada7d0d). It kills the child
-    on a timeout and on any other exception, Ctrl-C included, and never reads after the kill. A
-    custom group-killing runner was built and dropped: three verify rounds each found a new
-    escape in it, and a real codex exec timed out mid-tool-call showed the group kill reaches
-    nothing more, because codex runs its tools in their own process groups (`sleep 120`
-    survived it). Invalid UTF-8 in a CLI's output is replaced rather than raised."""
+    Its own session also means no signal of ours reaches it, so it starts through `children.run`, which
+    kills it on a timeout, on any other exception and when the run is stopped. council_16373a1d8ada7d0d chose
+    plain subprocess.run after three custom versions each had an escape; it could not stop a member on Ctrl-C,
+    because members run on worker threads and only the main thread gets KeyboardInterrupt. Codex runs its tools
+    in process groups of their own: it is asked to end first (SIGTERM), and one it leaves behind is not
+    reached. Invalid UTF-8 in a CLI's output is replaced rather than raised."""
     resolved_cwd = str(cwd) if isinstance(cwd, Path) else cwd
-    extra: dict[str, Any] = {} if input is not None else {"stdin": subprocess.DEVNULL}
-    return subprocess.run(
+    pipe = subprocess.PIPE if capture_output else None
+    done = children.run(
         args,
-        cwd=resolved_cwd,
+        input=input,
         timeout=timeout,
-        capture_output=capture_output,
+        cwd=resolved_cwd,
+        stdout=pipe,
+        stderr=pipe,
         text=text,
         errors="replace" if text else None,
-        check=check,
-        input=input,
         env=build_runtime_env(env, python_executable=python_executable),
-        start_new_session=True,
-        **extra,
     )
+    if check:
+        done.check_returncode()
+    return done
 
-
-# Environment variables Trinity itself set at startup (main._pin_hf_offline). A subprocess that
-# runs the USER's command, such as verify's test kernel, must not inherit them: a test that
-# downloads a HuggingFace model went red only under verify, which returned STOP, the one
-# blocking outcome (coherence review 2026-10-15). Keys the user had set are never recorded.
-TRINITY_SET_ENV: set[str] = set()
-
-
-def set_default_env(key: str, value: str) -> None:
-    """os.environ.setdefault that remembers when Trinity, not the user, supplied the value."""
-    if key not in os.environ:
-        os.environ[key] = value
-        TRINITY_SET_ENV.add(key)
-
-
-def user_env() -> dict[str, str]:
-    """os.environ without the variables Trinity set for itself."""
-    return {k: v for k, v in os.environ.items() if k not in TRINITY_SET_ENV}

@@ -85,8 +85,10 @@ class TestTruncatedResponses:
         t = '{"votes": {"c": "FAIL"}, "why": "it returns \\"x\\" instead of'
         assert (_parse_votes(t, ["c"]) or (None, ""))[0] == {"c": False}
 
-    def test_a_pass_survives_truncation_too(self):
-        assert (_parse_votes('{"votes": {"c": "PASS"}, "why": "looks right becau', ["c"]) or (None, ""))[0] == {"c": True}
+    def test_an_approval_cut_off_mid_answer_is_no_vote(self):
+        """A cut-off FAIL says what it says. After a cut-off PASS the reader may have gone on to name the defect, so
+        it counted as an approval nobody had finished giving (release sweep, 2026-12-26)."""
+        assert _parse_votes('{"votes": {"c": "PASS"}, "why": "looks right becau', ["c"]) is None
 
     @pytest.mark.parametrize("label,text", [
         ("truncated INSIDE the vote object", '{"votes": {"c": "FA'),

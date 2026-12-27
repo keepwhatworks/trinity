@@ -20,31 +20,32 @@ high-stakes target.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
 
-def test_no_undefined_names_in_src():
-    """Run pyflakes against src/trinity_local/ and fail on any
-    `undefined name` line. Other pyflakes warnings (unused imports,
-    f-strings without placeholders) are tolerated — they're style
-    issues, not crashes.
-    """
-    src = REPO / "src" / "trinity_local"
+def test_no_undefined_names_in_src_and_tests(tmp_path):
+    """Fail on any `undefined name` line. Unused imports and the like are style, not crashes.
+    A planted bad name must be found too: a check that did not run finds nothing."""
+    planted = tmp_path / "planted.py"
+    planted.write_text("planted_undefined_name\n")
     result = subprocess.run(
-        ["python", "-m", "pyflakes", str(src)],
+        [sys.executable, "-m", "pyflakes", str(REPO / "src" / "trinity_local"), str(REPO / "tests"), str(planted)],
         capture_output=True,
         text=True,
     )
+    assert "undefined name 'planted_undefined_name'" in result.stdout, (
+        f"pyflakes did not run, so nothing was checked: {result.stderr[-300:]}")
     # pyflakes returns 1 when it finds issues — that's expected. We only
     # care about the substantive ones.
     undefined_lines = [
         line for line in result.stdout.splitlines()
-        if "undefined name" in line
+        if "undefined name" in line and "planted_undefined_name" not in line
     ]
     assert not undefined_lines, (
-        "pyflakes found undefined-name references in src/. These are "
+        "pyflakes found undefined-name references. These are "
         "runtime NameErrors that fire on the real user's machine but "
         "don't trip unit tests (which mock the offending functions).\n\n"
         + "\n".join(undefined_lines)
@@ -78,10 +79,6 @@ def test_all_src_modules_import_cleanly():
     for py in sorted(src.rglob("*.py")):
         # Skip __init__ — imported transitively when submodules load.
         if py.name == "__init__.py":
-            continue
-        # Skip capture_host: it has __main__ side effects (reads stdin,
-        # writes stdout) that we don't want to trigger.
-        if py.name == "capture_host.py":
             continue
         rel = py.relative_to(REPO / "src").with_suffix("")
         mod_name = str(rel).replace("/", ".")

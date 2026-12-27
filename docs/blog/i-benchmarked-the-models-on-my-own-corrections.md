@@ -1,5 +1,4 @@
 ---
-class: aspirational
 title: "Three AI labs can't tell you which one to trust. So I kept score on the disagreements my own work settled."
 published: true
 description: "Public leaderboards say which model is best on average. I wanted which model to trust for MY work. I built a judge-scored benchmark first, measured the judge, and killed it. What survived is better: a ledger of model disagreements, settled by what I actually did next. Local, open, private."
@@ -94,5 +93,5 @@ So I still can't tell you which AI is best. Nobody honestly can. But I can tell 
 The method is sitting right there for you to run on yours.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/keepwhatworks/trinity/main/scripts/install.sh | bash
+curl -LsSf https://keepwhatworks.com/install.sh | sh
 ```

@@ -59,7 +59,7 @@ def test_a_lost_lab_is_named_to_the_caller(patch_trinity_home, monkeypatch):
     o = _status(r.outcome.council_run_id)
     assert o["degraded"] is True
     lost = [{k: f[k] for k in ("provider", "reason")} for f in o["failed_members"]]
-    assert {"provider": "claude", "reason": "quota_banner_as_answer"} in lost
+    assert {"provider": "claude", "reason": "quota_exhausted"} in lost
     assert all(f.get("detail") for f in o["failed_members"]), "each loss says why"
     assert o["degraded_notice"].startswith("DEGRADED: 1 of 2 labs answered")
 

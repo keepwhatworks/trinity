@@ -60,8 +60,6 @@ class TestToolList:
         # was removed; the chairman's pick stands alone.)
         # `route` removed in the loop-primitive surface cut (8→7) — `ask(mode='route')`
         # is the one routing entrypoint; the standalone tool was reinventing what ask owns.
-        # `run_eval` added (7→8) — score a model against the user's taste in-session
-        # so the judge rides MCP sampling instead of `claude -p` (the CLI eval-run gap).
         assert names == {
             "trust", "run_council", "verify", "get_council_status",
         }, f"unexpected tool list: {names}"
@@ -437,7 +435,17 @@ class TestRemovedHostParams:
         result = _call_tool_sync("run_council", {"task": "why is the sky blue?", **args})
         assert result.get("ok") is False and "host-member council path is gone" in result["error"], result
 
-    @pytest.mark.parametrize("args", [{"dispatch_only": False}, {"host_synthesis": None}])
+    @pytest.mark.parametrize("args", [{"mode": "build"}, {"acceptance_command": "pytest -q"}, {"hidden_tests": "x"}])
+    def test_a_build_request_is_refused_not_run_as_a_plain_council(self, home: Path, monkeypatch, args):
+        import trinity_local.council_runner as CR
+
+        def _no_dispatch(*a, **k):
+            raise AssertionError("no provider may be dispatched here")
+        monkeypatch.setattr(CR, "make_provider", _no_dispatch)
+        result = _call_tool_sync("run_council", {"task": "add a flag", **args})
+        assert result.get("ok") is False and "Build mode was removed" in result["error"], result
+
+    @pytest.mark.parametrize("args", [{"dispatch_only": False}, {"host_synthesis": None}, {"mode": "parallel"}])
     def test_an_explicit_default_is_not_refused(self, home: Path, monkeypatch, args):
         # A client still sending the old schema default must not be turned away.
         from trinity_local import mcp_server

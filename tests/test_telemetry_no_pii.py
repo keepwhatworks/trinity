@@ -182,88 +182,19 @@ class TestTelemetryPayloadIsCategoricalOnly:
         assert SECRET not in json.dumps(params), "a content field leaked into the emit params"
 
     def test_privacy_copy_discloses_every_sent_param(self) -> None:
-        """The settings-modal privacy copy is the user's CONTRACT for what leaves
-        the machine. It must name a human term for EVERY param in the structural
-        allowlist (DISCLOSED_EVENT_PARAMS) — a sent field the copy omits is an
-        undisclosed leak (the #231 honesty class, inverted: documents LESS than it
-        sends). And it must NOT name a field that is never sent — a phantom erodes
-        trust under audit. Found 2026-06-06: the copy claimed 'confidence' (never
-        in any disclosure allowlist) and omitted member_count + mode (both sent)."""
-        from trinity_local.launchpad_template import render_launchpad_html
-
-        html = render_launchpad_html(page_data={})
-        start = html.find("Telemetry is on by default")
-        assert start != -1, "settings-modal privacy copy missing from the template"
-        copy = html[start:html.find("</p>", start)].lower()
-
-        # A human term for each disclosed param — sent-but-unnamed = undisclosed.
-        param_terms = {
-            "task_type": "task type",
-            "winner": "winn",        # winner / winning provider
-            "member_count": "member",
-            "mode": "mode",
-            "activation_source": "channel",
-            "surface": "first use",
-        }
-        for param in t.DISCLOSED_EVENT_PARAMS:
-            term = param_terms.get(param)
-            assert term is not None, (
-                f"new disclosed param {param!r} has no copy mapping — add one AND "
-                "update the settings-modal privacy copy to name it"
-            )
-            assert term in copy, (
-                f"privacy copy omits disclosed param {param!r} (term {term!r}) — "
-                "it is sent but the user is never told"
-            )
-        # The no-PII negative list must stay explicit.
-        assert "never raw prompts" in copy
-        # No phantom field — naming something we never send erodes audit trust.
-        assert "confidence" not in copy, (
-            "privacy copy names 'confidence', which telemetry never sends "
-            "(not in any DISCLOSED_* allowlist)"
-        )
-
-
-# ── #231(b) ───────────────────────────────────────────────────────────
-
-class TestShareCardsNoRawContentLeak:
-    """The card PNGs render text into the image. council/eval cards must
-    only carry chairman-extracted claims + scores + categorical labels —
-    never the verbatim prompt, member output, or user_substitute. These
-    guards assert the COLLECT step (the data-shaping boundary) drops raw
-    content; that's where a leak would enter the renderer."""
-
-    def test_council_card_excludes_prompt_and_member_output(self) -> None:
-        from trinity_local.council_card import collect_card_data_from_outcome
-
-        class _Member:
-            def __init__(self, provider: str) -> None:
-                self.provider = provider
-
-        class _Label:
-            task_type = "design"
-            winner = "claude"
-            agreed_claims = ["models converged on clarity"]
-            disagreed_claims = [
-                {"provider": "codex", "claim": "ship sooner",
-                 "why_matters": "speed beats polish here"}
-            ]
-
-        class _Outcome:
-            member_results = [_Member("claude"), _Member("codex")]
-            winner_provider = "claude"
-            routing_label = _Label()
-            # Fields that MUST NOT cross to the card:
-            task_text = f"the user asked {SECRET}"
-            responses = [{"output_text": f"member draft {SECRET}"}]
-
-        data = collect_card_data_from_outcome(_Outcome())
-        blob = json.dumps(data.to_dict())
-        assert SECRET not in blob
-        # Only chairman-extracted claims survive.
-        assert data.agreed_claims == ["models converged on clarity"]
-        assert data.disagreed_claim == "ship sooner"
-
+        """docs/privacy.html is the user's contract for what leaves the machine: it names a human
+        term for EVERY param in the allowlist (a sent field the copy omits is an undisclosed leak)."""
+        import re
+        from pathlib import Path
+        page = (Path(__file__).resolve().parents[1] / "docs" / "privacy.html").read_text(encoding="utf-8")
+        copy = " ".join(re.sub(r"<[^>]+>", " ", page).lower().split())
+        terms = {"task_type": "the kind of task", "winner": "which provider won", "member_count": "how many answered",
+                 "mode": "the council's mode", "activation_source": "the install channel",
+                 "surface": "a council or a verify"}
+        assert set(terms) == set(t.DISCLOSED_EVENT_PARAMS), "a sent field changed: name it in docs/privacy.html and here"
+        missing = [p for p, term in terms.items() if term not in copy]
+        assert not missing, f"docs/privacy.html does not name {missing}, which are sent"
+        assert "never prompt text" in copy
 
 
 class TestAppVersionIsReal:
@@ -313,68 +244,6 @@ class TestAppVersionIsReal:
         no spaces (the free-text/PII tell the no-PII guard relies on)."""
         v = t.APP_VERSION
         assert " " not in v and 0 < len(v) <= 40
-
-
-class TestTelemetryToggleHasWorkingFallbackWithoutExtension:
-    """Privacy honesty: the settings modal promises "toggle it off anytime",
-    but the launchpad applies settings through the Chrome extension's Native
-    Messaging dispatcher. That dispatcher (`window.__TRINITY_DISPATCH__`) is
-    ALWAYS injected (launchpad_runtime.py) whether or not the extension is
-    installed — so when the extension isn't reachable (not installed: the common
-    case), the dispatch FAILS and `handleDispatchResult` shows the generic
-    "install our Chrome extension" banner. For a privacy opt-out, telling the
-    user to INSTALL a browser extension to turn telemetry OFF is backwards.
-
-    The fix: every settings action carries a `cliCommand`, and a FAILED settings
-    dispatch routes to `fallbackToSettingsCli` — which copies the equivalent CLI
-    command and keeps the modal open with a ✓ confirmation that the displayed
-    toggle is unchanged until the user runs it. This guard pins the data (the
-    command) + the JS wiring (the failed-dispatch → CLI fallback) so the toggle
-    can never regress to dead-ending on the install-extension banner."""
-
-    def test_settings_links_carry_cli_fallback(self) -> None:
-        from trinity_local.launchpad_data import _settings_links
-
-        links = _settings_links()
-        for action, command in (
-            ("disable", "trinity-local telemetry-disable"),
-            ("enable", "trinity-local telemetry-enable"),
-            ("reset", "trinity-local telemetry-reset-id"),
-        ):
-            assert links[action].get("cliCommand") == command, (
-                f"settings action {action!r} lost its no-extension CLI fallback "
-                f"(got {links[action]!r}); a user without the Chrome extension "
-                f"can't apply the setting and the toggle dead-ends on a banner"
-            )
-
-    def test_js_routes_failed_dispatch_to_cli_not_install_banner(self) -> None:
-        from trinity_local.launchpad_template import render_launchpad_html
-
-        html = render_launchpad_html(page_data={})
-        # A failed settings dispatch must hand the user the CLI command — NOT the
-        # generic install-extension banner handleDispatchResult would otherwise show.
-        assert "fallbackToSettingsCli(entry)" in html, (
-            "triggerSettingsAction lost its failed-dispatch CLI fallback — a "
-            "telemetry toggle without the extension dead-ends on the install banner"
-        )
-        # The fallback copies the CLI command keyed to the action's feedbackKey
-        # (so Reset's confirmation renders inline beside ITS button, not down at
-        # the sharing toggle with toggle-worded copy — see the side-panel guard
-        # test_reset_anonymous_id_feedback_is_inline_and_reset_worded).
-        assert "copyLens(entry.cliCommand, entry.feedbackKey || 'settings-cli')" in html, (
-            "the settings-action fallback must COPY the working CLI command keyed to "
-            "the action's feedbackKey (so each control's confirmation renders inline)"
-        )
-        # And both confirmation lines must exist: the sharing-toggle line and the
-        # inline reset line — so the copy is never invisible for either control.
-        assert "copiedKey === 'settings-cli'" in html, (
-            "no ✓ confirmation near the toggle — the copy is invisible and the "
-            "displayed toggle state would look like it changed when it didn't"
-        )
-        assert "copiedKey === 'settings-reset-cli'" in html, (
-            "no ✓ confirmation beside the Reset button — Reset's copy would land "
-            "155px away at the toggle with toggle-worded copy (the wrong action)"
-        )
 
 
 class TestSettingsCorruptionFailsClosed:

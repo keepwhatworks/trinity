@@ -21,6 +21,7 @@ caller that skips MUST surface the reason; `council_runner` records it in
 """
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -39,8 +40,9 @@ class Exhaustion:
     kind: str                # the DispatchErrorKind that caused it
 
     def describe(self) -> str:
-        when = f" until {self.retry_after}" if self.retry_after else ""
-        return f"{self.provider}: usage limit reached{when}"
+        when = self.retry_after or ""
+        return f"{self.provider}: usage limit reached" + (f", resets {when}" if when.startswith("in ") else
+                                                          f" until {when}" if when else "")
 
 
 _LOCK = threading.Lock()
@@ -57,20 +59,55 @@ def mark_exhausted(provider: str, *, kind: str, retry_after: str | None = None,
     return entry
 
 
-def is_exhausted(provider: str, *, now: datetime | None = None) -> bool:
-    """True while `provider` should be skipped.
+def usage_wall(provider: str, stdout: str | None, stderr: str | None) -> Exhaustion | None:
+    """Record and return the usage limit a failed run reported, printed as its answer or on stderr; None when it
+    failed on something else. The one place a wall is noticed: council members and chairs both ask here."""
+    from .dispatch_errors import DispatchErrorKind, classify_dispatch_failure, parse_retry_after, quota_banner_kind
+    kind, words = quota_banner_kind(stdout), stdout or ""
+    if kind is None:
+        words = stderr or ""
+        kind = classify_dispatch_failure(provider=provider, returncode=1, stderr=words).kind
+    if kind not in (DispatchErrorKind.RATE_LIMITED, DispatchErrorKind.BILLING_EXCEEDED):
+        return None
+    return mark_exhausted(provider, kind=kind.value, retry_after=parse_retry_after(words))
 
-    A stated reset time is not parsed into a datetime — the banner carries no
-    date or timezone, so that would be a guess wearing the costume of a fact.
-    The blind TTL governs either way; a stated time only makes the DISCLOSURE
-    specific.
-    """
+
+def _skip_for(entry: Exhaustion) -> timedelta:
+    """The blind TTL, or less when the CLI said the limit lifts sooner. Never more: the banner carries no date or
+    timezone, so a time read wrong must not park a lab for a day; asking once too often costs one banner."""
+    said = (entry.retry_after or "").strip().lower()
+    if said.startswith("in "):
+        units = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}
+        return min(_BLIND_TTL, timedelta(**{units[u]: int(n) for n, u in re.findall(r"(\d+)([dhms])", said)}))
+    clock = re.fullmatch(r"(\d{1,2}):(\d{2})\s*(?:([ap])\.?m)?", said)
+    if not clock:
+        return _BLIND_TTL
+    hour, minute = int(clock[1]) % (12 if clock[3] else 24) + (12 if clock[3] == "p" else 0), int(clock[2])
+    if minute > 59:
+        return _BLIND_TTL
+    lifts = entry.marked_at.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if lifts <= entry.marked_at:
+        lifts += timedelta(days=1)
+    return min(_BLIND_TTL, lifts + timedelta(minutes=1) - entry.marked_at)
+
+
+def _config_changed_since(when: datetime) -> bool:
+    """The user edited the settings after the limit was hit: another model or program is worth asking again."""
+    from .config import config_path
+    try:
+        return datetime.fromtimestamp(config_path().stat().st_mtime) > when
+    except OSError:
+        return False
+
+
+def is_exhausted(provider: str, *, now: datetime | None = None) -> bool:
+    """True while `provider` should be skipped."""
     now = now or datetime.now()
     with _LOCK:
         entry = _STATE.get(provider)
         if entry is None:
             return False
-        if now - entry.marked_at >= _BLIND_TTL:
+        if now - entry.marked_at >= _skip_for(entry) or _config_changed_since(entry.marked_at):
             del _STATE[provider]
             return False
         return True
@@ -84,6 +121,13 @@ def exhausted(*, now: datetime | None = None) -> dict[str, Exhaustion]:
         is_exhausted(name, now=now)
     with _LOCK:
         return dict(_STATE)
+
+
+def limit_lifted(entry: Exhaustion) -> None:
+    """The provider answered a call that began after `entry` was recorded. One recorded during that call stands."""
+    with _LOCK:
+        if _STATE.get(entry.provider) is entry:
+            del _STATE[entry.provider]
 
 
 def clear(provider: str | None = None) -> None:

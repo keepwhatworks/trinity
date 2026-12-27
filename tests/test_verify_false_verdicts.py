@@ -89,10 +89,11 @@ class TestNoBlockingTestIsNoGreen:
     def test_a_guard_whose_test_path_is_gone_still_stops(self, tmp_path):
         # A renamed or deleted guard test must not quietly stop guarding.
         import sys
+
+        from trinity_local.verify import Criterion, run_kernel
         cmd = f"{sys.executable} -m pytest -q -p no:cacheprovider {tmp_path / 'test_gone.py'}"
-        out = _verify(tmp_path, [{"id": "g", "kind": "test", "statement": "s", "command": cmd, "guard": True},
-                                 {"id": "t", "kind": "test", "statement": "s", "command": "true"}])
-        assert out["triage"] == "STOP", out["reason"]
+        kernel, _ = run_kernel([Criterion("g", "test", "s", cmd, guard=True), Criterion("t", "test", "s", "true")], tmp_path)
+        assert kernel.relevant and kernel.green is False
 
     def test_a_null_flag_is_unset_and_a_red_test_still_stops(self, tmp_path):
         # Hosts send null for optional fields they did not set; bool(None) made this non-blocking.

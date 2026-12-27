@@ -169,7 +169,9 @@ _PATTERNS_TIMEOUT = (
 # "try again at 4:12 AM" / "try again at 09:22" — the reset time codex states.
 # The capture stops at the meridiem so the sentence's own full stop stays out
 # of the value ("try again at 4:12 AM." -> "4:12 AM", not "4:12 AM.").
-_RETRY_AT = re.compile(r"try again at\s+([0-9]{1,2}:[0-9]{2}\s*(?:[AaPp]\.?[Mm])?)")
+# Claude says "resets 2:10pm" and agy a duration, "Resets in 45h2m39s"; codex puts a date first when it is far off.
+_RETRY_AT = re.compile(r"(?:try again at|resets(?: at)?)\s+((?:[A-Z][a-z]{2,8} \d{1,2}(?:st|nd|rd|th)?,? (?:\d{4},? )?)?"
+                       r"[0-9]{1,2}:[0-9]{2}\s*(?:[AaPp]\.?[Mm])?|in\s+(?:\d+[dhms])+)", re.I)
 
 
 _UNAVAILABLE_MODEL = re.compile(r"[\"']([A-Za-z0-9][\w.\-]{2,60})[\"']\s+model is not supported")
@@ -198,7 +200,7 @@ def parse_retry_after(stderr: str | None) -> str | None:
     """
     if not stderr:
         return None
-    m = _RETRY_AT.search(stderr)
+    m = _RETRY_AT.search(last_lines(stderr))
     return m.group(1).strip() if m else None
 
 
@@ -224,8 +226,10 @@ def classify_dispatch_failure(
     patterns match — rate-limit > billing > auth > model > timeout.
     """
     haystack = (stderr or "").lower()
+    last = last_lines(haystack)
 
-    if timed_out:
+    # Trinity's own timeout quotes what the CLI had said so far: a cut-off answer about rate limits is no limit.
+    if timed_out or haystack.startswith("timed out after"):
         return DispatchFailure(
             kind=DispatchErrorKind.TIMEOUT,
             provider=provider,
@@ -233,7 +237,7 @@ def classify_dispatch_failure(
             retry_with_other_provider=True,
         )
 
-    if _matches_any(haystack, _PATTERNS_RATE_LIMITED):
+    if _matches_any(last, _PATTERNS_RATE_LIMITED):
         return DispatchFailure(
             kind=DispatchErrorKind.RATE_LIMITED,
             provider=provider,
@@ -242,7 +246,7 @@ def classify_dispatch_failure(
             retry_after=parse_retry_after(stderr),
         )
 
-    if _matches_any(haystack, _PATTERNS_BILLING):
+    if _matches_any(last, _PATTERNS_BILLING):
         return DispatchFailure(
             kind=DispatchErrorKind.BILLING_EXCEEDED,
             provider=provider,
@@ -294,6 +298,28 @@ def classify_dispatch_failure(
     )
 
 
+_LAST_LINES = 12
+
+
+_ERROR_LINE = re.compile(r"\W{0,3}(?:api |fatal )?error\b|fatal\b", re.I)
+
+
+def last_lines(text: str | None) -> str:
+    """What a CLI said stopped it, from the end of what it printed.
+
+    A usage limit parks the lab for 45 minutes, so only the end of a long stderr counts: Codex prints its whole
+    session there, and a file it read that says "rate limit" is not a limit. When the CLI marks its errors, only
+    those lines and what follows the last one count: `workdir: /project/billing` above `ERROR: invalid API key` is
+    no unpaid bill. A line that is itself a usage limit counts though a dozen lines of cleanup, or a marked error, come after it."""
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    end = lines[-_LAST_LINES:]
+    marked = [i for i, line in enumerate(end) if _ERROR_LINE.match(line)]
+    if marked:
+        end = [end[i] for i in marked] + end[marked[-1] + 1:]
+    walls = [line for line in lines[-4 * _LAST_LINES:] if line not in end and not line[0].isspace() and quota_banner_kind(line)]
+    return "\n".join(walls + end)
+
+
 def _matches_any(haystack: str, patterns: tuple[str, ...]) -> bool:
     return any(p in haystack for p in patterns)
 
@@ -312,27 +338,45 @@ def _matches_any(haystack: str, patterns: tuple[str, ...]) -> bool:
 # is a safe marker in the stderr of a dispatch that already failed; in an answer
 # it is a topic. Only phrasings captured from real CLI walls count, and only in
 # short text -- the conjunction core_gate.looks_like_provider_error uses.
-_ANSWER_BANNERS = (
-    ("out of usage credits", DispatchErrorKind.BILLING_EXCEEDED),   # claude, 34 captured
-    ("hit your usage limit", DispatchErrorKind.RATE_LIMITED),       # codex, 2026-08-30
-    ("hit your session limit", DispatchErrorKind.RATE_LIMITED),     # claude code, 2026-09-18
+#
+# And only where the text BEGINS with it: "A banner such as You've hit your usage limit is not an answer" is a
+# review of this file. All 36 banners in the council records begin so (counted 2026-12-26). A quotation mark in
+# front makes it a quotation: `"Individual quota reached" is the message to look for` is an answer.
+_SAID_TO_YOU = (
+    # claude, 34 captured
+    (r"you(?:'re| are) out of (?:usage |extra )?credits", DispatchErrorKind.BILLING_EXCEEDED),
+    # codex 2026-08-30; claude code 2026-09-18
+    (r"you(?:'ve| have) (?:hit|reached) your (?:\w+ )?(?:usage|session|weekly|rate|message) limit", DispatchErrorKind.RATE_LIMITED),
+)
+# These are also topics ("Rate limit exceeded is the right error here"), so the sentence has to end with them.
+_SAID_AS_A_FACT = (
+    (r"individual quota reached", DispatchErrorKind.RATE_LIMITED),         # agy, 2026-11-11
+    (r"(?:usage|rate|session) limit (?:exceeded|reached)|quota exceeded|too many requests", DispatchErrorKind.RATE_LIMITED),
+    (r"(?:your )?credit balance is too low", DispatchErrorKind.BILLING_EXCEEDED),
 )
 _BANNER_MAX_CHARS = 400
+_BANNER_LEAD = re.compile(r"^[^\w\"'`\u201c\u2018]*(?:(?:api |fatal )?error\W+|(?:claude|codex|agy|gemini)\W+|[45]\d\d\W+)*")
+_FOR = r"(?: for (?:this|your|the) (?:model|account|plan|project))?"
+_SENTENCE_END = r"\s*(?:$|[.!:;(\u00b7|\u2014-]|,\s*(?:please|try|retry|wait|slow|resets?|upgrade)\b)"
 
 
 def quota_banner_kind(answer: str | None) -> "DispatchErrorKind | None":
     """The kind of usage wall `answer` IS, or None if it is an answer.
 
-    Short AND a captured banner phrasing. Length alone is not suspicious (a
-    terse answer is legitimate) and a phrase alone is not either (an answer can
-    quote a banner) -- it is the conjunction that identifies the failure.
+    Beginning with a captured banner, AND short or with the sentence over right after it. Length alone is not
+    suspicious (a terse answer is legitimate) and a phrase alone is not either (an answer can quote a banner).
     """
-    t = " ".join((answer or "").lower().split())
-    if not t or len(t) >= _BANNER_MAX_CHARS:
-        return None
-    for phrase, kind in _ANSWER_BANNERS:
-        if phrase in t:
-            return kind
+    said = (answer or "").lower().replace("\u2019", "'")
+    lines = [" ".join(line.split()) for line in said.splitlines() if line.strip()]
+    while lines and lines[0].startswith("warning:"):       # the CLI's own notice, printed before the wall
+        lines.pop(0)
+    short = len(" ".join(lines)) < _BANNER_MAX_CHARS
+    for t in {" ".join(lines), " \u00b7 ".join(lines)}:       # a line that ends ends the sentence, or is only wrapped
+        t = _BANNER_LEAD.sub("", t)
+        for phrases, over in ((_SAID_TO_YOU, "" if short else _SENTENCE_END), (_SAID_AS_A_FACT, _SENTENCE_END if short else None)):
+            for phrase, kind in phrases if over is not None else ():
+                if re.match(f"(?:{phrase}){_FOR}{over}", t):
+                    return kind
     return None
 
 
@@ -357,3 +401,9 @@ def headless_tool_denial(stdout: str | None, stderr: str | None) -> bool:
         return False
     t = " ".join((stderr or "").lower().split())
     return all(marker in t for marker in _HEADLESS_DENIAL)
+
+
+def print_timeout(stderr: str | None) -> bool:
+    """True when agy says its answer is only what it had when its own print timeout ran out."""
+    t = (stderr or "").lower()
+    return "print timeout" in t and "partial output" in t

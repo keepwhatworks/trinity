@@ -4,10 +4,10 @@ hidden-node's PII to the on-disk prompt corpus.
 `test_ingest_chatgpt_hidden_node_not_prompt` pins the fix at PARSE time
 (`parse_chatgpt_export` → `_is_user_facing_prompt`). But the privacy guarantee that
 actually matters is about what gets *written to disk* — the `prompts/prompt_nodes.jsonl`
-corpus every downstream surface reads (memory viewer, share cards, lens-build). A user
+store the lens is built from. A user
 imports a ChatGPT export by running `trinity-local import-export <path>`, which is a
 DIFFERENT code path: `handle_import_export` → `detect_exports` → `_parse_for_source`
-→ `stage_session` → `flush_chunk` → on-disk write. The parser test exercises none of
+→ `store_turns` → on-disk write. The parser test exercises none of
 that staging/indexing layer. A future regression there — a fast-path that re-derives
 prompts from `session.messages` including dropped nodes, a staging change that stops
 honoring the parser's drop, or a revert of the parser skip itself — would pass the
@@ -29,8 +29,6 @@ hidden nodes index → the PII-absence assertion reds. (Verified by hand against
 real CLI 2026-06-09: import wrote 1 prompt, the typed one; no PII on disk or in any
 rendered surface.)
 
-Runs under the TF-IDF embedding fallback (no `[mlx]` needed) — two prompts embed
-instantly and the backend choice is irrelevant to WHICH texts get indexed.
 """
 from __future__ import annotations
 
@@ -85,7 +83,7 @@ def _args(path: Path) -> argparse.Namespace:
     # Mirror the register() defaults so this is the exact arg shape the CLI builds.
     return argparse.Namespace(
         path=str(path), path_flag=None, source=None, dry_run=False,
-        limit=None, batch_size=64, dim=768, progress=False,
+        limit=None, progress=False,
     )
 
 
@@ -108,9 +106,9 @@ def test_import_export_never_writes_chatgpt_hidden_pii_to_corpus(tmp_path, monke
     )
 
     # Read the corpus BACK OFF DISK — the artifact every surface consumes.
-    from trinity_local.memory.store import iter_prompt_nodes_no_embedding
+    from trinity_local.prompt_store import read_prompts
 
-    texts = [n.text for n in iter_prompt_nodes_no_embedding(limit=None)]
+    texts = [n.text for n in read_prompts()]
     assert sorted(texts) == sorted([_TYPED_1, _TYPED_2]), (
         f"the written corpus is not exactly the two typed prompts: {texts!r}"
     )

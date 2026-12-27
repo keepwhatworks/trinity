@@ -1,35 +1,21 @@
-"""MCP protocol features beyond tools/resources/sampling: structured
-**logging**, **progress** notifications and
-**elicitation** — all host-side, all best-effort, all safe to call from a
-worker thread.
+"""What Trinity can ask of the MCP client during a tool call: log a line, report progress, ask
+the user a question.
 
-Design mirrors ``mcp_sampling``:
-
-* The active session + event loop are captured by ``mcp_sampling.set_active_session``
-  at the top of every tool handler. We reuse that ContextVar here rather than
-  duplicating the plumbing — one source of truth for "is there a live client".
-* Council / lens work runs in ``ThreadPoolExecutor`` / ``threading.Thread``
-  workers (sync code). The session's async methods must be scheduled onto the
-  captured loop via ``run_coroutine_threadsafe`` — never awaited inline.
-* Every function degrades to a quiet no-op (returns None / False) when no
-  session is active, the client didn't advertise the capability, or the
-  transport fails. The contract is "try the protocol feature, quietly degrade
-  if it isn't there." A logging call must never break a council.
-
-The per-request bits that aren't part of the sampling context — the
-``request_id`` (for ``related_request_id``) and the ``progressToken`` the
-client attached — are captured separately by ``set_request_context`` at tool
-entry and cleared in the same ``finally`` as the session.
+`set_active_session` records the client's session and event loop at the start of each tool call.
+Council work runs in worker threads, so every call here is scheduled onto that loop. With no
+client, no capability or a transport error, each function does nothing and returns None or False:
+a log line must never break a council.
 """
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
+import time
 from dataclasses import dataclass
 from typing import Any
 
-# Reuse the sampling session/loop capture — set in handle_call_tool.
-from .mcp_sampling import _active as _sampling_active
+from .children import CURRENT
 
 LogLevel = str  # one of: debug info notice warning error critical alert emergency
 
@@ -56,6 +42,26 @@ def _level_enabled(level: LogLevel) -> bool:
     return _LOG_RANK.get(level, 1) >= _LOG_RANK.get(_min_log_level, 1)
 
 
+@dataclass(frozen=True)
+class _ActiveSession:
+    session: Any  # mcp.server.session.ServerSession at runtime
+    loop: asyncio.AbstractEventLoop
+
+
+_active: contextvars.ContextVar[_ActiveSession | None] = contextvars.ContextVar(
+    "trinity_mcp_session", default=None
+)
+
+
+def set_active_session(session: Any) -> None:
+    """Record the client's session for this tool call. Pairs with clear_active_session()."""
+    _active.set(_ActiveSession(session=session, loop=asyncio.get_running_loop()))
+
+
+def clear_active_session() -> None:
+    _active.set(None)
+
+
 @dataclass
 class _RequestContext:
     request_id: Any
@@ -79,15 +85,24 @@ def clear_request_context() -> None:
 
 def _session_and_loop():
     """The active (session, loop) pair, or (None, None) when no client."""
-    state = _sampling_active.get()
+    state = _active.get()
     if state is None:
         return None, None
     return state.session, state.loop
 
 
+_SCHEDULED: set[asyncio.Task] = set()      # the loop holds a task only weakly: one nobody waits for could vanish midway
+
+
+def _scheduled_one_ended(task: asyncio.Task) -> None:
+    _SCHEDULED.discard(task)
+    if not task.cancelled():
+        task.exception()        # looked at, so that asyncio does not report it
+
+
 def _run_on_loop(coro, loop, timeout: float = 5.0):
     """Schedule a coroutine onto the captured loop, swallow every failure. From a worker
-    thread: wait up to `timeout` for the result. On the loop's own thread: schedule it and
+    thread: wait up to `timeout` for the result, or until the call is given up. On the loop's own thread: schedule it and
     return None, since waiting there blocks the very loop that must run it. That wait cost
     5.0 s per log and progress call, measured (coherence review 2026-10-15)."""
     if loop is None:
@@ -99,16 +114,24 @@ def _run_on_loop(coro, loop, timeout: float = 5.0):
         on_loop = False
     try:
         if on_loop:
-            loop.create_task(coro)
+            task = loop.create_task(coro)
+            _SCHEDULED.add(task)
+            task.add_done_callback(_scheduled_one_ended)
             return None
         future = asyncio.run_coroutine_threadsafe(coro, loop)
     except Exception:
         coro.close()            # never scheduled: close it so it is not left unawaited
         return None
+    until = time.monotonic() + timeout
+    while not future.done() and (left := until - time.monotonic()) > 0 and not CURRENT.get().stopped:
+        concurrent.futures.wait([future], timeout=min(0.5, left))
     try:
-        return future.result(timeout=timeout)
+        if future.done():
+            return future.result()
     except Exception:
         return None
+    future.cancel()             # out of time, or the host gave the call up: the client's open question goes too
+    return None
 
 
 # ─── Logging (notifications/message) ────────────────────────────────

@@ -1,5 +1,4 @@
 ---
-class: aspirational
 title: "I run my hardest questions through Claude, GPT, and Gemini at once. Then I learn which one to trust."
 published: true
 description: "I pay for three AI subscriptions and never knew which to trust. So I built a tool that asks all three at once. A chairman reads all three, shows me exactly where they split, and learns which one I keep siding with. Local, free, no API key."
@@ -70,5 +69,5 @@ Turned out that someone was me. On a weekend, with a curl command and the subscr
 I still pay for three. I just don't tab-switch anymore. Ask once, all three answer, and the chairman shows me where they split, and which one I keep siding with.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/keepwhatworks/trinity/main/scripts/install.sh | bash
+curl -LsSf https://keepwhatworks.com/install.sh | sh
 ```

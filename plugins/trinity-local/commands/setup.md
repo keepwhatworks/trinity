@@ -4,8 +4,8 @@ argument-hint: (no arguments)
 ---
 
 If `trinity-local` is on PATH, run `trinity-local install --check` and relay its
-report: for each CLI whether it is installed, signed in and registered, how many of
-its transcripts Trinity reads, and which model its council member runs. It changes
+report: for each CLI whether it is installed, signed in and registered, how many
+transcript files it has, and which model its council member runs. It changes
 nothing. Each gap comes with the command that fixes it; offer to run those.
 
 If `trinity-local` is not on PATH, this plugin is running Trinity's MCP server on

@@ -16,7 +16,7 @@ def _render_inline(text: str) -> str:
         escaped = html.escape(part)
         escaped = re.sub(
             r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
-            lambda m: f'<a href="{html.escape(m.group(2), quote=True)}">{m.group(1)}</a>',
+            r'<a href="\2">\1</a>',  # already escaped above; a second pass broke every link with an "&"
             escaped,
         )
         escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)

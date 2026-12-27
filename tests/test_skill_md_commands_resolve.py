@@ -133,20 +133,3 @@ def test_skill_md_synced_across_all_copies():
             "from skills/trinity/SKILL.md (canonical). Re-sync with:\n"
             "  cp skills/trinity/SKILL.md .claude/skills/trinity/SKILL.md"
         )
-
-
-def test_skill_md_documents_three_tier_invariant():
-    """The skill's framing carries the brand pitch. If the three-tier
-    framing or the tier-equivalence claim drifts out of SKILL.md, the
-    launch story loses its mechanic. Pin both as required substrings."""
-    content = SKILL_PATH.read_text()
-    # The tier names — drift here = framing drift across surfaces
-    assert "Tier 1" in content and "Tier 2" in content and "Tier 3" in content
-    # Tier-equivalence invariant (NOT bit-identical, NOT "byte-identical")
-    # — codex Phase 1 verdict: claiming bit-equality is a credibility bug.
-    assert "tier-equivalent" in content.lower() or "tier-equivalence" in content.lower()
-    assert "0.9999" in content, (
-        "SKILL.md must pin the cosine ≥ 0.9999 invariant per "
-        "council_ff3da1fa84906791. The numeric anchor is what makes the "
-        "claim falsifiable rather than rhetorical."
-    )

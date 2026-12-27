@@ -26,7 +26,7 @@ def _home(patch_trinity_home):
 
 def test_readme_names_every_field_that_ships_and_no_false_absence():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    section = readme[readme.index("## Privacy by default"):readme.index("## Objections")]
+    section = readme[readme.index("## Privacy by default"):readme.index("## Questions")]
     for field in sorted(T.DISCLOSED_EVENT_PARAMS):
         assert f"`{field}`" in section, f"{field} ships but the README privacy section omits it"
     for false_claim in ("uploads nothing", "silently no-op", "does **not** ship"):
@@ -43,9 +43,9 @@ def test_wire_view_says_off_after_disable(capsys):
 
 
 def test_nothing_reads_a_self_configured_collector_any_more():
-    """The launchpad's collector path (TRINITY_TELEMETRY_ENDPOINT) and the telemetry-endpoint
-    verb were removed 2026-10-15 (founder-approved). No shipped code may read the variable,
-    register the verb, or give the page a sender."""
+    """The self-hosted collector path (TRINITY_TELEMETRY_ENDPOINT) and the telemetry-endpoint
+    verb were removed 2026-10-15 (founder-approved). No shipped code may read the variable or
+    register the verb."""
     from pathlib import Path
     src = Path(__file__).resolve().parents[1] / "src" / "trinity_local"
     readers = [p.name for p in src.rglob("*.py")
@@ -56,7 +56,8 @@ def test_nothing_reads_a_self_configured_collector_any_more():
     import argparse
     sub = next(a for a in build_parser()._actions if isinstance(a, argparse._SubParsersAction))
     assert "telemetry-endpoint" not in sub.choices
-    assert "maybeSendTelemetry" not in (src / "launchpad_template.py").read_text(encoding="utf-8")
+
+
 def test_install_names_the_off_switch(monkeypatch, capsys):
     from trinity_local import setup_check
     from trinity_local.commands import install as I
@@ -65,6 +66,7 @@ def test_install_names_the_off_switch(monkeypatch, capsys):
     monkeypatch.setattr(setup_check, "ensure_new_user_config", lambda: "")
     monkeypatch.setattr(setup_check, "run_check", lambda: {})
     monkeypatch.setattr(setup_check, "format_check", lambda r: "")
+    monkeypatch.setattr(T, "_ga4_credentials", lambda: ("G-TEST", "s"))
     U.handle_install_umbrella(SimpleNamespace(check=False))
     out = capsys.readouterr().out
     assert re.search(r"telemetry-disable", out) and "telemetry-show --wire" in out
@@ -81,13 +83,11 @@ def _assert_lists_exactly_what_ships(text: str, where: str) -> None:
     assert not extra, f"{where} names fields that never ship: {sorted(extra)}"
 
 
-def test_product_spec_names_exactly_the_fields_that_ship():
-    spec = (REPO / "docs" / "product-spec.md").read_text(encoding="utf-8")
-    lock = next(line for line in spec.splitlines() if line.startswith("2. **Prompt content never uploads.**"))
-    section = spec[spec.index("### Telemetry model"):]
-    section = section[: section.index("\n---")]
-    _assert_lists_exactly_what_ships(lock, "product-spec's 'Prompt content never uploads' commitment")
-    _assert_lists_exactly_what_ships(section, "product-spec's Telemetry model section")
+def test_telemetry_page_names_exactly_the_fields_that_ship():
+    page = (REPO / "docs" / "telemetry-spec.md").read_text(encoding="utf-8")
+    rows = re.findall(r"^\| `(\w+)` \|[^|]*\|([^|]*)\|$", page, re.M)
+    assert {event for event, _ in rows} == {"council_complete", "activation"}
+    _assert_lists_exactly_what_ships(" ".join(fields for _, fields in rows), "docs/telemetry-spec.md")
 
 
 @private_only

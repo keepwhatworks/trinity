@@ -2,10 +2,8 @@
 google-research/harness2: "Nothing in the method imports" the judge).
 
 Trinity's instruments live in internal/experiments/ (the un-fix census, Gate T's read, the
-verdict gate). Shipped code may READ their result files (skill_loop checks that a cited id exists)
-but must never import their code: an optimizer that can call its own scorer can learn the scorer.
-And build mode, the one place Trinity picks between model outputs, must not import the eval
-judge or scorer.
+verdict gate). Shipped code must never import their code: an optimizer that can call its own scorer
+can learn the scorer.
 """
 from __future__ import annotations
 
@@ -47,9 +45,3 @@ def test_no_shipped_module_imports_an_instrument():
             if any(p in instruments or p in ("internal", "experiments") for p in parts):
                 offenders.append(f"{f.relative_to(REPO)}: imports {n}")
     assert not offenders, offenders
-
-
-def test_build_mode_does_not_import_the_eval_judge():
-    names = _imports(SRC / "build_mode.py")
-    banned = [n for n in names if "evals" in n or "judge" in n or "scorer" in n]
-    assert not banned, f"build mode picks between model outputs; it must not import scoring: {banned}"

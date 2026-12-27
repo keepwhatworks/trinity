@@ -3,9 +3,12 @@ description: Check a change before calling it done - your tests first, the other
 argument-hint: "[optional: what the change is supposed to do]"
 ---
 
-Call the `mcp__trinity-local__verify` tool on the change you just made.
+Call Trinity's `verify` tool (`mcp__trinity-local__verify`, or
+`mcp__plugin_trinity-local_trinity-local__verify` where only the plugin is installed) on the change you just made.
 
-1. `diff`: the unified diff of the change (`git diff`, or `git diff HEAD~1` if it is committed).
+1. `diff`: the whole unified diff of the change. Not committed yet: `git add -N` its new files, then `git diff HEAD`
+   (plain `git diff` leaves out what is staged and what is new). Committed: `git diff <base> HEAD`,
+   where `<base>` is the commit before your first one.
 2. `criteria`: for each test that exercises the changed files, an item
    `{id, kind: "test", statement, command}` with the command this project already
    uses (pytest, npm test, cargo test...), never one you invented; plus the claim

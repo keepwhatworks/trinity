@@ -47,17 +47,3 @@ def test_council_status_valid_dict_passes_through(tmp_path, monkeypatch):
     p.write_text(json.dumps({"status": "completed", "members": {}}), encoding="utf-8")
     out = load_council_status("tok")
     assert out is not None and out["status"] == "completed"
-
-
-@pytest.mark.parametrize("bad", _JUNK)
-def test_global_benchmarks_non_dict_degrades(tmp_path, monkeypatch, bad):
-    """Monkeypatch the path to a TEMP file — never touch the real repo
-    data/reference_evals.json (a non-isolated write would corrupt a tracked file)."""
-    import trinity_local.global_benchmarks as gb
-
-    fake = tmp_path / "reference_evals.json"
-    fake.write_text(bad, encoding="utf-8")
-    monkeypatch.setattr(gb, "_reference_evals_path", lambda: fake)
-    # get_global_benchmarks falls back to the hardcoded baseline (non-empty dict).
-    cats = gb.get_global_benchmarks()
-    assert isinstance(cats, dict) and cats, "should fall back to the hardcoded baseline, not crash"

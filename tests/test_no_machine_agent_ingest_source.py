@@ -40,11 +40,11 @@ that any source added later — whatever it ends up being NAMED — reds this te
 until someone makes the call deliberately and records who authored the text.
 
 It covers both halves of the source surface, because they fail independently:
-  * `incremental_ingest.DEFAULT_SOURCES` — what the MCP hot path sweeps
-    automatically on every tool call.
+  * `registry.INGEST_SOURCES` — what the daily pass and `lens` sweep
+    automatically.
   * the `watch_runtime` deny-gates (`_source_root` / `_parse_source_path`) —
     what `ingest_recent(sources=[...])` can reach when a caller names a source
-    EXPLICITLY, bypassing DEFAULT_SOURCES entirely.
+    EXPLICITLY, bypassing INGEST_SOURCES entirely.
 A Buzz source wired into the second but not the first is still ingestable, and
 would be invisible to a guard that only read the default tuple.
 
@@ -62,7 +62,7 @@ from pathlib import Path
 import pytest
 
 from trinity_local import watch_runtime
-from trinity_local.incremental_ingest import DEFAULT_SOURCES
+from trinity_local.registry import INGEST_SOURCES
 
 _REPO = Path(__file__).resolve().parents[1]
 _WATCH_RUNTIME = _REPO / "src" / "trinity_local" / "watch_runtime.py"
@@ -109,7 +109,7 @@ def _source_literals(func_name: str) -> set[str]:
     there IS no list — `watch_runtime` dispatches on a chain of `if source ==`
     branches and raises ValueError on the fallthrough. Parsing the branches is
     what lets this guard see a source that was wired into the adapter registry
-    without ever being added to DEFAULT_SOURCES.
+    without ever being added to INGEST_SOURCES.
     """
     tree = ast.parse(_WATCH_RUNTIME.read_text(encoding="utf-8"))
     found: set[str] = set()
@@ -132,26 +132,26 @@ def _source_literals(func_name: str) -> set[str]:
 
 
 # --------------------------------------------------------------------------
-# 1. The automatic path: what every MCP tool call sweeps.
+# 1. The automatic path: what every pass sweeps.
 # --------------------------------------------------------------------------
 
 
 def test_default_sources_is_exactly_the_human_authored_allowlist():
-    """DEFAULT_SOURCES may contain nothing but reviewed human-authored sources."""
-    unreviewed = sorted(set(DEFAULT_SOURCES) - set(_HUMAN_AUTHORED_SOURCES))
+    """INGEST_SOURCES may contain nothing but reviewed human-authored sources."""
+    unreviewed = sorted(set(INGEST_SOURCES) - set(_HUMAN_AUTHORED_SOURCES))
     assert not unreviewed, (
-        "Ingest source(s) added to incremental_ingest.DEFAULT_SOURCES without a "
-        f"human-authorship review: {unreviewed}. Every source in DEFAULT_SOURCES "
-        "is swept into the prompt index on every MCP tool call and becomes lens "
+        "Ingest source(s) added to registry.INGEST_SOURCES without a "
+        f"human-authorship review: {unreviewed}. Every source in INGEST_SOURCES "
+        "is read into the prompt store every day and becomes lens "
         "input." + _REMEDY
     )
 
 
 def test_no_buzz_origin_source_in_default_sources():
     """The named half: a Buzz/Nostr-shaped source name reds with the incident."""
-    offenders = sorted(s for s in DEFAULT_SOURCES if _MACHINE_ORIGIN_TOKENS.search(s))
+    offenders = sorted(s for s in INGEST_SOURCES if _MACHINE_ORIGIN_TOKENS.search(s))
     assert not offenders, (
-        f"Buzz/Nostr-origin ingest source(s) in DEFAULT_SOURCES: {offenders}. "
+        f"Buzz/Nostr-origin ingest source(s) in INGEST_SOURCES: {offenders}. "
         "A multi-agent workspace emits machine text at volume; ingesting it "
         "indexes agent output as role=user prompts and feeds it to the lens. "
         "This is the 2026-07-26 contamination (188 ledger verdicts invalidated, "
@@ -181,7 +181,7 @@ def test_adapter_registry_admits_only_human_authored_sources(gate):
         f"watch_runtime.{gate} resolves ingest source(s) that were never reviewed "
         f"for human authorship: {unreviewed}. A source wired here is ingestable "
         "via ingest_recent(sources=[...]) even when it is absent from "
-        "DEFAULT_SOURCES." + _REMEDY
+        "INGEST_SOURCES." + _REMEDY
     )
 
 
@@ -202,7 +202,7 @@ def test_bundled_engine_has_no_buzz_origin_source():
     ingest = _BUNDLE / "incremental_ingest.py"
     assert ingest.exists(), (
         "bundled engine copy of incremental_ingest.py is missing — this guard "
-        "would pass vacuously. Run `bash scripts/bundle_engine.sh`."
+        "would pass vacuously (tests/test_one_home.py)."
     )
     for module in (ingest, _BUNDLE / "watch_runtime.py"):
         text = module.read_text(encoding="utf-8")
@@ -222,14 +222,14 @@ def test_bundled_engine_has_no_buzz_origin_source():
 def test_guard_cannot_pass_vacuously():
     """A guard that passes on empty input is decoration.
 
-    Two ways this suite could go green while the wall is gone: DEFAULT_SOURCES
+    Two ways this suite could go green while the wall is gone: INGEST_SOURCES
     empties out (nothing left to find a Buzz source in), or the token regex rots
     to matching nothing. Pin both.
     """
-    assert set(DEFAULT_SOURCES) == set(_HUMAN_AUTHORED_SOURCES), (
-        "DEFAULT_SOURCES no longer matches the reviewed allowlist — a source was "
-        f"dropped ({sorted(set(_HUMAN_AUTHORED_SOURCES) - set(DEFAULT_SOURCES))}) "
-        "or added without review. An emptied DEFAULT_SOURCES would make the "
+    assert set(INGEST_SOURCES) == set(_HUMAN_AUTHORED_SOURCES), (
+        "INGEST_SOURCES no longer matches the reviewed allowlist — a source was "
+        f"dropped ({sorted(set(_HUMAN_AUTHORED_SOURCES) - set(INGEST_SOURCES))}) "
+        "or added without review. An emptied INGEST_SOURCES would make the "
         "Buzz-source assertions above pass by having nothing to check."
     )
     for probe in ("buzz", "buzz_agents", "nostr_relay", "agent_feed", "NOSTR"):

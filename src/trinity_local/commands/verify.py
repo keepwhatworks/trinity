@@ -9,34 +9,40 @@ engine is `trinity_local.verify`; the rule is `trinity_local.verify_rule`.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
-from ..verify import DEFAULT_PANEL, GUARDS_FILE, allow_guards, verify
+from ..utils import for_terminal
+from ..verify import DEFAULT_PANEL, FIX_NEEDS_TEST, GUARDS_FILE, allow_guards, verify
 
 
 def register(subparsers):
-    p = subparsers.add_parser("verify", help="Before you call a change done: runs your tests, then the other labs read the diff blind. STOP (a test is red) or READ (a person still reads)")
+    p = subparsers.add_parser("verify", help="Before you call a change done: runs your tests while the other labs read the diff blind. STOP (a test is red) or READ (a person still reads)")
     p.add_argument("--diff", help="unified diff of the change (required unless --allow-guards)")
     p.add_argument("--criteria",
                    help="JSON file: a list of {id, kind: test|judgment, statement, command?, blocking}")
     p.add_argument("--context", help="file with the symptom / task the change addresses")
     p.add_argument("--cwd", default=".", help="workdir where test commands run (default: .)")
     p.add_argument("--members", default=",".join(DEFAULT_PANEL), help="comma-separated panel")
-    p.add_argument("--exclude-lab", help="never read from this lab (e.g. the lab that authored the change)")
+    p.add_argument("--exclude-lab", help="the lab that wrote the change (claude, codex or antigravity): it does not read its own "
+                        "work. Trinity cannot see who wrote a diff, so without this every lab reads it")
     p.add_argument("--no-panel", action="store_true", help="kernel only")
-    p.add_argument("--no-tests", action="store_true", help="panel only")
+    p.add_argument("--no-tests", action="store_true",
+                   help="skip your test criteria; the repository's trusted guard tests still run "
+                        "(TRINITY_VERIFY_GUARDS=0 switches those off)")
     p.add_argument("--quality", action="store_true",
                    help="add the advisory reuse / root-cause / dead-code questions (off by default "
                         "since 2026-10-18; TRINITY_VERIFY_QUALITY=1 does the same)")
     p.add_argument("--no-quality", action="store_true",
-                   help="skip the advisory reuse / root-cause / dead-code questions the panel also answers")
+                   help="skip those questions, also when TRINITY_VERIFY_QUALITY=1 turned them on")
     p.add_argument("--no-differential", action="store_true",
                    help="skip rerunning green tests with the change reverted (relevance stays declared)")
     p.add_argument("--effort", help="raise the claude/codex readers' effort (low|medium|high|xhigh); never lowers each provider's configured level")
     p.add_argument("--allow-guards", action="store_true",
                    help="trust this repository's .trinity/guards.json as it is now: verify runs those "
-                        "guard tests on every call once trusted; any edit to the file needs a new --allow-guards. "
+                        "guard tests on every call once trusted, unless TRINITY_VERIFY_GUARDS=0 is set; "
+                        "other content needs a new --allow-guards. "
                         "Trust covers the commands, not the code they run")
     p.add_argument("--json", action="store_true",
                    help="raw result object instead of the review card (for scripts)")
@@ -45,24 +51,37 @@ def register(subparsers):
 
 def handle_verify(args) -> int:
     if getattr(args, "allow_guards", False):
+        if args.diff or args.criteria:      # it would approve the file and never look at the change
+            print("refused: --allow-guards stands alone; run verify on the change afterwards", file=sys.stderr)
+            return 2
         return _allow_guards(Path(getattr(args, "cwd", ".") or "."))
     if not args.diff or not args.criteria:
         print("refused: --diff and --criteria are required (or --allow-guards alone)", file=sys.stderr)
         return 2
     diff = Path(args.diff).read_text(encoding="utf-8", errors="replace")
-    raw = json.loads(Path(args.criteria).read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(Path(args.criteria).read_text(encoding="utf-8"))
+    except ValueError as exc:    # not JSON, or not text at all
+        print(f"refused: {args.criteria} is not valid JSON: {exc}", file=sys.stderr)
+        return 1
     if isinstance(raw, dict):
         raw = raw.get("acceptance", raw.get("criteria"))
-    if not isinstance(raw, list):
-        print("refused: --criteria must be a JSON list, or an object with an 'acceptance' list",
-              file=sys.stderr)
+    if not isinstance(raw, list) or not raw:
+        print("refused: --criteria must be a JSON list with at least one criterion, or an object with an "
+              "'acceptance' list", file=sys.stderr)
+        return 1
+    if not diff.strip():
+        print(f"refused: {args.diff} is empty, so there is no change to verify", file=sys.stderr)
         return 1
     context = Path(args.context).read_text(encoding="utf-8", errors="replace") if args.context else ""
     try:
+        from ..config import load_config
+        # The global --config: a provider switched off there must not get the diff.
+        config = load_config(args.config) if getattr(args, "config", None) else None
         out = verify(raw, diff, context, Path(args.cwd),
                      providers=args.members,
                      exclude_lab=args.exclude_lab, run_panel=not args.no_panel,
-                     run_tests=not args.no_tests, effort=args.effort,
+                     run_tests=not args.no_tests, effort=args.effort, config=config,
                      differential=False if getattr(args, "no_differential", False) else None,
                      quality=False if getattr(args, "no_quality", False) else True if getattr(args, "quality", False) else None)
     except ValueError as exc:
@@ -75,7 +94,7 @@ def handle_verify(args) -> int:
     if getattr(args, "json", False):
         print(json.dumps(out, indent=2))
     else:
-        print(render_card(out))
+        print(for_terminal(render_card(out)))
     return 0 if out["triage"] != "STOP" else 2
 
 
@@ -86,10 +105,13 @@ def _allow_guards(cwd: Path) -> int:
     except ValueError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
-    print(f"Trusted {GUARDS_FILE} (sha256 {sha[:12]}). verify now runs these on every call:")
+    off = os.environ.get("TRINITY_VERIFY_GUARDS") == "0"
+    print(f"Trusted {GUARDS_FILE} (sha256 {sha[:12]}). " + (
+        "TRINITY_VERIFY_GUARDS=0 is set here, so verify runs none of them until you unset it:" if off else
+        "verify now runs these on every call (TRINITY_VERIFY_GUARDS=0 switches them off):"))
     for g in guards:
         print(f"  {g['id']}: {g['command']}")
-    print(f"Any edit to {GUARDS_FILE} needs a new --allow-guards before it runs again.")
+    print(f"Any other content of {GUARDS_FILE} needs a new --allow-guards before it runs.")
     # Security review of the guard commit, 2026-10-25: trust pins these commands, never the test
     # files they name, so the user reads that here rather than assuming more.
     print("Trust covers these commands, not the code they run: the test files they name change "
@@ -118,7 +140,7 @@ def render_card(out: dict) -> str:
     if kernel.get("ran"):
         # None is "no blocking test ran to a result", which printed as green (2026-10-15).
         state = {False: "red", True: "green"}.get(kernel.get("green"), "no blocking result")
-        rel = "" if kernel.get("relevant") else "  (does NOT exercise the changed files)"
+        rel = "" if kernel.get("relevant") else "  (not seen to depend on this change)"
         lines.append(f"  tests: {state}{rel}")
         # Evidence first (arXiv 2610.00972): what was run and what came back, before opinions.
         meas = out.get("differential") or {}
@@ -128,16 +150,15 @@ def render_card(out: dict) -> str:
                  "vacuous": "VACUOUS: green without the change too",
                  "not_reproduced": "not checked: the scratch copy did not reproduce its green",
                  "timeout": "not checked: timed out",
-                 "not_loaded": "not checked: it loads the code from outside this tree "
-                               "(an editable install?), so no revert can reach it"}
+                 "not_loaded": "green without the changed files too: it does not use them, or it loads an "
+                               "installed copy of the code"}
         for run in kernel.get("runs") or []:
             mark = {True: "ok ", False: "RED"}.get(run.get("green"), "n/a")
             cmd = (run.get("command") or "")
             cmd = cmd if len(cmd) <= 90 else cmd[:87] + "..."
             lines.append(f"    {mark} [{run.get('id')}] {cmd}  ({run.get('seconds', '?')}s)")
             if run.get("could_not_run"):
-                lines.append("        could not run (command not found or not executable): "
-                             "no test result, so it vouches for nothing")
+                lines.append(f"        no result ({run.get('why') or 'it could not run'}), so it vouches for nothing")
             elif run.get("id") in status:
                 lines.append(f"        {_said.get(status[run['id']], status[run['id']])}")
         if meas and not meas.get("ran"):
@@ -150,7 +171,7 @@ def render_card(out: dict) -> str:
     if unverified is None:
         unverified = [cid for cid, c in crit.items() if c.get("kind") == "judgment"]
     if unverified:
-        lines.append(f"  unverified: {len(unverified)} criteria nothing tested against this change (read these):")
+        lines.append(f"  unverified: {len(unverified)} criteria without a test seen to depend on this change (read these):")
         for cid in unverified:
             lines.append(f"    - [{cid}] {(crit.get(cid) or {}).get('statement', '')}")
 
@@ -166,11 +187,23 @@ def render_card(out: dict) -> str:
                  + (f"  ({len(lost)} lost: " + ", ".join(
                      f"{r.get('provider')} {r.get('error')}" for r in lost) + ")" if lost else ""))
     for r in reads:
-        if r.get("fallback_from"):
+        if r.get("fallback_from") and not r.get("error"):      # a lost one says so in its own error
             lines.append(f"  {r.get('provider')} read on {r.get('model')} after a usage limit on "
                          f"{r.get('fallback_from')}")
     if panel.get("partial"):
         lines.append(f"  the readers saw only part of the diff: {panel['partial']}")
+    if "excluded_lab" in out and not (out["excluded_lab"] or {}).get("lab"):
+        lines.append("  no lab was left out. If one of these wrote the change it read its own work: name it with "
+                     "--exclude-lab")
+    # An objection in a read that does not count (the CLI failed, the vote was cut off) is still worth a look.
+    objected = [r for r in lost if r.get("said_fail")]
+    for r in objected if voted else []:
+        lines.append(f"  {r.get('provider')} said FAIL in a read that does not count. What came back: "
+                     f"{(r.get('raw_tail') or '').strip()[-200:]}")
+    for r in voted:
+        # The prompt asks a reader to say here that the diff talks to reviewers, and it may still vote PASS.
+        if all((r.get("votes") or {}).values()) and (r.get("why") or "").strip():
+            lines.append(f"  {r.get('lab') or r.get('provider')} passed it and adds: {r['why'].strip()}")
 
     # concerns, grouped by the criterion they are about
     by_crit: dict = {}
@@ -178,16 +211,22 @@ def render_card(out: dict) -> str:
         for cid, ok in (r.get("votes") or {}).items():
             if not ok:
                 by_crit.setdefault(cid, []).append(r)
+    if not voted:
+        lines.append("")
+        lines.append("  No vote: every read failed, so nothing was approved, and an objection may be lost. What came back:")
+        lines += [f"    - {r.get('provider')}: {(r.get('raw_tail') or '').strip()[-200:] or '(nothing)'}" for r in reads]
+        return "\n".join(lines)
     if not by_crit:
         lines.append("")
-        lines.append("  No reviewer raised a concern. Nothing here is a substitute for reading "
+        lines.append("  No counted read raised a concern; the objection above is not counted." if objected else
+                     "  No reviewer raised a concern. Nothing here is a substitute for reading "
                      "the change, but nothing was flagged.")
         return "\n".join(lines)
 
     statements = {c.get("id"): c.get("statement", "") for c in (out.get("criteria") or [])}
     advisory_ids = {c.get("id") for c in (out.get("criteria") or []) if c.get("advisory")}
     lines.append("")
-    lines.append(f"  {len(by_crit)} criterion/criteria drew a concern:")
+    lines.append(f"  {len(by_crit)} criterion/criteria drew a concern. {FIX_NEEDS_TEST}")
     for cid, doubters in by_crit.items():
         lines.append("")
         advisory = "  (advisory: does not change the verdict)" if cid in advisory_ids else ""

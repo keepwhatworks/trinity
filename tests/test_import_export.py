@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -281,11 +283,8 @@ class TestCliHandler:
         """The WHOLE POINT of import-export: a non-coder's ChatGPT + Claude.ai
         exports must actually become indexed prompts. Detection + dry-run tests
         stay green even if the parse→ingest wiring breaks, so the real round-trip
-        was unguarded — and the founder (CLI transcripts) never exercises it.
-        Forces TF-IDF for a fast, deterministic ingest (we assert prompt COUNT,
-        not embedding quality)."""
+        was unguarded — and the founder (CLI transcripts) never exercises it."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
-        monkeypatch.setenv("TRINITY_DISABLE_MLX", "1")
         export_dir = tmp_path / "ex"
         (export_dir / "chatgpt").mkdir(parents=True)
         (export_dir / "claude").mkdir(parents=True)
@@ -314,11 +313,8 @@ class TestCliHandler:
         MyActivity.html → handle_import_export → indexed prompts. The HTML
         parser has its own suite; this locks the import-export WIRING for the
         gemini path (detect → parse → ingest), which the chatgpt/claude
-        round-trip doesn't exercise (different format, different parser).
-        TF-IDF-forced so the parser uses the deterministic v2 time-proximity
-        grouping rather than the MLX-only v3 embedding grouping."""
+        round-trip doesn't exercise (different format, different parser)."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
-        monkeypatch.setenv("TRINITY_DISABLE_MLX", "1")
         export_dir = tmp_path / "ex"
         export_dir.mkdir()
         _write_gemini_takeout_myactivity(export_dir / "MyActivity.html")
@@ -421,7 +417,6 @@ class TestZeroYieldWarning:
         (prompts_indexed=0). The output must carry the parsed-but-nothing-staged
         warning, not silent ``ok: true`` zeros (360-loop live probe 2026-07-02)."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
-        monkeypatch.setenv("TRINITY_DISABLE_MLX", "1")
         export_dir = tmp_path / "ex"
         export_dir.mkdir()
         conv = [{
@@ -459,7 +454,6 @@ class TestZeroYieldWarning:
         (valid file, 0 outer-cells) imports nothing — the output must carry a
         warning, not silent ``ok: true``."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
-        monkeypatch.setenv("TRINITY_DISABLE_MLX", "1")
         ga = tmp_path / "ex" / "My Activity" / "Gemini Apps"
         ga.mkdir(parents=True)
         (ga / "MyActivity.html").write_text(
@@ -477,7 +471,6 @@ class TestZeroYieldWarning:
     def test_handler_no_warning_when_all_sources_yield(self, tmp_path, monkeypatch, capsys):
         """A healthy import must NOT carry a spurious warning."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
-        monkeypatch.setenv("TRINITY_DISABLE_MLX", "1")
         export_dir = tmp_path / "ex"
         export_dir.mkdir()
         _write_chatgpt_conversations_real(export_dir / "conversations.json")
@@ -506,55 +499,6 @@ class TestActionAllowlist:
     — without the allowlist entry the dispatch silently no-ops.
     """
 
-    def test_import_export_in_allowlist(self):
-        from trinity_local.capture_host import ACTION_ALLOWLIST
-        assert "import-export" in ACTION_ALLOWLIST
-        entry = ACTION_ALLOWLIST["import-export"]
-        assert entry[0] == "import-export"
-        # path is required so the dispatch can't fire blind
-        arg_spec = entry[1]
-        required_args = [name for name, _, required in arg_spec if required]
-        assert "path" in required_args
-
-    def test_import_export_dry_run_in_allowlist(self):
-        """Detection-only variant — same CLI, --dry-run as a constant
-        flag so payload can't escalate to full ingest by omitting it."""
-        from trinity_local.capture_host import ACTION_ALLOWLIST
-        assert "import-export-dry-run" in ACTION_ALLOWLIST
-        entry = ACTION_ALLOWLIST["import-export-dry-run"]
-        assert entry[0] == "import-export"
-        # Constant flags include --dry-run — that's host-controlled,
-        # not payload-influenced (the security property).
-        constant_flags = entry[2] if len(entry) == 3 else []
-        assert "--dry-run" in constant_flags
-
-    def test_launchpad_renders_import_card_with_dispatch_wiring(self):
-        """#148 UI slice: the launchpad import-export card must render
-        with the paste-path input, Probe/Import buttons, and both
-        extensionAction kinds wired (dry-run + full). The Vue state
-        machine must include importPath / importStatus / importProbeResult.
-        Same guard pattern as memory-health's button test."""
-        from trinity_local.launchpad_template import render_launchpad_html
-
-        html = render_launchpad_html(page_data={})
-        # Card header + intro copy
-        assert "Bulk import" in html, "card eyebrow missing"  # no internal task # in rendered copy
-        assert "Import old Claude / ChatGPT / Gemini exports" in html, "h2 missing"
-        # Paste-path input
-        assert 'v-model="importPath"' in html, "path input missing"
-        # Both action buttons
-        assert '@click="probeImportPath"' in html, "Probe handler missing"
-        assert '@click="confirmImport"' in html, "Import handler missing"
-        # Both extensionAction kinds — dry-run for probe + full for confirm
-        assert "kind: 'import-export-dry-run'" in html, "dry-run kind missing"
-        assert "kind: 'import-export'" in html, "full-import kind missing"
-        # Vue state machine fields
-        assert "importPath:" in html, "importPath state field missing"
-        assert "importStatus:" in html, "importStatus state field missing"
-        assert "importProbeResult:" in html, "importProbeResult state field missing"
-        # Path is passed through the dispatch payload — required for the
-        # capture-host action allowlist to receive a real value.
-        assert "path: this.importPath" in html, "path payload not threaded"
 
     def test_path_flag_alias_works(self, tmp_path, capsys):
         """The launchpad action dispatcher invokes the CLI via
@@ -595,8 +539,6 @@ class TestExportVerb:
         (home / "memories" / "lens.md").write_text("# Lens\n", encoding="utf-8")
         (home / "me").mkdir()
         (home / "me" / "preference_acts.jsonl").write_text("{}\n", encoding="utf-8")
-        (home / "scoreboard").mkdir()
-        (home / "scoreboard" / "picks.json").write_text("{}", encoding="utf-8")
         (home / "core.md").write_text("core", encoding="utf-8")
         (home / "prompts").mkdir()
         (home / "prompts" / "prompt_nodes.jsonl").write_text("{}\n", encoding="utf-8")
@@ -604,19 +546,86 @@ class TestExportVerb:
         out = tmp_path / "backup.zip"
         rc = import_export.handle_export(SimpleNamespace(out=str(out)))
         payload = _json.loads(capsys.readouterr().out)
-        assert rc == 0 and payload["ok"] is True and payload["files"] == 4
+        assert rc == 0 and payload["ok"] is True and payload["files"] == 3
         names = set(zipfile.ZipFile(out).namelist())
-        assert {"memories/lens.md", "me/preference_acts.jsonl",
-                "scoreboard/picks.json", "core.md"} <= names
+        assert {"memories/lens.md", "me/preference_acts.jsonl", "core.md"} == names
         assert not any(n.startswith("prompts/") for n in names), (
-            "raw corpora must stay excluded — rebuildable and huge"
+            "raw corpora must stay excluded: they are huge"
         )
 
-    def test_export_empty_home_refuses_ok(self, tmp_path, monkeypatch, capsys):
-        import json as _json
-        from types import SimpleNamespace
+    def test_an_empty_home_leaves_the_backup_you_have(self, tmp_path, monkeypatch, capsys):
+        """The archive was opened for writing first, so a run with nothing to export emptied the backup."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
         (tmp_path / "home").mkdir()
-        rc = import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip")))
-        out = capsys.readouterr().out
-        assert rc == 1 and _json.loads(out.split("\n  Nothing")[0])["ok"] is False
+        (tmp_path / "b.zip").write_text("last month")
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 1
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+        assert (tmp_path / "b.zip").read_text() == "last month"
+        monkeypatch.chdir(tmp_path)
+        assert import_export.handle_export(SimpleNamespace(out=None)) == 1
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["b.zip", "home"], "and makes no file"
+
+    def _home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        monkeypatch.setenv("TRINITY_HOME", str(home))
+        (home / "memories").mkdir(parents=True)
+        (home / "memories" / "lens.md").write_text("# Lens\n")
+        return home
+
+    def test_a_failed_export_leaves_the_backup_you_have(self, tmp_path, monkeypatch, capsys):
+        import zipfile
+        self._home(tmp_path, monkeypatch)
+        (tmp_path / "b.zip").write_text("last month")
+
+        def full(*a, **k):
+            raise OSError(28, "No space left on device")
+        monkeypatch.setattr(zipfile.ZipFile, "write", full)
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 1
+        assert "No space left" in capsys.readouterr().err and (tmp_path / "b.zip").read_text() == "last month"
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["b.zip", "home"]
+
+    def test_the_archive_is_the_users_alone_and_two_at_once_get_two_names(self, tmp_path, monkeypatch, capsys):
+        from trinity_local import utils
+        self._home(tmp_path, monkeypatch)
+        monkeypatch.setattr(utils, "now_iso", lambda: "2026-12-26T10:00:00+00:00")
+        (tmp_path / "out").mkdir()
+        monkeypatch.chdir(tmp_path / "out")
+        old = os.umask(0o022)
+        try:
+            assert [import_export.handle_export(SimpleNamespace(out=None)) for _ in range(2)] == [0, 0]
+        finally:
+            os.umask(old)
+        made = sorted((tmp_path / "out").iterdir())
+        assert len(made) == 2 and all(p.suffix == ".zip" and p.stat().st_mode & 0o777 == 0o600 for p in made)
+
+    def test_what_is_behind_a_link_is_not_exported(self, tmp_path, monkeypatch, capsys):
+        import zipfile
+        home = self._home(tmp_path, monkeypatch)
+        (home / "prompts").mkdir()
+        (home / "prompts" / "prompt_nodes.jsonl").write_text("RAW PROMPT")
+        (home / "memories" / "notes.md").symlink_to(home / "prompts" / "prompt_nodes.jsonl")
+        (home / "core.md").symlink_to(tmp_path / "secret")
+        (tmp_path / "secret").write_text("SECRET")
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
+        assert json.loads(capsys.readouterr().out)["links_left_out"] == ["memories/notes.md", "core.md"]
+        (tmp_path / "keys").mkdir()
+        (tmp_path / "keys" / "id").write_text("SECRET")
+        (home / "me").symlink_to(tmp_path / "keys")        # the folder itself
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
+        assert "me/id" in json.loads(capsys.readouterr().out)["links_left_out"]
+        assert zipfile.ZipFile(tmp_path / "b.zip").namelist() == ["memories/lens.md"]
+        (home / "core.md").unlink()
+        (home / "core.md").symlink_to(home / "prompts" / "prompt_nodes.jsonl")      # inside the same folder, and still the prompts
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
+        assert "core.md" in json.loads(capsys.readouterr().out)["links_left_out"]
+        assert zipfile.ZipFile(tmp_path / "b.zip").namelist() == ["memories/lens.md"]
+
+
+def test_the_limit_counts_a_source_and_not_each_of_its_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
+    for name in ("one", "two"):
+        (tmp_path / "ex" / name).mkdir(parents=True)
+        _write_chatgpt_conversations_real(tmp_path / "ex" / name / "conversations.json")
+    import_export.handle_import_export(SimpleNamespace(path=str(tmp_path / "ex"), path_flag=None, source=None, dry_run=False,
+                                                       limit=1, progress=False))
+    assert json.loads(capsys.readouterr().out)["per_source_sessions_seen"] == {"chatgpt": 1}

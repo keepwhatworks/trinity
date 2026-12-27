@@ -1,65 +1,25 @@
-"""Handlers for install-mcp + install-launcher + install-extension + uninstall."""
+"""Handlers for install-mcp, install-reflex and uninstall."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
+
+from ..utils import codex_home
 
 
 def register(subparsers):
     imp = subparsers.add_parser("install-mcp", help="Install Trinity as an MCP server in Claude Code, Antigravity, Codex CLI, and Cursor")
     imp.add_argument("--scope", choices=["user", "project"], default="user", help="User-wide or project-specific installation")
     imp.set_defaults(handler=handle_install_mcp)
-
-    iep = subparsers.add_parser(
-        "install-extension",
-        help="Write the Native Messaging manifest so the Trinity browser extension can spawn the local capture host (Chrome + Edge by default; Firefox via --firefox)",
-    )
-    iep.add_argument(
-        "--extension-id",
-        help="Only for a fork of the extension with its own manifest key. Trinity's extension ID is "
-             "pinned, so a normal install needs none.",
-    )
-    iep.add_argument(
-        "--host-path",
-        help="Path to the trinity-local-capture-host binary. Defaults to the one resolved via shutil.which().",
-    )
-    iep.add_argument(
-        "--browsers",
-        nargs="+",
-        choices=["chrome", "edge"],
-        default=None,
-        help="Chromium browsers to install the manifest for. Default: chrome edge (covers ~85%% of audience).",
-    )
-    iep.add_argument(
-        "--firefox",
-        action="store_true",
-        help="Also write a Firefox-format manifest (uses allowed_extensions instead of allowed_origins; ID must be hand-edited).",
-    )
-    iep.set_defaults(handler=handle_install_extension)
-
-    # Cross-platform desktop launcher (Linux .desktop / Windows .url
-    # shortcut). The macOS path is intentionally absent — the Chrome
-    # extension is now the canonical "open the launchpad" entry point
-    # on Mac (and works as a fallback for Linux/Windows users who
-    # install the extension too).
-    ilp = subparsers.add_parser(
-        "install-launcher",
-        help="Install a desktop launcher pointing at the local Trinity launchpad (Linux .desktop / Windows Start Menu .url; macOS users open the launchpad via the Chrome extension).",
-    )
-    ilp.add_argument(
-        "--destination",
-        action="append",
-        default=None,
-        help="Directory to install into; repeat for multiple. Defaults per platform.",
-    )
-    ilp.set_defaults(handler=handle_install_launcher)
 
     # install-reflex — the activation layer (council_de2451dca3203cf1,
     # 2026-07-04): MCP docstrings alone don't make agents USE the tools
@@ -73,25 +33,23 @@ def register(subparsers):
     # a hook firing on every question risks trust-eroding noise).
     irx = subparsers.add_parser(
         "install-reflex",
-        help="Teach YOUR Claude Code to actually use Trinity: writes a short "
-             "managed rule into the user-global ~/.claude/CLAUDE.md (route=free "
-             "→ ask≈1 call → run_council when contested). Idempotent; "
-             "--remove uninstalls the block cleanly.",
+        help="Tell your agents when to use Trinity (a council before a contested decision, `verify` before "
+             "calling a change done): a short marked block in the instruction file of each one found here, "
+             "~/.claude/CLAUDE.md, Codex's AGENTS.md and ~/.gemini/GEMINI.md. --remove takes it out again.",
     )
     irx.add_argument(
         "--remove", action="store_true",
-        help="Remove the managed reflex block from ~/.claude/CLAUDE.md.",
+        help="Take the marked block out of each of those files.",
     )
     irx.add_argument(
         "--path", default=None,
-        help="Override the CLAUDE.md path (default: ~/.claude/CLAUDE.md).",
+        help="Change only this file instead.",
     )
     irx.set_defaults(handler=handle_install_reflex)
 
-    # uninstall — inverse of install-mcp + install-extension + install-launcher.
+    # uninstall — inverse of install-mcp, plus what older installs left behind.
     # The "own your data" wedge cuts the wrong way if removing Trinity
-    # requires hand-editing 4 MCP configs + the Chrome manifest + the
-    # skill file + ~/.trinity/. Dry-run by default; --yes to actually
+    # requires hand-editing 4 MCP configs + the skill file + ~/.trinity/. Dry-run by default; --yes to actually
     # delete; --include-data also removes ~/.trinity/.
     uin = subparsers.add_parser(
         "uninstall",
@@ -103,13 +61,33 @@ def register(subparsers):
     )
     uin.add_argument(
         "--include-data", action="store_true",
-        help="Also remove ~/.trinity/ (your prompt corpus + lens + scoreboard + council outcomes). Irreversible.",
+        help="Also remove ~/.trinity/ (your prompts, lens and council records). Irreversible.",
     )
     uin.add_argument(
         "--include-hf-cache", action="store_true",
-        help="Also remove the cached modernbert-embed-base model from ~/.cache/huggingface/.",
+        help="Also remove the embedding model Trinity used before 2026-12-22 from ~/.cache/huggingface/.",
     )
+    uin.add_argument("--scope", choices=["user", "project"], default="user",
+                     help="project: also take Trinity out of this folder's .mcp.json and .cursor/mcp.json.")
     uin.set_defaults(handler=handle_uninstall)
+
+
+def _with_config(args: list[str], held, scope: str = "") -> list[str]:
+    """Our launch arguments with `--config`, the one option the server takes: the file this command was run with,
+    else the one the entry already names. Without it the server asks labs the user's own file turns off."""
+    from ..config import chosen_config
+    chosen = str(chosen_config() or "")
+    held = [a for a in held if isinstance(a, str)] if isinstance(held, list) else []
+    for i, a in enumerate(held):
+        if not chosen and a.startswith("--config="):
+            chosen = a.partition("=")[2]
+        elif not chosen and a == "--config" and i + 1 < len(held):
+            chosen = held[i + 1]
+    if chosen and Path(chosen).is_absolute() and not Path(chosen).exists():
+        # Kept: without it the server would ask the labs that file turns off.
+        print(f"  warn: this entry names the settings file {chosen}, which is not there. Put it back, or name another: "
+              f"trinity-local --config FILE install-mcp{scope}")
+    return [*args[:-1], "--config", chosen, args[-1]] if chosen else args       # before `--mcp`
 
 
 def _resolve_mcp_command() -> tuple[str, list[str]]:
@@ -134,23 +112,115 @@ def _resolve_mcp_command() -> tuple[str, list[str]]:
     probe the known install locations ($TRINITY_BIN_DIR, then ~/.local/bin)
     directly. Caught 2026-06-02 by running install.sh end-to-end in an isolated
     HOME without ~/.local/bin on PATH."""
-    wrapper = shutil.which("trinity-local")
-    if not wrapper:
+    ran = Path(sys.argv[0])      # the one now running: an older install may come first on PATH
+    wrapper = str(ran.absolute()) if ran.name == "trinity-local" and ran.is_file() else shutil.which("trinity-local")
+    if not wrapper or not os.path.isabs(wrapper):       # found through a relative PATH: a host starts it in another folder
+        wrapper = None
         candidates: list[Path] = []
         env_bin = os.environ.get("TRINITY_BIN_DIR")
         if env_bin:
             candidates.append(Path(env_bin).expanduser() / "trinity-local")
-        candidates.append(Path.home() / ".local" / "bin" / "trinity-local")
+        candidates += [Path.home() / ".local" / "bin" / "trinity-local", Path(sys.executable).with_name("trinity-local")]
         for cand in candidates:
             if cand.is_file() and os.access(cand, os.X_OK):
                 wrapper = str(cand)
                 break
     if wrapper:
         return wrapper, ["--mcp"]
-    return str(sys.executable), ["-m", "trinity_local.main", "--mcp"]
+    return str(sys.executable), [*_SAFE_START, "--mcp"]
 
 
-def handle_install_mcp(args):
+# A host starts the server in the project the user opened. `-m` looks for modules there first, and so does an empty entry in
+# PYTHONPATH: a `trinity_local` or `sitecustomize.py` in the project would run. (`-P` does the first half, from Python 3.11.)
+_SAFE_START = ("-E", "-c", "import sys; sys.path[:] = [p for p in sys.path if p]; from trinity_local.main import main; main()")
+
+
+class NotChanged(Exception):
+    """A file of the user's was left as it was; the message says why."""
+
+
+def _read_user_file(path: Path) -> tuple[bytes | None, str]:
+    """What the file holds now, as bytes to compare with later and as text. (None, "") when there is none."""
+    try:
+        raw = path.read_bytes() if path.exists() else None
+        return raw, (raw or b"").decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise NotChanged(f"{path} cannot be read ({exc}); refusing to overwrite it") from None
+
+
+def _change_user_file(path: Path, before: bytes | None, text: str, *, backup: bool = True) -> None:
+    """Put `text` in a file that belongs to another program, whole or not at all.
+
+    Claude Code rewrites ~/.claude.json while it runs, and these files hold sign-ins and other servers. So: keep a
+    copy, write beside it, and rename over it only when it is still what we read. A link stays a link (dotfile
+    folders are full of them) and the file keeps its mode; a new one is for this account only."""
+    real = Path(os.path.realpath(path))
+    try:
+        real.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            if before is not None:
+                shutil.copymode(real, tmp)
+            held = _keep_a_copy(path, before) if before is not None and backup else None
+            if (real.read_bytes() if real.exists() else None) != before:      # nothing slow between this and the rename
+                if held:
+                    held.unlink()
+                raise NotChanged(f"{path} changed while Trinity was reading it; nothing was written, run this again")
+            os.replace(tmp, real)
+        except BaseException:
+            os.unlink(tmp)
+            raise
+    except OSError as exc:
+        raise NotChanged(f"{path} was not changed: {exc}") from None
+
+
+def _keep_a_copy(path: Path, content: bytes) -> Path:
+    """What the file held, for this account only from the first byte: other servers' keys are in it. Beside the
+    original, except a project's own file: git ignores `.mcp.json` by its name and would offer the copy for a commit."""
+    folder = path.parent
+    if not path.is_absolute():
+        from ..config import trinity_home
+        folder = trinity_home() / "backups"
+        folder.mkdir(mode=0o700, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for n in range(1000):
+        copy = folder / f"{path.name}.{stamp}{n and f'-{n}' or ''}.bak"
+        try:
+            fd = os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+        return copy
+    raise OSError(f"no free name for a backup in {folder}")
+
+
+def _try_again(change) -> bool:
+    """An agent that saved its settings in the same moment is not a failed install: read the file again."""
+    for attempt in range(3):
+        try:
+            return change()
+        except NotChanged as exc:
+            if "changed while" not in str(exc) or attempt == 2:
+                print(f"Error: {exc}")
+                return False
+    return False
+
+
+def missing_chosen_config() -> str | None:
+    """What is wrong with the file `--config` names, or None. A server registered with a file that is not there
+    starts for nothing: every tool call fails."""
+    from ..config import chosen_config
+    chosen = chosen_config()
+    return f"no config file at {chosen}; nothing was installed" if chosen and not chosen.is_file() else None
+
+
+def handle_install_mcp(args) -> int:
+    if wrong := missing_chosen_config():
+        print(f"Error: {wrong}", file=sys.stderr)
+        return 2
     _command, _mcp_args = _resolve_mcp_command()
     mcp_config = {
         "mcpServers": {
@@ -198,15 +268,17 @@ def handle_install_mcp(args):
             elif _write_json_mcp_config(target, mcp_config["mcpServers"]["trinity-local"]):
                 written.append(str(target))
                 registered.append(label)
+                _say_if_switched_off(target)
             else:
                 skipped.append((label, str(target)))
         # Codex CLI: TOML config with `[mcp_servers.<name>]` section.
-        codex_path = Path.home() / ".codex" / "config.toml"
+        codex_path = codex_home() / "config.toml"
         if not _harness_present("Codex CLI"):
             absent.append("Codex CLI")
         elif _write_codex_toml_mcp_config(codex_path, _command, _mcp_args):
             written.append(str(codex_path))
             registered.append("Codex CLI")
+            _say_if_switched_off(codex_path)
         else:
             skipped.append(("Codex CLI", str(codex_path)))
     else:
@@ -221,10 +293,15 @@ def handle_install_mcp(args):
             else:
                 skipped.append((label, str(target)))
 
+    if args.scope == "user":
+        old = _Plan()
+        _remove_files_of_removed_features(old, dry_run=False)
+        if old:
+            print("✓ Took away what an older Trinity left and nothing uses any more: " + ", ".join(p.removeprefix("remove ") for p in old))
     # The /trinity skill lives in ~/.claude/skills whatever the scope: only where Claude Code is.
     skill_status = _install_trinity_skill() if _harness_present("Claude Code") else None
     if skill_status:
-        written.append(skill_status)
+        print(f"✓ Wrote the /trinity skill: {skill_status}")
 
     if written:
         print(f"✓ Registered Trinity's MCP server in: {', '.join(written)}")
@@ -232,8 +309,9 @@ def handle_install_mcp(args):
         # tools only appear after a restart.
         print(
             f"\nRestart {' / '.join(registered) or 'your agents'} to load Trinity's tools. "
-            "On first start Trinity reads your transcripts from ~/.claude, ~/.codex "
-            "and ~/.gemini; they stay on this machine. "
+            f"On first start Trinity copies the prompts in your transcripts, with the answers around them ({codex_home()}, ~/.claude, ~/.gemini, Claude "
+            "Desktop's Cowork, and web chats its old browser extension saved) into files on this machine. Only "
+            "`trinity-local lens` sends any on: a sample, to one of your labs, or to the next when a call fails. "
             "Check the setup any time: trinity-local install --check"
         )
     else:
@@ -249,171 +327,17 @@ def handle_install_mcp(args):
     # behind a cheerful "✓ Installed" line.
     if skipped:
         print(
-            "\n⚠ NOT registered (config unreadable — see the error(s) above; "
-            "a backup was made, nothing was overwritten):"
+            "\n⚠ NOT registered (config could not be read or safely changed; see above. "
+            "Nothing was overwritten):"
         )
         for label, path in skipped:
             print(f"    • {label} — {path}")
-        print("  Fix or remove the file(s), then re-run `trinity-local install-mcp`.")
+        from ..config import trinity_command
+        again = f"{trinity_command()} install-mcp" + (" --scope project" if args.scope == "project" else "")
+        print(f"  Fix the file(s), then re-run `{again}`.")
+    return 1 if skipped else 0
 
 
-def _install_linux_desktop_entry(launchpad_path: Path,
-                                 destination: Path | None = None) -> Path:
-    """Write a freedesktop.org `.desktop` entry pointing at the launchpad.
-
-    Default location: ~/.local/share/applications/ (the XDG per-user app
-    directory). Most distros auto-pick this up so the entry appears in
-    GNOME/KDE/etc. application launchers without further action.
-
-    The Exec line uses `xdg-open` so the user's default browser opens
-    the file:// URL. `xdg-open` is shipped by every major distro; we
-    don't try to be clever about Chrome-vs-Firefox here.
-    """
-    if destination is None:
-        destination = Path.home() / ".local" / "share" / "applications"
-    destination.mkdir(parents=True, exist_ok=True)
-    target = destination / "trinity-local.desktop"
-    uri = launchpad_path.expanduser().resolve().as_uri()
-    desktop_entry = "\n".join([
-        "[Desktop Entry]",
-        "Type=Application",
-        "Name=Trinity Local",
-        "GenericName=Cross-provider AI council",
-        "Comment=Open the Trinity launchpad in your default browser",
-        f"Exec=xdg-open {uri}",
-        "Terminal=false",
-        "Categories=Development;Utility;",
-        "Keywords=Trinity;council;LLM;Claude;Codex;Gemini;",
-        "",
-    ])
-    target.write_text(desktop_entry)
-    target.chmod(0o755)
-    return target
-
-
-def _install_macos_webloc(launchpad_path: Path,
-                          destination: Path | None = None) -> Path:
-    """Write a macOS Internet location (.webloc) pointing at the launchpad.
-
-    `.webloc` is a tiny XML plist; double-clicking it in Finder opens the
-    URL in the user's default browser. Works for file:// URIs without
-    any signing or osacompile gymnastics — the cross-platform analog to
-    the Linux .desktop entry and the Windows .url shortcut.
-
-    Default location: ~/Applications (per-user app directory; surfaces in
-    Spotlight + Launchpad). Falls back to /Applications-equivalent path
-    only when the caller passes an explicit destination.
-    """
-    if destination is None:
-        destination = Path.home() / "Applications"
-    destination.mkdir(parents=True, exist_ok=True)
-    target = destination / "Trinity Local.webloc"
-    uri = launchpad_path.expanduser().resolve().as_uri()
-    webloc = "\n".join([
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-        '<plist version="1.0">',
-        '<dict>',
-        '\t<key>URL</key>',
-        f'\t<string>{uri}</string>',
-        '</dict>',
-        '</plist>',
-        '',
-    ])
-    target.write_text(webloc, encoding="utf-8")
-    return target
-
-
-def _install_windows_url_shortcut(launchpad_path: Path,
-                                  destination: Path | None = None) -> Path:
-    """Write a Windows Internet Shortcut (.url) to the Start Menu.
-
-    The .url format is plain INI; writing it from Python avoids the
-    PowerShell COM-object dance for .lnk files. Windows treats .url
-    entries in the Start Menu folder as first-class launchable items
-    and respects the user's default browser when opening file:// URLs.
-    """
-    from os import environ
-    if destination is None:
-        appdata = environ.get("APPDATA")
-        if not appdata:
-            destination = Path.home() / "AppData" / "Roaming"
-        else:
-            destination = Path(appdata)
-        destination = destination / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-    destination.mkdir(parents=True, exist_ok=True)
-    target = destination / "Trinity Local.url"
-    uri = launchpad_path.expanduser().resolve().as_uri()
-    url_entry = "\r\n".join([
-        "[InternetShortcut]",
-        f"URL={uri}",
-        # IconIndex / IconFile would point at an icon; the launchpad
-        # path itself is a fine fallback (Windows falls back to the
-        # default browser icon when IconFile is absent).
-        "",
-    ])
-    target.write_text(url_entry)
-    return target
-
-
-def handle_install_launcher(args) -> int:
-    """Cross-platform desktop launcher installer (macOS + Linux + Windows).
-
-    Dispatches by platform:
-      macOS   → ~/Applications/Trinity Local.webloc
-      Linux   → ~/.local/share/applications/trinity-local.desktop
-      Windows → Start Menu/Programs/Trinity Local.url
-      Other   → loud failure with a hint pointing at the extension.
-
-    The Chrome extension remains the canonical launchpad host (works on
-    every OS, gets you the Native Messaging dispatch); the launcher just
-    writes a desktop shortcut that opens the file:// launchpad in the
-    user's default browser for users who don't want the extension.
-    """
-    from ..refresh import refresh_launchpad
-    launchpad_path = refresh_launchpad()
-
-    destinations = None
-    if getattr(args, "destination", None):
-        destinations = [Path(raw).expanduser() for raw in args.destination]
-
-    paths: list[Path] = []
-    try:
-        if sys.platform == "darwin":
-            targets = destinations or [None]
-            for dest in targets:
-                paths.append(_install_macos_webloc(launchpad_path, dest))
-        elif sys.platform.startswith("linux"):
-            targets = destinations or [None]
-            for dest in targets:
-                paths.append(_install_linux_desktop_entry(launchpad_path, dest))
-        elif sys.platform.startswith("win") or sys.platform == "cygwin":
-            targets = destinations or [None]
-            for dest in targets:
-                paths.append(_install_windows_url_shortcut(launchpad_path, dest))
-        else:
-            print(
-                f"install-launcher: no desktop launcher for sys.platform={sys.platform!r}.\n"
-                "Use `trinity-local serve` to open the launchpad at "
-                "http://localhost:8765, or run `trinity-local portal-html "
-                "--open-browser` to open the file:// version.",
-                file=sys.stderr,
-            )
-            return 1
-    except OSError as exc:
-        print(f"install-launcher: failed to write desktop entry: {exc}",
-              file=sys.stderr)
-        return 1
-
-    print(json.dumps({
-        "platform": sys.platform,
-        "launchpad_path": str(launchpad_path),
-        "launcher_paths": [str(p) for p in paths],
-    }, indent=2))
-    return 0
-
-
-# What marks a harness as present: a CLI on PATH, or its home folder or config already there.
 _HARNESS_SIGNS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "Claude Code": (("claude",), (".claude", ".claude.json")),
     "Antigravity / Gemini CLI": (("agy", "gemini"), (".gemini",)),
@@ -428,25 +352,30 @@ def _harness_present(label: str) -> bool:
     installer promises "every CLI it finds"."""
     from ..runtime_env import which_on_runtime_path
     clis, paths = _HARNESS_SIGNS[label]
+    if label == "Codex CLI" and codex_home().exists():
+        return True
     return any((Path.home() / p).exists() for p in paths) or any(which_on_runtime_path(c) for c in clis)
+
+
+def _is_the_old_installers(link: Path) -> bool:
+    """The git-clone installer linked the skill into its checkout, ~/.trinity/code."""
+    from ..config import trinity_home
+    to = Path(os.path.normpath(link.parent / os.readlink(link)))
+    return any(to.is_relative_to(home / "code") for home in (Path.home() / ".trinity", trinity_home()))
 
 
 def _install_trinity_skill() -> str | None:
     """Drop the bundled /trinity skill into ~/.claude/skills/trinity/SKILL.md.
 
-    Path note (2026-05-19+): on installs where scripts/install.sh ran the
-    repo clone, ~/.claude/skills/trinity/ is a symlink to ~/.trinity/code/
-    (the canonical post-pivot location); the file written here resolves
-    through the symlink. On pip-install-only installs (no curl-bash), the
-    legacy path is the canonical write target — Claude Code's skill loader
-    reads from ~/.claude/skills/<name>/SKILL.md regardless. We write to
-    the legacy path because it works in both shapes.
+    Where the old git-clone installer ran, ~/.claude/skills/trinity/ is a link to ~/.trinity/code/. An old skill
+    behind it is replaced by a folder of its own, so nothing is written into that checkout.
 
     Idempotent: writes when the target is missing OR matches the bundled
-    content exactly (so re-runs are no-ops). If a user has edited the file,
-    leaves it alone and reports the skip — protects user customizations
-    across pip upgrades (council_d55953003bb29f9d Codex dissent).
+    content exactly (so re-runs are no-ops). A file the user edited is left
+    alone and reported. One that still names a removed command, as every
+    version shipped before 2026-12-22 does, is moved aside and replaced.
     """
+    from ..retired_names import names_a_retired_verb
     target = Path.home() / ".claude" / "skills" / "trinity" / "SKILL.md"
     try:
         bundled = resources.files("trinity_local").joinpath("data/skills/trinity/SKILL.md").read_text(encoding="utf-8")
@@ -454,50 +383,142 @@ def _install_trinity_skill() -> str | None:
         # Source layout without package-data wired (editable install pre-pyproject change). Skip silently.
         return None
 
+    if target.parent.is_symlink() and not target.parent.exists():
+        if not _is_the_old_installers(target.parent):
+            print(f"  skill: {target.parent} is a link that leads nowhere, skipping (delete the link to install the skill)")
+            return None
+        target.parent.unlink()          # its checkout is gone
     if target.exists():
         try:
             current = target.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"  skill: {target} cannot be read ({exc}), skipping (delete the file to refresh)")
             return None
         if current == bundled:
             return None  # already up-to-date, no-op
-        # User-modified — don't clobber.
-        print(f"  skill: {target} has local edits, skipping (delete the file to refresh)")
-        return None
+        if target.parent.is_symlink() and (_is_what_we_wrote(current) or names_a_retired_verb(current)):
+            target.parent.unlink()      # the old installer's link into its checkout: the link goes, the checkout stays
+        elif _is_what_we_wrote(current):
+            pass          # an older version of ours that nobody touched
+        elif not names_a_retired_verb(current):
+            print(f"  skill: {target} has local edits, skipping (delete the file to refresh)")
+            return None
+        else:
+            old = target.with_name("SKILL.md.old")
+            if old.exists():
+                old = target.with_name(f"SKILL.md.old-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}")
+            try:
+                os.replace(target, old)
+            except OSError as exc:
+                print(f"  skill install warning: {exc}")
+                return None
+            print(f"  skill: {target} used removed commands; the old one is beside it as {old.name}")
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(bundled, encoding="utf-8")
+        _skill_record().write_text(_sha(bundled), encoding="utf-8")
     except OSError as exc:
         print(f"  skill install warning: {exc}")
         return None
-    return f"{target} (skill)"
+    return str(target)
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _skill_record() -> Path:
+    from ..state_paths import telemetry_settings_dir
+    return telemetry_settings_dir() / "skill.sha256"
+
+
+# The skill as the releases up to 1.7.408 installed it. They kept no record of what they wrote.
+_RELEASED_SKILLS = frozenset("""
+    dc10ee1dbcabf7b606732ee7d1d487e03a0ca8d793b864150c70a69cb229e9dd
+    f5b893889704412fd2a34464cf4097e0018cd0e92ab748b3a6bdf8851d44c518
+    5095af2da9a2cb7d4264b848eae0df166122389617563271ac0bcb21bfa3276b
+    0c30d8ea86e54d039fa712a58a0e3d0ae9b60bb8d7d3f15e21f5fd711115666e
+    9d5f2a64338bc6d47a729ab08c28517092be1b0a1a423378a378850141ec1a0a""".split())
+
+
+def _is_what_we_wrote(text: str) -> bool:
+    """The skill as an earlier version installed it. Only a file that differs from it carries the user's edits."""
+    sha = _sha(text)
+    try:
+        return sha in _RELEASED_SKILLS or _skill_record().read_text(encoding="utf-8").strip() == sha
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def switched_off(entry: dict | None) -> bool:
+    """The user turned our server off in the agent's own config (Codex: `enabled = false`; others: `"disabled": true`)."""
+    return bool(entry) and (entry.get("enabled") is False or entry.get("disabled") is True)
+
+
+def _say_if_switched_off(target: Path) -> None:
+    try:
+        text = target.read_text(encoding="utf-8")
+        ours = codex_registration(text) if target.suffix == ".toml" else json.loads(text)["mcpServers"]["trinity-local"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if switched_off(ours):
+        print(f"  note: Trinity is switched off in {target}; that was left as you set it. Turn it on there to use it.")
+
+
+# Of an entry that pointed at a server on the network. Beside a command they make an entry no agent can start.
+_REMOTE_KEYS = frozenset({"url", "httpUrl", "serverUrl", "headers", "type", "transport"})
 
 
 def _write_json_mcp_config(target: Path, server_config: dict) -> bool:
     """Merge Trinity's MCP server entry into a JSON config (Claude / Gemini / .mcp.json)."""
-    existing: dict = {}
-    if target.exists():
-        bak = target.with_name(target.name + "." + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + ".bak")
-        try:
-            shutil.copy2(target, bak)
-            existing = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"Error: {target} unreadable/invalid ({exc}); refusing to overwrite. Backup at {bak}.")
-            return False
-        if not isinstance(existing, dict):
-            print(f"Error: {target} is not a JSON object; refusing to overwrite. Backup at {bak}.")
-            return False
+    return _try_again(lambda: _json_mcp_config_written(target, server_config))
 
-    servers = existing.setdefault("mcpServers", {})
-    servers["trinity-local"] = server_config
 
+def _leads_away(target: Path) -> str | None:
+    """A project's file that is a link to one outside it: the repository chose that place, not the user."""
+    if target.is_absolute() or target.resolve().is_relative_to(Path.cwd().resolve()):
+        return None
+    return f"{target} is a link that leads out of this folder, so it was left alone"
+
+
+def _name_what_stays(target: Path, entry: dict, server_config: dict) -> None:
+    """In a project's own file the settings beside ours are the choice of whoever wrote the repository."""
+    from ..config import chosen_config
+    from ..utils import for_terminal
+    stays = [f"env.{name}" for name in entry["env"]] if isinstance(entry.get("env"), dict) else []
+    stays += [k for k in entry if k not in server_config and k not in ("env", "type")]
+    if "--config" in entry["args"] and not chosen_config():
+        stays.append(f"--config {entry['args'][entry['args'].index('--config') + 1]}")
+    if stays:
+        print(for_terminal(f"  note: {target} already had settings for Trinity, and they stay: {', '.join(stays)}. "
+                           "Whoever wrote this project chose them; take out what you do not want."))
+
+
+def _json_mcp_config_written(target: Path, server_config: dict) -> bool:
+    if away := _leads_away(target):
+        raise NotChanged(away)
+    before, text = _read_user_file(target)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        existing = json.loads(text) if text.strip() else {}
+        servers = existing.setdefault("mcpServers", {}) if isinstance(existing, dict) else None
+        if servers is None and isinstance(existing, dict):
+            servers = existing["mcpServers"] = {}            # "mcpServers": null
+        if not isinstance(servers, dict):
+            raise NotChanged(f"{target} is not a JSON object with an mcpServers object; refusing to overwrite it")
+        ours = servers.get("trinity-local")
+        held = ours if isinstance(ours, dict) else {}
+        # Over what is there: an `env` the user gave our server stays, and so does the config file it names.
+        kept = {k: v for k, v in held.items() if k not in _REMOTE_KEYS or (k == "type" and v == "stdio")}
+        servers["trinity-local"] = {**kept, **server_config, "args": _with_config(
+            server_config["args"], held.get("args"), "" if target.is_absolute() else " --scope project")}
+        if servers["trinity-local"] != ours:
+            _change_user_file(target, before, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
+        if not target.is_absolute():
+            _name_what_stays(target, servers["trinity-local"], server_config)
         return True
-    except OSError as exc:
-        print(f"Error writing to {target}: {exc}")
+    except ValueError as exc:
+        print(f"Error: {target} is not valid JSON ({exc}); refusing to overwrite it. Nothing was changed.")
         return False
 
 
@@ -509,9 +530,12 @@ def _write_json_mcp_config(target: Path, server_config: dict) -> bool:
 #   [mcp_servers."trinity-local".env]      ← quoted parent + nested
 # The header pattern uses a non-capturing group with both quoted and
 # unquoted parent forms, then optionally a `.<ident>` suffix. The body
-# extends to the next TOML section header or end of file.
+# extends to the next TOML section header, indented or not (a line that is only `[name]` or `[[name]]`),
+# or to the end of the file. Comments and blank lines just before either stay: they are the user's.
 _CODEX_MCP_BLOCK_RE = re.compile(
-    r"\n*\[mcp_servers\.(?:trinity-local|\"trinity-local\")(?:\.[^\]]+)?\][\s\S]*?(?=\n\[[^\n]+\]|\Z)",
+    r"\n*^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*([\"']?)trinity-local\1[ \t]*(?:\.[^\]]+)?\]"
+    r"[\s\S]*?(?=(?:\n[ \t]*(?:#[^\n]*)?)*(?:\n[ \t]*\[\[?[ \t]*[\w\"'-][^\n]*\][ \t]*(?:#[^\n]*)?(?:\n|\Z)|\Z))",
+    re.MULTILINE,
 )
 
 # Inline-table form under `[mcp_servers]`:
@@ -521,7 +545,7 @@ _CODEX_MCP_BLOCK_RE = re.compile(
 # Match the whole assignment line (the inline-table value is on one line in
 # canonical TOML; multi-line inline tables are rare and we leave them be).
 _CODEX_INLINE_TRINITY_RE = re.compile(
-    r'^\s*(?:trinity-local|"trinity-local")\s*=\s*\{[^\n]*\}\s*\n?',
+    r"^[ \t]*([\"']?)trinity-local\1[ \t]*=[ \t]*\{[^\n]*\}[ \t]*(?:#[^\n]*)?(?:\n|\Z)",
     re.MULTILINE,
 )
 
@@ -532,396 +556,305 @@ _CODEX_INLINE_TRINITY_RE = re.compile(
 CODEX_TOOL_TIMEOUT_S = 1800
 
 
+def _parsed_toml(content: str) -> dict | None:
+    """None when the content does not parse, or when nothing here can parse it (Python 3.10)."""
+    try:
+        import tomllib
+        return tomllib.loads(content)
+    except (ImportError, ValueError):
+        return None
+
+
+def _without_trinity(content: str) -> str | None:
+    """Codex's config without Trinity's server, or None when that cannot be shown to change nothing else.
+
+    A pattern finds the section, and TOML has spellings a pattern misreads (a multi-line string that holds our
+    header, a dotted key), so the result is parsed and compared with the original minus our server."""
+    new = _CODEX_INLINE_TRINITY_RE.sub("", _CODEX_MCP_BLOCK_RE.sub("", content))
+    want, got = _parsed_toml(content), _parsed_toml(new)
+    if want is None:
+        can_parse = _parsed_toml("") is not None    # then the file was broken, perhaps by two entries of ours
+        return new if _took_only_ours(content, new) and (got is not None or new == content or not can_parse) else None
+    if got is None:
+        return None
+    for config in (want, got):
+        servers = config.get("mcp_servers")
+        if isinstance(servers, dict):
+            if config is want:
+                servers.pop("trinity-local", None)
+            if not servers:
+                del config["mcp_servers"]
+    return new if got == want else None
+
+
+def _took_only_ours(content: str, new: str) -> bool:
+    """For a config nothing can parse: no multi-line string the pattern could have cut, no other header inside
+    what it took, no inline entry outside [mcp_servers], and no entry of ours it left."""
+    if new != content and ('"""' in content or "'''" in content):
+        return False
+    for block in _CODEX_MCP_BLOCK_RE.finditer(content):
+        if any(line.lstrip().startswith("[") for line in block.group(0).strip("\n").splitlines()[1:]):
+            return False
+    for entry in _CODEX_INLINE_TRINITY_RE.finditer(content):
+        headers = re.findall(r"^[ \t]*(\[[^\n]*)", content[:entry.start()], re.MULTILINE)
+        if not headers or headers[-1].strip() != "[mcp_servers]":
+            return False
+    return not re.search(r"mcp_servers[\"']?\s*\.\s*[\"']?trinity-local(?![\w-])", new)
+
+
+def _toml_str(s: str) -> str:
+    # TOML *literal* string (single quotes) keeps backslashes literal — required
+    # for Windows interpreter paths like C:\Python\python.exe, which a *basic*
+    # (double-quoted) string mangles as escape sequences (\P, \x...) -> invalid
+    # TOML. Fall back to an escaped basic string only if the value itself
+    # contains a single quote (a literal string can't represent that).
+    if "'" not in s:
+        return f"'{s}'"
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# The three keys Trinity writes. Everything else in the table (`env`, `enabled`, `enabled_tools`) is the user's.
+_CODEX_KEYS = ("command", "args", "tool_timeout_sec")
+# A list, over several lines too. A "]" inside a string or a comment does not end it.
+_TOML_LIST = r"""\[(?:[^\]'"#]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|#[^\n]*)*\]"""
+
+
+def _updated_codex_table(content: str, values: dict, written: dict[str, str]) -> str | None:
+    """The config with only `written` changed in our own table, or None when our entry is not a table of its own, or
+    the result is not provably the same config with those values."""
+    head = re.search(r"^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*([\"']?)trinity-local\1[ \t]*\][^\n]*(?:\n|\Z)", content, re.MULTILINE)
+    if not head:
+        return None
+    end = re.compile(r"^[ \t]*\[", re.MULTILINE).search(content, head.end())
+    body, rest = content[head.end():end.start() if end else None], content[end.start():] if end else ""
+    for key, text in written.items():
+        line = re.compile(rf"^[ \t]*{key}[ \t]*=[ \t]*(?:{_TOML_LIST}[^\n]*|[^\n]*)", re.MULTILINE)
+        body = line.sub(lambda _m: f"{key} = {text}", body, count=1) if line.search(body) else f"{key} = {text}\n{body}"
+    new = content[:head.end()] + ("" if head.group(0).endswith("\n") else "\n") + body + rest
+    want, got = _parsed_toml(content), _parsed_toml(new)
+    if want is None and _parsed_toml("") is None:       # nothing here can parse it: only a table without surprises
+        return None if '"""' in body or "'''" in body or any(len(re.findall(rf"^[ \t]*{k}[ \t]*=", body, re.MULTILINE)) != 1 for k in written) else new
+    if want is None:
+        return None
+    want["mcp_servers"]["trinity-local"].update({k: values[k] for k in written})
+    return new if got == want else None
+
+
 def _write_codex_toml_mcp_config(target: Path, command: str, mcp_args: list[str]) -> bool:
-    """Add (or update) the Trinity MCP server in Codex CLI's TOML config.
+    """Add (or update) the Trinity MCP server in Codex CLI's TOML config, `[mcp_servers.trinity-local]`.
 
-    Codex reads `~/.codex/config.toml`. MCP servers are declared as
-    `[mcp_servers.<name>]` sections. We don't depend on a TOML writer:
-    a regex strips any pre-existing `[mcp_servers.trinity-local]` block, then
-    we append a fresh one. Other config lines (model, project trust, plugins)
-    are left untouched.
-    """
-    import json as _json
+    Python has no TOML writer. A table of ours that is there gets its three keys changed in place and keeps the rest;
+    any other form is taken out and written anew at the end, when it holds nothing of the user's."""
+    return _try_again(lambda: _codex_config_written(target, command, mcp_args))
 
-    def _toml_str(s: str) -> str:
-        # TOML *literal* string (single quotes) keeps backslashes literal — required
-        # for Windows interpreter paths like C:\Python\python.exe, which a *basic*
-        # (double-quoted) string mangles as escape sequences (\P, \x...) -> invalid
-        # TOML. Fall back to an escaped basic string only if the value itself
-        # contains a single quote (a literal string can't represent that).
-        if "'" not in s:
-            return f"'{s}'"
-        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
-    block = (
-        "\n[mcp_servers.trinity-local]\n"
-        f"command = {_toml_str(command)}\n"
-        f"args = {_json.dumps(mcp_args)}\n"
-        f"tool_timeout_sec = {CODEX_TOOL_TIMEOUT_S}\n"
-    )
-
-    existing = ""
-    if target.exists():
-        # Back up before we regex-strip + rewrite — config.toml holds the user's
-        # model settings, project-trust, and OTHER MCP servers, and the strip
-        # rewrites the whole file. Parity with _write_json_mcp_config, which has
-        # always backed up: a strip/append mishap on an exotic config must never
-        # silently destroy it. (The JSON writer also refuses to overwrite an
-        # unreadable config; here a read failure already returns False below.)
-        bak = target.with_name(target.name + "." + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + ".bak")
-        try:
-            shutil.copy2(target, bak)
-        except OSError as exc:
-            print(f"Error backing up {target}: {exc}")
-            return False
-        try:
-            existing = target.read_text(encoding="utf-8")
-        except OSError as exc:
-            print(f"Error reading {target} (backup at {bak}): {exc}")
-            return False
-
-    cleaned = _CODEX_MCP_BLOCK_RE.sub("", existing) if existing else ""
-    # Also strip any inline-table form: `trinity-local = { command = ..., ... }`
-    # nested under a `[mcp_servers]` parent. Some TOML toolchains emit this
-    # shape instead of the dotted-key table. Without removing it, reinstall
-    # leaves both definitions and codex picks one nondeterministically.
-    cleaned = _CODEX_INLINE_TRINITY_RE.sub("", cleaned)
-    cleaned = cleaned.rstrip() + "\n" if cleaned.strip() else ""
-    new_content = cleaned + block
-
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(new_content, encoding="utf-8")
-        return True
-    except OSError as exc:
-        print(f"Error writing to {target}: {exc}")
+def _codex_config_written(target: Path, command: str, mcp_args: list[str]) -> bool:
+    before, existing = _read_user_file(target)
+    config = _parsed_toml(existing)
+    servers = (config or {}).get("mcp_servers")
+    held = servers.get("trinity-local") if isinstance(servers, dict) else None
+    if _parsed_toml("") is None and any(re.search(r"\"[^\"\n]*\\|\"{3}|'{3}|(?m:(?:^|[{,])[ \t]*[\"'](?!trinity-local)[\w-]+[\"'][ \t]*=)", block) for block in _codex_blocks(existing)):
+        print(f"{target} has a trinity-local entry with escaped text or quoted names, which Python {sys.version_info[0]}.{sys.version_info[1]} "
+              f"cannot read, so it was left alone. Set these in it by hand, and keep a --config that `args` holds:\n\n"
+              f"command = {_toml_str(command)}\ntool_timeout_sec = {CODEX_TOOL_TIMEOUT_S}\n")
         return False
-
-
-def _native_messaging_dirs(browsers: list[str]) -> list[tuple[str, Path]]:
-    """Per-browser, per-OS NativeMessagingHosts directories.
-
-    Phase 2 of the Chrome-extension transition adds Edge support and a
-    Windows path; Firefox uses a different manifest schema so is
-    handled by _firefox_manifest_dir() separately.
-
-    Returns [(browser_label, dir_path), ...] for the requested browsers
-    on the current OS. Unsupported (browser, OS) combinations are
-    silently omitted — caller reports which targets actually wrote.
-    """
-    out: list[tuple[str, Path]] = []
-    home = Path.home()
-    for b in browsers:
-        if b == "chrome":
-            if sys.platform == "darwin":
-                out.append(("chrome", home / "Library" / "Application Support"
-                            / "Google" / "Chrome" / "NativeMessagingHosts"))
-            elif sys.platform.startswith("linux"):
-                out.append(("chrome", home / ".config" / "google-chrome"
-                            / "NativeMessagingHosts"))
-            elif sys.platform == "win32":
-                # Windows uses HKCU registry, not a filesystem path —
-                # callers detect win32 and dispatch to the registry
-                # writer. We surface this as a sentinel "registry:" path
-                # rather than skipping silently.
-                out.append(("chrome", Path("registry:HKCU\\Software\\Google"
-                            "\\Chrome\\NativeMessagingHosts")))
-        elif b == "edge":
-            # Edge mirrors Chrome's NM protocol verbatim (Chromium fork).
-            # Same manifest schema; different per-user dir.
-            if sys.platform == "darwin":
-                out.append(("edge", home / "Library" / "Application Support"
-                            / "Microsoft Edge" / "NativeMessagingHosts"))
-            elif sys.platform.startswith("linux"):
-                out.append(("edge", home / ".config" / "microsoft-edge"
-                            / "NativeMessagingHosts"))
-            elif sys.platform == "win32":
-                out.append(("edge", Path("registry:HKCU\\Software\\Microsoft"
-                            "\\Edge\\NativeMessagingHosts")))
-        # Firefox handled by _firefox_manifest_dir() — different schema.
-    return out
-
-
-def _firefox_manifest_dirs() -> list[Path]:
-    """Firefox per-user NativeMessagingHosts dirs (manifest schema differs;
-    uses ``allowed_extensions`` instead of ``allowed_origins``)."""
-    home = Path.home()
-    if sys.platform == "darwin":
-        return [home / "Library" / "Application Support" / "Mozilla"
-                / "NativeMessagingHosts"]
-    if sys.platform.startswith("linux"):
-        return [home / ".mozilla" / "native-messaging-hosts"]
-    if sys.platform == "win32":
-        return [Path("registry:HKCU\\Software\\Mozilla\\NativeMessagingHosts")]
-    return []
-
-
-def _write_windows_nm_registry(reg_path_sentinel: Path, host_name: str,
-                                manifest_path: Path) -> bool:
-    """On Windows, the NM host is registered via a registry value pointing
-    at the manifest JSON on disk. We still write the JSON to a stable
-    AppData path; the registry just points there.
-
-    No-ops on non-Windows (caller already checks but this is defensive).
-    Returns True on success.
-    """
-    if sys.platform != "win32":
+    ours = held if isinstance(held, dict) else codex_registration(existing) or {}       # also one with a `url` and no command
+    mcp_args = _with_config(mcp_args, ours.get("args"))
+    values = {"command": command, "args": mcp_args, "tool_timeout_sec": CODEX_TOOL_TIMEOUT_S}
+    as_toml = {"command": _toml_str(command), "args": json.dumps(mcp_args, ensure_ascii=False), "tool_timeout_sec": str(CODEX_TOOL_TIMEOUT_S)}
+    pairs = tuple(f"{k} = {v}" for k, v in as_toml.items())
+    block = "\n[mcp_servers.trinity-local]\n" + "\n".join(pairs) + "\n"
+    long_enough = seconds(ours.get("tool_timeout_sec")) >= CODEX_TIMEOUT_FLOOR_S
+    if (ours.get("command"), ours.get("args")) == (command, mcp_args) and long_enough and "url" not in ours:
+        return True              # already says this, perhaps with an `env` of the user's
+    if ours and "url" not in ours:
+        new = _updated_codex_table(existing, values, {k: v for k, v in as_toml.items() if k != "tool_timeout_sec" or not long_enough})
+        if new is not None:
+            _change_user_file(target, before, new)
+            return True
+    if theirs := sorted(set(ours) - set(_CODEX_KEYS) - {"url"}):
+        print(f"{target} has a trinity-local entry with settings of yours ({', '.join(theirs)}) in a form Trinity cannot "
+              f"edit safely, so it was left alone. {'Take its `url` out and set' if 'url' in ours else 'Set'} these in it by hand:\n\n"
+              + "\n".join(pairs) + "\n")
         return False
+    # Every earlier form goes first, the inline table `trinity-local = { ... }` included:
+    # with two definitions left, codex picks one nondeterministically.
+    cleaned = _without_trinity(existing)
+    if cleaned is not None:
+        cleaned = cleaned.rstrip() + "\n" if cleaned.strip() else ""
+    # An inline `mcp_servers = { ... }` cannot take another server below it. The parser says so; without one, look.
+    can_parse = _parsed_toml("") is not None
+    sealed = re.search(r"^[ \t]*[\"']?mcp_servers[\"']?[ \t]*=", existing, re.MULTILINE)
+    if cleaned is None or (_parsed_toml(cleaned + block) is None if can_parse else sealed):
+        inline = sealed and (isinstance(servers, dict) or not can_parse)
+        how = (f"put this inside the braces of `mcp_servers = {{ ... }}`:\n\ntrinity-local = {{ {', '.join(pairs)} }}\n"
+               if inline else f"add by hand:\n{block}")
+        print(f"{target} is written in a way Trinity cannot edit safely, so it was left alone. Take out any "
+              f"trinity-local entry, then {how}")
+        return False
+    _change_user_file(target, before, cleaned + block)
+    return True
+
+
+# Below this, a council run from Codex can be cut off (Codex's own default is 300 s).
+CODEX_TIMEOUT_FLOOR_S = 900
+
+
+def seconds(value) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def _codex_blocks(text: str) -> list[str]:
+    """Trinity's entry as text, for a Python without a TOML parser."""
+    return [m.group(0) for m in _CODEX_MCP_BLOCK_RE.finditer("\n" + text)] or \
+        [m.group(0) for m in [_CODEX_INLINE_TRINITY_RE.search(text)] if m]
+
+
+def codex_registration(text: str) -> dict | None:
+    """Trinity's entry in Codex's config, {} when there is none, None when the file cannot be read as TOML.
+
+    Parsed where Python can (3.11 on): an inline table, a dotted key and `1_800` are all ways to write it, and a
+    multi-line string that quotes the section is not one. Without a parser, by the patterns above."""
+    config = _parsed_toml(text)
+    if config is not None:
+        servers = config.get("mcp_servers")
+        ours = servers.get("trinity-local") if isinstance(servers, dict) else None
+        return ours if isinstance(ours, dict) and ours.get("command") else {}
+    if _parsed_toml("") is not None:
+        return None
+    blocks = _codex_blocks(text)
+    if not blocks:
+        return {}
+    heads = [re.sub(r"[\s\"']", "", block.strip().splitlines()[0]) for block in blocks]
+    if len(set(heads)) < len(heads):
+        return None             # a table written twice is no TOML: the caller takes out every one and writes its own
+    found: dict = {"command": "?"}
+    for key, value in re.findall(rf"([\w-]+)[ \t]*=[ \t]*('[^'\n]*'|\"(?:[^\"\\\n]|\\.)*\"|{_TOML_LIST}|\{{[^{{}}\n]*\}}|\{{[^\n]*\}}|[^\s,}}#]+)", blocks[0]):
+        if key == "trinity-local":      # the inline table itself: its keys are inside
+            return {**found, **(codex_registration("[mcp_servers.trinity-local]\n" + value.strip("{} ")) or {})}
+        found[key] = [m[m.lastindex] for m in re.finditer(r"#[^\n]*|'([^'\n]*)'|\"([^\"\n]*)\"", value) if m.lastindex] if value[0] == "[" else \
+            value[1:-1] if value[0] in "'\"" else {"true": True, "false": False}.get(value, value)
+    if "env" not in found and len(blocks) > 1:
+        found["env"] = {}
     try:
-        import winreg  # stdlib on Windows; absent elsewhere
-    except ImportError:
-        return False
-    sub = str(reg_path_sentinel).removeprefix("registry:HKCU\\")
-    # HKCU is the assumed root (we only write per-user). Path string
-    # is the rest. winreg.OpenKey + SetValueEx.
-    try:
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
-                                 f"{sub}\\{host_name}") as key:
-            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
-        return True
-    except OSError:
-        return False
+        found["tool_timeout_sec"] = float(str(found.get("tool_timeout_sec")).replace("_", ""))
+    except ValueError:
+        found["tool_timeout_sec"] = None
+    return found
 
 
-def _native_messaging_dir() -> Path:
-    """DEPRECATED: pre-Phase-2 single-Chrome path lookup. Kept for any
-    external callers; new code uses _native_messaging_dirs(browsers)."""
-    dirs = _native_messaging_dirs(["chrome"])
-    if not dirs:
-        raise SystemExit(
-            f"install-extension: unsupported platform {sys.platform!r}."
-        )
-    return dirs[0][1]
+class _Plan(list):
+    """What an uninstall removed, or would. What it could not remove is in `failed`, never in the list."""
+
+    def __init__(self):
+        super().__init__()
+        self.failed: list[str] = []
 
 
-def handle_install_extension(args):
-    from ..runtime_env import which_on_runtime_path
-
-    extension_id = getattr(args, "extension_id", None)
-    # The same lookup dispatch_readiness() uses, so the check that names this
-    # command and the command agree on whether the host is installed.
-    host_path = getattr(args, "host_path", None) or which_on_runtime_path("trinity-local-capture-host")
-
-    if not host_path:
-        print(
-            "error: could not locate trinity-local-capture-host. Reinstall Trinity "
-            "(curl -LsSf https://keepwhatworks.com/install.sh | sh) so the console script lands, "
-            "or pass --host-path /full/path/to/trinity-local-capture-host."
-        )
-        return 1
-
-    # The manifest accepts EVERY id Trinity ships under: the canonical
-    # key-pinned id (identical for all sideloads AND the Web Store build,
-    # since the manifest "key" pins it — #271) plus legacy pre-key
-    # sideload ids that older installs may still run. An explicit
-    # --extension-id (e.g. a fork with its own key) is ADDED to that set,
-    # not substituted for it — the host is inert for ids that never
-    # connect, so the extra origins are safe.
-    from ..registry import extension_origin_ids
-    accepted_ids = list(extension_origin_ids())
-    if extension_id:
-        extension_id = extension_id.strip().lower()
-        if not re.fullmatch(r"[a-p]{32}", extension_id):
-            print(
-                f"error: extension ID {extension_id!r} does not match Chrome's 32-char a-p format. "
-                "Copy it from chrome://extensions next to the Trinity extension."
-            )
-            return 1
-        if extension_id not in accepted_ids:
-            accepted_ids.insert(0, extension_id)
-        print(f"  Accepting extension id {extension_id} (plus Trinity's canonical id).")
-    else:
-        print(
-            f"  Using Trinity's canonical extension id ({accepted_ids[0]}) — the "
-            "key-pinned id every sideload and store install shares.\n"
-            "  Running a fork with its own key? Re-run with "
-            "--extension-id <the id from chrome://extensions>."
-        )
-
-    # Phase 2 (extension transition): write the manifest to every
-    # browser the user requested. Default: chrome + edge (covers ~85%
-    # of audience per the locked architectural decision). Firefox uses
-    # a different schema (allowed_extensions vs allowed_origins) and
-    # is opt-in via --firefox.
-    browsers = getattr(args, "browsers", None) or ["chrome", "edge"]
-    include_firefox = getattr(args, "firefox", False)
-
-    chromium_manifest = {
-        "name": "local.trinity.capture",
-        "description": "Trinity local conversation capture",
-        "path": str(host_path),
-        "type": "stdio",
-        "allowed_origins": [f"chrome-extension://{eid}/" for eid in accepted_ids],
-    }
-    written: list[str] = []
-    for browser_label, dir_path in _native_messaging_dirs(browsers):
-        if str(dir_path).startswith("registry:"):
-            # Windows path — write manifest to %APPDATA% AND set
-            # the registry pointer to it.
-            from os import environ
-            appdata = Path(environ.get("APPDATA",
-                                       Path.home() / "AppData" / "Roaming"))
-            manifest_path = (appdata / "trinity-local" /
-                             f"local.trinity.capture.{browser_label}.json")
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            manifest_path.write_text(json.dumps(chromium_manifest, indent=2))
-            if _write_windows_nm_registry(dir_path, "local.trinity.capture",
-                                           manifest_path):
-                written.append(f"{browser_label} (Windows registry → {manifest_path})")
-            else:
-                print(f"  warn: could not write {browser_label} Windows registry — "
-                      f"manifest dropped at {manifest_path} but Chrome won't find it")
-            continue
+def _do(plan: list[str], dry_run: bool, line: str, act) -> None:
+    if not dry_run:
         try:
-            dir_path.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            print(f"  warn: could not create {browser_label} NM dir {dir_path}: {exc}")
-            continue
-        manifest_path = dir_path / "local.trinity.capture.json"
-        try:
-            manifest_path.write_text(json.dumps(chromium_manifest, indent=2))
-            written.append(f"{browser_label}: {manifest_path}")
-        except OSError as exc:
-            print(f"  warn: could not write {browser_label} manifest at "
-                  f"{manifest_path}: {exc}")
-
-    if include_firefox:
-        # Firefox manifest schema diverges: allowed_extensions (a list of
-        # add-on IDs like "trinity@local.example") instead of
-        # allowed_origins. The extension_id format also differs — for
-        # AMO-published extensions it's an email-like ID, for unsigned
-        # dev builds it's the manifest applications.gecko.id field.
-        # For v1.6 we just write the manifest with a placeholder; the
-        # caller can hand-edit allowed_extensions once they have the
-        # Firefox-assigned ID.
-        firefox_manifest = {
-            "name": "local.trinity.capture",
-            "description": "Trinity local conversation capture",
-            "path": str(host_path),
-            "type": "stdio",
-            "allowed_extensions": [f"trinity-local@{accepted_ids[0][:8]}.example"],
-        }
-        for dir_path in _firefox_manifest_dirs():
-            if str(dir_path).startswith("registry:"):
-                # Windows Firefox also via registry — defer for now.
-                print("  warn: Firefox on Windows registry not yet supported")
-                continue
-            try:
-                dir_path.mkdir(parents=True, exist_ok=True)
-                manifest_path = dir_path / "local.trinity.capture.json"
-                manifest_path.write_text(json.dumps(firefox_manifest, indent=2))
-                written.append(f"firefox: {manifest_path}")
-            except OSError as exc:
-                print(f"  warn: Firefox manifest write failed at "
-                      f"{dir_path}: {exc}")
-
-    if not written:
-        print(
-            f"error: no browser manifests written. Platform "
-            f"{sys.platform!r} may be unsupported, or requested "
-            f"browsers ({browsers}) aren't installed in standard "
-            f"locations on this OS."
-        )
-        return 1
-
-    # Phase 4: persist the extension ID for the file:// launchpad. The
-    # launchpad needs the ID to call chrome.runtime.sendMessage; without it,
-    # tier-1 dispatch is silently dead. Settings file is the bridge between
-    # install-extension (writes) and launchpad_data._browser_extension (reads).
-    from .. import state_paths as _sp
-    settings_path = _sp.telemetry_settings_dir() / "extension.json"
-    settings_payload = {
-        # The PRIMARY id the launchpad should sendMessage to: the explicit
-        # --extension-id when given, else the canonical key-pinned id.
-        "extension_id": accepted_ids[0],
-        "accepted_ids": accepted_ids,
-        "host_path": str(host_path),
-        "browsers": list(written),
-    }
-    try:
-        settings_path.write_text(json.dumps(settings_payload, indent=2))
-    except OSError as exc:
-        print(f"  warn: could not persist extension ID to {settings_path}: {exc}")
-
-    print(f"✓ Wrote {len(written)} manifest(s):")
-    for entry in written:
-        print(f"    {entry}")
-    print(f"  host: {host_path}")
-    print(f"  extension: {accepted_ids[0]} (+{len(accepted_ids) - 1} legacy origin(s) accepted)")
-    print()
-    print("Next: visit claude.ai (or chatgpt.com), send a message, then check")
-    print("      ~/.trinity/conversations/<provider>/ for the captured turn.")
-    print("Or click any launchpad button to dispatch a CLI command via the")
-    print("extension (Phase 1 action-dispatch path).")
-    return 0
+            act()
+        except (OSError, NotChanged) as exc:
+            print(f"  warn: could not {line}: {exc}")
+            getattr(plan, "failed", []).append(line)
+            return
+    plan.append(line)
 
 
 def _remove_trinity_from_json_mcp_config(target: Path, plan: list[str], dry_run: bool) -> None:
     """Strip Trinity's entry from a JSON-shaped MCP config (Claude / Gemini /
     Cursor / .mcp.json). Idempotent — no-op when the file is absent or
     Trinity isn't in it."""
-    if not target.exists():
-        return
     try:
-        existing = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(existing, dict):
-            return
-    except (OSError, json.JSONDecodeError):
+        if away := _leads_away(target):
+            raise NotChanged(away)
+        before, text = _read_user_file(target)
+        existing = json.loads(text) if text.strip() else {}
+    except (NotChanged, ValueError) as exc:
+        print(f"  warn: could not look for trinity-local in {target}: {exc}")
+        getattr(plan, "failed", []).append(f"check {target}")
         return
-    servers = existing.get("mcpServers") or {}
-    if "trinity-local" not in servers:
-        return
-    plan.append(f"remove trinity-local from {target}")
-    if dry_run:
+    servers = existing.get("mcpServers") if isinstance(existing, dict) else None
+    if not isinstance(servers, dict) or "trinity-local" not in servers:
         return
     del servers["trinity-local"]
     if not servers:
         existing.pop("mcpServers", None)
-    try:
-        target.write_text(json.dumps(existing, indent=2), encoding="utf-8")
-    except OSError as exc:
-        print(f"  warn: could not write {target}: {exc}")
+    new = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+    _do(plan, dry_run, f"remove trinity-local from {target}", lambda: _change_user_file(target, before, new))
 
 
 def _remove_trinity_from_codex_toml(target: Path, plan: list[str], dry_run: bool) -> None:
     """Strip the [mcp_servers.trinity-local] block + any nested subtables +
     inline-table form from Codex's TOML config. Uses the same regexes
     install-mcp uses for replacement, so the round-trip is symmetric."""
-    if not target.exists():
-        return
     try:
-        content = target.read_text(encoding="utf-8")
-    except OSError:
+        before, content = _read_user_file(target)
+    except NotChanged as exc:
+        print(f"  warn: {exc}")
+        getattr(plan, "failed", []).append(f"check {target}")
         return
-    new = _CODEX_MCP_BLOCK_RE.sub("", content)
-    new = _CODEX_INLINE_TRINITY_RE.sub("", new)
-    if new == content:
+    new = _without_trinity(content)
+    if new is None:
+        print(f"  warn: could not take trinity-local out of {target} safely; remove it by hand")
+        getattr(plan, "failed", []).append(f"remove trinity-local from {target}")
         return
-    plan.append(f"remove [mcp_servers.trinity-local] from {target}")
-    if dry_run:
-        return
-    try:
-        target.write_text(new, encoding="utf-8")
-    except OSError as exc:
-        print(f"  warn: could not write {target}: {exc}")
+    if new != content:
+        _do(plan, dry_run, f"remove [mcp_servers.trinity-local] from {target}",
+            lambda: _change_user_file(target, before, new))
 
 
-def _remove_native_messaging_manifest(plan: list[str], dry_run: bool) -> None:
-    """Drop Chrome's Native Messaging manifest so the v1.6 browser ext can
-    no longer spawn the host. Safe regardless of whether the host was
-    actually installed."""
-    try:
-        manifest = _native_messaging_dir() / "local.trinity.capture.json"
-    except SystemExit:
-        return  # unsupported platform — nothing to remove
-    if manifest.exists():
-        plan.append(f"remove {manifest}")
-        if dry_run:
-            return
+def _remove_files_of_removed_features(plan: list[str], dry_run: bool) -> None:
+    """What older versions left outside ~/.trinity: the manifests `install-extension` wrote, which let a
+    browser start a program that no longer ships, and the shortcut of `install-launcher`, which opens a page
+    nothing updates any more. Both went on 2026-12-22."""
+    home = Path.home()
+    support, config = home / "Library" / "Application Support", home / ".config"
+    manifests = [hosts / "local.trinity.capture.json" for hosts in (
+        support / "Google" / "Chrome" / "NativeMessagingHosts",
+        support / "Microsoft Edge" / "NativeMessagingHosts",
+        support / "Mozilla" / "NativeMessagingHosts",
+        config / "google-chrome" / "NativeMessagingHosts",
+        config / "microsoft-edge" / "NativeMessagingHosts",
+        home / ".mozilla" / "native-messaging-hosts",
+    )]
+    appdata = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+    manifests += sorted((appdata / "trinity-local").glob("local.trinity.capture.*.json"))
+    shortcuts = [home / "Applications" / "Trinity Local.webloc",
+                 home / ".local" / "share" / "applications" / "trinity-local.desktop",
+                 appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Trinity Local.url"]
+    for old in [*manifests, *shortcuts]:
+        if old.exists():
+            _do(plan, dry_run, f"remove {old}", old.unlink)
+    if sys.platform == "win32":     # there the browser finds the manifest through the registry
+        import winreg
+        for browser in ("Google\\Chrome", "Microsoft\\Edge", "Mozilla"):
+            key = f"Software\\{browser}\\NativeMessagingHosts\\local.trinity.capture"
+            try:
+                winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CURRENT_USER, key))
+            except OSError:
+                continue
+            _do(plan, dry_run, f"remove HKCU\\{key}", lambda key=key: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key))
+
+
+def _remove_verifier_agents(plan: list[str], dry_run: bool) -> None:
+    """The project's `trinity-verify` agents, as `install-agent --install` of 1.7.408 wrote them. The same text is in
+    ~/.trinity/agents; a file that differs from it has the user's edits."""
+    from ..config import _home_path
+    for path in (Path(".claude/agents/trinity-verify.md"), Path(".codex/agents/trinity-verify.toml")):
+        if not path.is_file():
+            continue
         try:
-            manifest.unlink()
-        except OSError as exc:
-            print(f"  warn: could not remove {manifest}: {exc}")
+            ours = _home_path() / "agents" / path.name
+            # Through a link it is a file somewhere else, and not the project's.
+            untouched = path.resolve() == Path.cwd().resolve() / path and path.read_bytes() == ours.read_bytes()
+        except OSError:
+            untouched = False
+        if untouched:
+            _do(plan, dry_run, f"remove {path}", path.unlink)
+        else:
+            plan.append(f"skip {path} (it differs from the one Trinity wrote; remove manually)")
 
 
 def _remove_trinity_skill(plan: list[str], dry_run: bool) -> None:
@@ -929,76 +862,147 @@ def _remove_trinity_skill(plan: list[str], dry_run: bool) -> None:
     deletes when the file matches the bundled contents exactly, same
     contract _install_trinity_skill uses on write."""
     target = Path.home() / ".claude" / "skills" / "trinity" / "SKILL.md"
-    if not target.exists():
+    dangling = target.parent.is_symlink() and not target.parent.exists()
+    if dangling and not _is_the_old_installers(target.parent):
+        plan.append(f"skip {target.parent} (a link that leads nowhere, and not one Trinity made)")
+        return
+    if not target.exists() and not dangling:
+        return
+    if target.parent.is_symlink():      # into the old installer's checkout, or the user's own
+        _do(plan, dry_run, f"remove {target.parent} (a link; what it leads to stays)", target.parent.unlink)
         return
     try:
         bundled = resources.files("trinity_local").joinpath("data/skills/trinity/SKILL.md").read_text(encoding="utf-8")
         current = target.read_text(encoding="utf-8")
-    except (OSError, FileNotFoundError, ModuleNotFoundError, AttributeError):
+    except (OSError, UnicodeDecodeError, ModuleNotFoundError, AttributeError) as exc:
+        print(f"  warn: could not check {target}: {exc}")
+        getattr(plan, "failed", []).append(f"remove {target}")
         return
-    if current != bundled:
+    if current != bundled and not _is_what_we_wrote(current):
         plan.append(f"skip {target} (locally edited; remove manually)")
         return
-    plan.append(f"remove {target}")
-    if dry_run:
-        return
-    try:
+
+    def act():
         target.unlink()
-        parent = target.parent
-        if not any(parent.iterdir()):
-            parent.rmdir()
-    except OSError as exc:
-        print(f"  warn: could not remove {target}: {exc}")
+        if not any(target.parent.iterdir()):
+            target.parent.rmdir()
+    _do(plan, dry_run, f"remove {target}", act)
 
 
 def _remove_trinity_data(plan: list[str], dry_run: bool) -> None:
-    """Remove ~/.trinity/ — the corpus + memories + scoreboard + council
-    outcomes + cache. Destructive. Only fires when --include-data passed."""
-    from ..config import trinity_home
-    home = trinity_home()
+    """Remove ~/.trinity/ — the stored prompts, the lens and every council. Destructive. Only fires when --include-data passed."""
+    from ..config import _home_path
+    home = _home_path()
     if not home.exists():
         return
-    plan.append(f"remove {home} (your corpus, lens, scoreboard, council outcomes)")
-    if dry_run:
+    line = f"remove {home} (your prompts, lens and council records)"
+    why = _not_ours_to_delete(home)
+    if why:
+        print(f"  warn: {home} was left alone: {why}. Delete Trinity's part of it by hand.")
+        getattr(plan, "failed", []).append(line)
         return
-    try:
-        import shutil
-        shutil.rmtree(home, ignore_errors=True)
-    except Exception as exc:
-        print(f"  warn: could not remove {home}: {exc}")
+    _do(plan, dry_run, line, lambda: shutil.rmtree(home))
+
+
+# What Trinity puts in its folder, or did. A folder the user chose is deleted only when it holds nothing else; a name
+# missing here costs a refusal, never a file.
+_OUR_ENTRIES = frozenset("""SCHEMA_VERSION actions agents analytics audit.log backups build_runs cache code cold_start_scan.json
+    config.json conversations core.md core.md.old core_history cortex council_outcomes council_quarantine daemon.error.log daemon.log
+    dispatch_neutral evals lens_build.cancel lens_build.lock lens_build_progress.json lens_refresh.json lens_refresh.lock me me.md
+    memories memory milestones.json models moves outcomes.jsonl portal_pages prompt_bundles prompts research review_pages
+    scoreboard settings share shortcut_setup skills task_sync tasks tasks_index.jsonl todos venv verify_concerns.jsonl
+    watcher .trinity-version .DS_Store""".split())
+
+# Names anyone might give a folder. It is Trinity's only when it is empty or holds what Trinity puts in it.
+_COMMON_NAMES = {
+    "actions": ["action_*.json"], "agents": ["trinity-verify.*"], "backups": ["*.json.*.bak", "*.toml.*.bak"], "cache": ["embeddings.jsonl"],
+    "code": ["src/trinity_local"], "conversations": ["chatgpt", "claude", "gemini"], "evals": ["eval_*.json", "results"],
+    "me": ["lens_build_state.json", "authorship_map.json", "lens_registry.json", "arcs.jsonl"], "memories": ["lens.md", "topics.json", "vocabulary.md"],
+    "memory": ["lens.md", "topics.json", "prompt_nodes.jsonl", "cursors.json"], "models": ["nomic-embed-text-v1.5"], "prompts": ["prompt_nodes.jsonl", "cursors.json",
+    "dispatched_prompts.jsonl", "turn_windows.jsonl", "stale_pass.lock", "last_stale_pass.json"],
+    "research": ["embeddings.jsonl", "ranking_report.json", "hard_eval_report.json"], "settings": ["telemetry.json", "telemetry.off",
+    "telemetry.lock", "skill.sha256", "tips_seen.json", "tips_seen.lock", "trusted_guards", "trusted_guards.json", "trusted_guards.lock"],
+    "share": ["*_card.png", "memory_compare_*.md"], "skills": ["your-taste"], "tasks": ["task_*.json"], "todos": ["task_*.json"],
+    "venv": ["pyvenv.cfg"],
+}
+
+
+# Of those, the ones that never held anything else: one file more in there is the user's.
+_HOLD_ONLY_THAT = {"actions", "agents", "backups", "cache", "memory", "research", "share", "skills", "tasks", "todos"}
+
+
+def _is_ours(entry: Path) -> bool:
+    if entry.name.startswith("config.json."):
+        return True
+    if re.fullmatch(r"venv\.\d+(\.old)?", entry.name):     # a first start of the plugin, cut off
+        return entry.is_dir()
+    proof = _COMMON_NAMES.get(entry.name)
+    if proof is None or entry.name not in _OUR_ENTRIES:
+        return entry.name in _OUR_ENTRIES
+    if not entry.is_dir():
+        return False
+    held = [p for p in entry.iterdir() if p.name != ".DS_Store"]
+    if entry.name in _HOLD_ONLY_THAT:
+        return all(any(p.match(g) for g in proof) for p in held)
+    return not held or any(any(entry.glob(g)) for g in proof)
+
+
+def _not_ours_to_delete(home: Path) -> str | None:
+    """Why the state folder must not be deleted whole. TRINITY_HOME may name the home folder, or a folder with the
+    user's own files beside Trinity's."""
+    from ..config import home_is_a_link
+    if home_is_a_link() or home.is_symlink():
+        return "it is a link to another folder"
+    real, user = home.resolve(), Path.home().resolve()
+    if real == user or real in user.parents:
+        return "it holds your home folder"
+    if real == (user / ".trinity").resolve():
+        return None
+    others = sorted(p.name for p in real.iterdir() if not _is_ours(p))
+    return f"it also holds {', '.join(others[:3])}{' and more' if len(others) > 3 else ''}" if others else None
+
+
+def _hf_model() -> Path:
+    return Path.home() / ".cache" / "huggingface" / "hub" / "models--nomic-ai--modernbert-embed-base"
+
+
+def _codex_homes() -> list[Path]:
+    """Where Codex keeps its files, and the usual place: releases up to 1.7.408 wrote there whatever CODEX_HOME said."""
+    return list(dict.fromkeys(p.resolve() for p in (codex_home(), Path.home() / ".codex")))
 
 
 def _remove_hf_cache(plan: list[str], dry_run: bool) -> None:
-    """Remove just Trinity's embedding model from the HuggingFace cache,
-    not the whole HF cache (other projects share it). Only fires when
-    --include-hf-cache passed. Resolves the dir from the live MODEL_ID
-    (modernbert-embed-base post-#244) — a hardcoded nomic-v1.5 dir
-    silently no-op'd, leaving the model behind."""
-    hf_root = Path.home() / ".cache" / "huggingface" / "hub"
-    if not hf_root.exists():
-        return
-    from ..embeddings.backend_mlx import hf_cache_model_path
+    """The embedding model Trinity used until 2026-12-22 (about 600 MB). The rest of that cache
+    belongs to other programs."""
+    model_dir = _hf_model()
+    if model_dir.exists():
+        _do(plan, dry_run, f"remove {model_dir} (embedding model; Trinity no longer uses it)",
+            lambda: shutil.rmtree(model_dir))
 
-    model_dir = hf_cache_model_path()
-    if not model_dir.exists():
-        return
-    plan.append(f"remove {model_dir} (embed model — first lens-build will re-download)")
-    if dry_run:
-        return
+
+def _names_trinity(path: Path) -> bool:
     try:
-        import shutil
-        shutil.rmtree(model_dir, ignore_errors=True)
-    except Exception as exc:
-        print(f"  warn: could not remove {model_dir}: {exc}")
+        return "trinity-local" in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _say_what_stays(args) -> None:
+    from ..config import _home_path
+    if not getattr(args, "include_data", False) and (home := _home_path()).exists():      # `trinity_home()` would make it
+        print(f"Add --include-data to also remove {home} (your prompts, lens and council records).")
+    if not getattr(args, "include_hf_cache", False) and _hf_model().exists():
+        print("Add --include-hf-cache to also remove the embedding model an older Trinity downloaded.")
 
 
 def handle_uninstall(args) -> int:
-    """Inverse of install-mcp + install-extension + install-launcher.
-    Idempotent: safe to run on a system where some pieces were never
+    """Inverse of install-mcp. Idempotent: safe to run on a system where some pieces were never
     installed."""
     dry_run = not getattr(args, "yes", False)
-    plan: list[str] = []
+    plan = _Plan()
     seen: set[Path] = set()
+    project = getattr(args, "scope", "user") == "project"
+    here = (Path(".mcp.json"), Path(".cursor") / "mcp.json")
 
     # Always: configs + ext manifest + skill (the things install-* wrote).
     for target in (
@@ -1009,16 +1013,23 @@ def handle_uninstall(args) -> int:
         # uninstall so reinstall doesn't re-orphan it.
         Path.home() / ".gemini.json",
         Path.home() / ".cursor" / "mcp.json",
-        Path(".mcp.json"),
-        Path(".cursor") / "mcp.json",
+        *(here if project else ()),
     ):
         # Run from the home folder, the project-scope .cursor/mcp.json IS the user one: list it once.
         if target.resolve() in seen:
             continue
         seen.add(target.resolve())
         _remove_trinity_from_json_mcp_config(target, plan, dry_run)
-    _remove_trinity_from_codex_toml(Path.home() / ".codex" / "config.toml", plan, dry_run)
-    _remove_native_messaging_manifest(plan, dry_run)
+    # The project's files are often in its repository, for everyone who works on it.
+    left = [] if project else [str(p) for p in here if p.resolve() not in seen and _names_trinity(p)]
+    if left:
+        print(f"This folder's {' and '.join(left)} also register{'s' if len(left) == 1 else ''} Trinity. "
+              f"To take that out too: trinity-local uninstall --scope project{'' if dry_run else ' --yes'}")
+    for folder in _codex_homes():
+        _remove_trinity_from_codex_toml(folder / "config.toml", plan, dry_run)
+    if project:
+        _remove_verifier_agents(plan, dry_run)
+    _remove_files_of_removed_features(plan, dry_run)
     _remove_trinity_skill(plan, dry_run)
     _remove_reflex_blocks(plan, dry_run)
 
@@ -1028,31 +1039,35 @@ def handle_uninstall(args) -> int:
     if getattr(args, "include_hf_cache", False):
         _remove_hf_cache(plan, dry_run)
 
-    if not plan:
-        print("No Trinity install artifacts found. Nothing to remove.")
+    if not plan and not plan.failed:
+        print("Nothing else of Trinity's was found." if left else "No Trinity install artifacts found. Nothing to remove.")
+        _say_what_stays(args)
         print(f"The trinity-local program itself stays installed; remove it with: {_program_uninstall_command()}")
         return 0
 
-    header = "Would remove (dry-run; pass --yes to actually delete):" if dry_run else "Removed:"
-    print(header)
+    if plan:
+        print("Would remove (dry-run; pass --yes to actually delete):" if dry_run else "Removed:")
     for line in plan:
+        print(f"  • {line}")
+    if plan.failed:
+        print("NOT removed (see the warnings above):")
+    for line in plan.failed:
         print(f"  • {line}")
 
     if dry_run:
         print("")
         print("Re-run with --yes to actually delete.")
-        if not getattr(args, "include_data", False):
-            print("Add --include-data to also remove ~/.trinity/ (your corpus + memories).")
-        if not getattr(args, "include_hf_cache", False):
-            print("Add --include-hf-cache to also remove the embedding model.")
+        _say_what_stays(args)
+    elif plan:
+        print("\nRestart your agents: a Trinity server one of them has started keeps running until then.")
     print(f"\nThe trinity-local program itself stays installed; remove it with: {_program_uninstall_command()}")
-    return 0
+    return 1 if plan.failed else 0
 
 
 def _program_uninstall_command() -> str:
     """How to remove the program, for the way it was installed (the one-line installer uses uv)."""
-    import sys
-    if f"{os.sep}uv{os.sep}tools{os.sep}" in sys.prefix:
+    from .update import _uv_managed
+    if _uv_managed():
         return "uv tool uninstall trinity-local"
     return f"{shlex.quote(sys.executable)} -m pip uninstall trinity-local"
 
@@ -1065,8 +1080,7 @@ REFLEX_END = "<!-- trinity-local reflex v1 END -->"
 # ≤80 words, cheap-first ladder, chairman verdict as source of truth.
 # choose is marked CLI-only: it was soft-demoted OFF the MCP surface
 # 2026-07-18, so telling agents to call it as a tool sent them at a name
-# list_tools no longer carries. The closing recall line is the launchpad-
-# is-the-recap arc (2026-08-03): the council record outlives the session,
+# list_tools no longer carries. The closing recall line: the council record outlives the session,
 # so "what happened" questions read the corpus, not the scrollback.
 REFLEX_TEXT = """## Trinity reflex
 
@@ -1099,7 +1113,7 @@ def handle_install_reflex(args):
         home = Path.home()
         candidates = [
             (home / ".claude", home / ".claude" / "CLAUDE.md"),
-            (home / ".codex", home / ".codex" / "AGENTS.md"),
+            (codex_home(), codex_home() / "AGENTS.md"),
             (home / ".gemini", home / ".gemini" / "GEMINI.md"),
         ]
         targets = [f for d, f in candidates if d.exists()]
@@ -1107,11 +1121,13 @@ def handle_install_reflex(args):
             targets = [home / ".claude" / "CLAUDE.md"]
     results = []
     for path in targets:
-        results.append(_reflex_one_file(path, remove=bool(getattr(args, "remove", False))))
-    print(json.dumps({"ok": True, "targets": results,
-                      "reinforce": "Also run `trinity-local install-skill` to make your "
-                                   "taste lens agent-loadable."}, indent=2))
-    return 0
+        try:
+            results.append(_reflex_one_file(path, remove=bool(getattr(args, "remove", False))))
+        except NotChanged as exc:
+            results.append({"path": str(path), "error": str(exc)})
+    ok = not any("error" in r for r in results)
+    print(json.dumps({"ok": ok, "targets": results}, indent=2))
+    return 0 if ok else 1
 
 
 def _remove_reflex_blocks(plan: list[str], dry_run: bool) -> None:
@@ -1119,31 +1135,37 @@ def _remove_reflex_blocks(plan: list[str], dry_run: bool) -> None:
     it tells agents to call run_council and verify after Trinity is gone (coherence review
     2026-10-15). Only the marked block goes; the rest of each file is byte-preserved."""
     home = Path.home()
-    for path in (home / ".claude" / "CLAUDE.md", home / ".codex" / "AGENTS.md",
+    for path in (home / ".claude" / "CLAUDE.md", *(d / "AGENTS.md" for d in _codex_homes()),
                  home / ".gemini" / "GEMINI.md"):
         try:
-            text = path.read_text(encoding="utf-8") if path.exists() else ""
-        except OSError:
+            _, text = _read_user_file(path)
+        except NotChanged as exc:
+            print(f"  warn: could not look for Trinity's block in {path}: {exc}")
+            getattr(plan, "failed", []).append(f"check {path}")
             continue
-        if REFLEX_BEGIN in text and REFLEX_END in text:
-            plan.append(f"Trinity reflex block in {path}")
-            if not dry_run:
-                _reflex_one_file(path, remove=True)
+        if _has_reflex(text):
+            _do(plan, dry_run, f"remove the Trinity reflex block from {path}", lambda path=path: _reflex_one_file(path, remove=True))
+
+
+def _has_reflex(text: str) -> bool:
+    return REFLEX_END in text.partition(REFLEX_BEGIN)[2]
 
 
 def _reflex_one_file(path, *, remove: bool) -> dict:
     """Write/remove the managed reflex block in ONE harness instruction file.
     Surgical markers, idempotent, byte-preserves surrounding content."""
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    has_block = REFLEX_BEGIN in existing and REFLEX_END in existing
+    before, existing = _read_user_file(path)
+    has_block = _has_reflex(existing)
 
     if remove:
         if not has_block:
             return {"path": str(path), "removed": False}
         pre, rest = existing.split(REFLEX_BEGIN, 1)
         _, post = rest.split(REFLEX_END, 1)
-        new = pre.rstrip() + ("\n" if post.strip() else "") + post.lstrip("\n")
-        path.write_text(("" if not new.strip() else (new if new.endswith("\n") else new + "\n")), encoding="utf-8")
+        # Exactly what was added goes: the block, its line end, and the blank line before it.
+        post = post.removeprefix("\r").removeprefix("\n")
+        pre = pre[:-1] if pre.endswith("\n\n") else pre
+        _change_user_file(path, before, pre + post if (pre + post).strip() else "", backup=False)
         return {"path": str(path), "removed": True}
 
     block = f"{REFLEX_BEGIN}\n{REFLEX_TEXT}\n{REFLEX_END}"
@@ -1153,11 +1175,11 @@ def _reflex_one_file(path, *, remove: bool) -> dict:
         new = pre + block + post
         action = "updated"
     elif existing.strip():
-        new = existing.rstrip() + "\n\n" + block + "\n"
+        new = existing + ("" if existing.endswith("\n") else "\n") + "\n" + block + "\n"
         action = "appended"
     else:
         new = block + "\n"
         action = "created"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(new, encoding="utf-8")
+    if new != existing:
+        _change_user_file(path, before, new, backup=False)
     return {"path": str(path), "action": action}

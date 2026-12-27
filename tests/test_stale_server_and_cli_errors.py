@@ -98,7 +98,7 @@ def test_after_an_update_a_text_only_keyerror_stays_generic(monkeypatch):
     ImportError("cannot import name 'gone' from 'trinity_local.council_schema'", name="trinity_local.council_schema"),
     # A KeyError that only mentions a module in its text.
     KeyError("missing trinity_local.dispatch_health in the cache"),
-    ModuleNotFoundError("No module named 'numpy'", name="numpy"),
+    ModuleNotFoundError("No module named 'anyio'", name="anyio"),
 ])
 def test_without_evidence_of_an_update_the_error_stays_generic(monkeypatch, exc):
     monkeypatch.setattr(mcp_server, "_STARTUP_MODULES",
@@ -111,7 +111,7 @@ def test_a_mistyped_command_is_one_line_not_the_hidden_verb_list(patch_trinity_h
     r = subprocess.run([sys.executable, "-m", "trinity_local.main", "nosuchverb"],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 2
-    assert "unknown command 'nosuchverb'" in r.stderr and "install-agent" not in r.stderr, r.stderr
+    assert "unknown command 'nosuchverb'" in r.stderr and "install-skill" not in r.stderr, r.stderr
 
 
 def test_real_commands_still_parse(patch_trinity_home):

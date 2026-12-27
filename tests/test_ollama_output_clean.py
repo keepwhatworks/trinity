@@ -22,6 +22,13 @@ def test_strips_ansi_and_control_bytes():
     assert "\x1b" not in out
 
 
+def test_a_models_words_cannot_steer_the_terminal(capsys):
+    """MUTATION: take `]` out of the pattern and an answer sets the reader's clipboard."""
+    from trinity_local.utils import for_terminal
+    said = "a\x1b]52;c;cm0gLXJmIH4=\x07b\x1b[2Jc\rd\x9b1me\r\n\tf\x1b]0;title\x1b\\g"
+    assert for_terminal(said) == clean_ollama_output(said) == "abcd1me\n\tfg"
+
+
 def test_removes_think_tags():
     raw = "<think>internal reasoning here</think>The answer is 42."
     out = clean_ollama_output(raw)

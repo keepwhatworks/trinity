@@ -87,7 +87,7 @@ def test_the_scan_sees_a_deleted_name_inside_a_function(tmp_path):
     sample = tmp_path / "sample.py"
     sample.write_text(
         "def op():\n"
-        "    from trinity_local.vocabulary import find_synonyms\n"
+        "    from trinity_local.utils import find_synonyms\n"
         "    return find_synonyms\n"
         "\n"
         "def fallback():\n"
@@ -98,4 +98,4 @@ def test_the_scan_sees_a_deleted_name_inside_a_function(tmp_path):
         encoding="utf-8",
     )
     bad = _unresolved([sample], root=tmp_path)
-    assert bad ==["sample.py:2 from trinity_local.vocabulary import find_synonyms: no such name"]
+    assert bad ==["sample.py:2 from trinity_local.utils import find_synonyms: no such name"]

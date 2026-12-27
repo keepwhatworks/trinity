@@ -66,7 +66,10 @@ def project(tmp_path):
     ("exit 1", "failed"),                                                  # a test failed
     ("echo 'E   SyntaxError: invalid syntax'; exit 1", "invalid"),         # the code did not load
     ("echo 'ERROR collecting tests/test_x.py'; exit 1", "invalid"),
-    ("exit 2", "invalid"),                                                 # pytest: collection error
+    ("echo '1 error in 0.02s'; exit 2", "invalid"),                        # pytest: collection error
+    ("echo '12 deselected in 0.02s'; exit 5", "invalid"),
+    ("echo 'make: *** [test] Error 1'; exit 2", "failed"),                 # `make test` with a failing test
+    ("echo '1 failed, 1 error in 0.02s'; exit 1", "failed"),
     ("sleep 5", "timeout"),
 ])
 def test_outcomes_that_are_not_a_test_noticing_are_kept_apart(tmp_path, cmd, expected):
@@ -273,8 +276,8 @@ def test_a_timed_out_command_takes_its_children_with_it(tmp_path):
 
 
 def test_link_env_dirs_links_what_the_copy_left_out(tmp_path):
-    """differential and build_mode both copy the tree and link its environments
-    back; they share this helper. It links an environment that exists, keeps one
+    """differential copies the tree and links its environments
+    back with this helper. It links an environment that exists, keeps one
     already in the copy, and invents none."""
     from trinity_local.scratch import link_env_dirs
 
@@ -287,3 +290,53 @@ def test_link_env_dirs_links_what_the_copy_left_out(tmp_path):
     assert (work / ".venv").resolve() == (src / ".venv").resolve()
     assert not (work / "node_modules").is_symlink()
     assert not (work / "venv").exists()
+
+
+def test_verify_from_a_git_hook_leaves_the_users_index_alone(project, monkeypatch):
+    """A hook exports GIT_DIR and GIT_INDEX_FILE, and `git add -A` in the copy then wrote the USER'S index.
+    MUTATION: run git with the caller's environment."""
+    root = project[0] if isinstance(project, tuple) else project
+    index = root / ".git" / "index"
+    before = index.read_bytes()
+    monkeypatch.setenv("GIT_DIR", str(root / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    monkeypatch.setenv("GIT_WORK_TREE", str(root))
+    copy = ut.scratch_copy(root, root.parent / "copy")
+    assert index.read_bytes() == before and (copy / ".git" / "index").is_file()
+
+
+def test_without_git_the_copy_is_still_made(tmp_path, monkeypatch):
+    (tmp_path / "p").mkdir()
+    (tmp_path / "p" / "a.py").write_text("x = 1\n")
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert (ut.scratch_copy(tmp_path / "p", tmp_path / "copy") / "a.py").read_text() == "x = 1\n"
+
+
+def test_a_diff_without_git_headers_gets_its_own_reason(tmp_path):
+    got = differential.measure([("t", "true")], "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n", tmp_path)
+    assert not got["ran"] and "no `diff --git` headers" in got["reason"]
+
+
+@pytest.mark.parametrize("rc,out,said", [
+    (5, "no tests ran in 0.01s", "invalid"), (5, "assertion failed", "failed"), (127, "sh: x: not found", "invalid"),
+    (1, "1 failed", "failed"), (None, "", "timeout"), (0, "", "green")])
+def test_a_run_that_ran_nothing_is_not_a_failed_test(rc, out, said):
+    assert ut.classify(rc, out) == said
+
+
+def test_going_back_never_touches_a_folder_the_copy_was_pointed_at(tmp_path):
+    """A test in the copy may set core.worktree; `reset --hard` and `clean` then ran there.
+    MUTATION: drop the core.worktree Trinity gives and the other folder is emptied."""
+    from trinity_local.scratch import Copy
+    src, other = tmp_path / "src", tmp_path / "other"
+    for folder in (src, other):
+        folder.mkdir()
+    (src / "a.txt").write_text("a\n")
+    (other / "mine.txt").write_text("keep\n")
+    subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+    copy = Copy(src, tmp_path / "work")
+    subprocess.run(["git", "config", "core.worktree", str(other)], cwd=copy.work, check=True)
+    (copy.work / "a.txt").write_text("changed\n")
+    copy.restore()
+    assert (other / "mine.txt").read_text() == "keep\n" and [p.name for p in other.iterdir()] == ["mine.txt"]
+    assert (copy.work / "a.txt").read_text() == "a\n"

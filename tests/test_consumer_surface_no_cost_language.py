@@ -56,17 +56,6 @@ def _assert_clean(label: str, visible: str) -> None:
     )
 
 
-def test_launchpad_visible_copy_has_no_cost_framing():
-    """The launchpad must stay audience-neutral — no cost framing in the
-    visible copy. (The "promoted eval card" branch was removed 2026-07-14 with
-    the launchpad eval-score card; the cold-start render covers the full
-    remaining template.)"""
-    from trinity_local.launchpad_template import render_launchpad_html
-
-    empty = _strip_noise(render_launchpad_html(page_data={}))
-    _assert_clean("the launchpad (cold-start)", empty)
-
-
 def test_readme_and_landing_have_no_cost_framing():
     for rel in ("README.md", "docs/index.html"):
         text = (REPO / rel).read_text(encoding="utf-8")

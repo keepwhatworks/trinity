@@ -111,16 +111,6 @@ class TestTheRealRunner:
         assert "Gemini's view" in seen["chairman"]
 
 
-class TestHistory:
-    def test_a_banked_denial_council_is_excluded_from_routing(self):
-        from trinity_local.personal_routing import aggregate_routing_table
-        c = {"metadata": {"failed_members": []},
-             "routing_label": {"winner": "codex", "task_type": "comparison"},
-             "member_results": [{"provider": "antigravity", "output_text": DENIAL},
-                                {"provider": "codex", "output_text": "codex answer"}]}
-        assert aggregate_routing_table([c])["councils_skipped_degraded"] == 1
-
-
 TIMEOUT = "[agy] print timeout after 5m0s with turn in progress; returning partial output"
 
 
@@ -138,14 +128,3 @@ class TestAnEmptyAnswerIsNeverAnAnswer:
     def test_silence_with_no_stderr_is_a_failed_member(self, patch_trinity_home, monkeypatch):
         result, _ = _council(patch_trinity_home, monkeypatch, gemini=("   \n", ""))
         assert "antigravity" in result.outcome.metadata["failed_members"]
-
-
-def test_routing_excludes_any_recorded_answer_that_did_not_come_from_stdout():
-    from trinity_local.personal_routing import aggregate_routing_table
-    c = {"metadata": {"failed_members": []},
-         "routing_label": {"winner": "codex", "task_type": "comparison"},
-         "member_results": [{"provider": "antigravity", "output_text": TIMEOUT,
-                             "metadata": {"stdout": "", "stderr": TIMEOUT}},
-                            {"provider": "codex", "output_text": "codex answer",
-                             "metadata": {"stdout": "codex answer"}}]}
-    assert aggregate_routing_table([c])["councils_skipped_degraded"] == 1

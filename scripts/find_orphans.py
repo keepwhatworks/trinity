@@ -18,7 +18,7 @@ What this DOES NOT catch:
 
 Limitations / handled-explicitly:
 - Conditional imports inside functions (try/except) — walked via
-  ast.walk, so `from .backend_mlx import X` inside a function body
+  ast.walk, so `from .lens import X` inside a function body
   resolves to the same module name as a top-level import.
 - Re-exports through package __init__.py — relative imports inside
   __init__.py are resolved against the package's OWN name, not the

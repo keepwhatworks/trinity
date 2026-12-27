@@ -1,21 +1,8 @@
-"""Guard: one corrupt transcript must not kill the whole adapter's ingest.
+"""A damaged transcript gives up its bad line, not the file, and never raises.
 
-Found 2026-06-02 testing the ingest WRITE path (the green-gate Phase-1 finding —
-the bug class now lives in write/compute paths, not the launchpad cards). Each
-`iter_*_sessions` walks ALL of a provider's transcripts (~3,900 files on the
-founder's box). The parsers guarded `json.loads` (JSONDecodeError) but NOT the
-resulting TYPE, and the file opens didn't tolerate non-UTF8 — so a single corrupt
-transcript (a truncated/interrupted write leaving a bare-list JSON line, or
-invalid UTF-8 bytes) raised straight out of the iterator:
-
-    AttributeError: 'list' object has no attribute 'get'   # wrong-type line
-    UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff  # bad bytes
-
-…aborting the ENTIRE adapter's ingest and silently dropping every later file
-(guard_shape_not_just_parse class, this time in the parsers rather than the
-state-file readers). Fix: per-line `isinstance(entry, dict)` skip + `errors=
-"replace"` opens (recover a partially-corrupt file's good lines) + a `_safe_parse`
-wrapper in every `iter_*` (per-file isolation catch-all, logged not silent).
+A cut-off write leaves a JSON line of the wrong type or bytes that are not UTF-8. Either once raised straight out of
+the parser and stopped the whole pass, so every later file was skipped in silence. That a parser which does raise
+costs only its own file is tested in test_incremental_ingest.py.
 """
 from __future__ import annotations
 
@@ -24,8 +11,6 @@ import tempfile
 from pathlib import Path
 
 from trinity_local.ingest import (
-    _safe_parse,
-    iter_codex_sessions,
     parse_antigravity_session,
     parse_claude_code_session,
     parse_codex_session,
@@ -81,32 +66,6 @@ def test_parse_codex_partial_corruption_recovers_good_lines():
     )
     session = parse_codex_session(f)
     assert session is not None and len(session.messages) == 1
-
-
-def test_iter_codex_survives_corrupt_files_among_valid():
-    """The headline: one corrupt transcript must not abort the whole ingest —
-    the valid sessions still come through."""
-    root = _codex_root(); root.mkdir(parents=True)
-    (root / "rollout-valid.jsonl").write_text(_valid_codex_lines())
-    (root / "rollout-badtype.jsonl").write_text("[1, 2, 3]\n")
-    (root / "rollout-nonutf8.jsonl").write_bytes(b"\xff\xfe not utf-8 \x80\n")
-    sessions = list(iter_codex_sessions(root))  # must NOT raise
-    # the valid transcript with a real message survives
-    assert any(s.messages for s in sessions)
-
-
-def test_safe_parse_isolates_a_crashing_parser(capsys):
-    """The per-file catch-all: even a parser that raises on a file must be
-    isolated (None + a logged skip), so a future unanticipated crash can't abort
-    the ingest either."""
-    def boom(_path: Path):
-        raise RuntimeError("simulated parser explosion")
-
-    result = _safe_parse(boom, Path("/tmp/whatever.jsonl"))
-    assert result is None
-    err = capsys.readouterr().err
-    assert "skipped unparseable transcript" in err  # not silent
-    assert "RuntimeError" in err
 
 
 # ── the SAME resilience invariants for the OTHER parsers ──────────────────────

@@ -1,22 +1,16 @@
 """Dispatch ledger — stop Trinity's own dispatches from re-entering the corpus.
 
-Every prompt Trinity fires through a provider CLI (council members, chairman
-synthesis, eval targets, eval judges) lands in that CLI's transcript directory
-as a role=user turn — and the ingest pipeline, correctly trusting role=user,
-indexes it as the founder's authored voice. The generated-shape filters
-(#245/#248, generator-over-generated) can't catch the worst case: eval items
-ARE the founder's original prompts replayed verbatim, so the replica passes
-every voice filter and lands as a duplicate-content node under a new
-transcript_id (verified 2026-06-09: one 42-item eval run put 40 verbatim
-replicas of original prompts into the corpus — basin mass, recency, and
-vocabulary stats all inflate, and it compounds with every eval/council run).
+Every prompt Trinity fires through a provider CLI (council members, chairman, verify readers)
+lands in that CLI's transcript directory as a role=user turn, and the ingest pipeline, correctly
+trusting role=user, indexes it as the founder's authored voice. The generated-shape filters
+(#245/#248) can't catch the worst case: a task that repeats one of the founder's own prompts
+verbatim passes every voice filter and lands as a duplicate under a new transcript_id (one run
+in June 2026 put 40 such replicas into the corpus).
 
-The fix exploits what no filter heuristic has: Trinity KNOWS which prompts it
-dispatched. At dispatch time (providers.CLIProvider.run / CodexProvider.run —
-the chokepoint every council member, chairman, eval target, and eval judge
-call goes through) the prompt's normalized hash is appended here; at ingest
-time the role=user gate (`ingest._is_user_facing_prompt`, the #260 single
-barrier) drops turns whose hash matches a recent dispatch.
+Trinity knows which prompts it dispatched. At dispatch time (providers.CLIProvider.run /
+CodexProvider.run, which every call goes through) the prompt's normalized hash is appended here;
+at ingest time the role=user gate (`ingest._is_user_facing_prompt`) drops turns whose hash
+matches a recent dispatch.
 
 Privacy: the ledger stores ONLY sha1 hashes + timestamps — never prompt text.
 
@@ -73,28 +67,27 @@ def record_dispatched_prompt(text: str) -> bool:
 
 
 _CACHE_KEY: tuple[str, float, int] | None = None
-_CACHE_SET: frozenset[str] = frozenset()
+_CACHE: dict[str, float] = {}
 
 
-def dispatched_hash_set() -> frozenset[str]:
-    """The TTL-live dispatch hashes. (mtime, size)-keyed module cache — the
-    ingest gate consults this per user turn, so re-reading the file each call
-    would dominate the 1s incremental budget."""
-    global _CACHE_KEY, _CACHE_SET
+def _dispatched() -> dict[str, float]:
+    """Each dispatched hash and when it was last sent. (mtime, size)-keyed module cache: the
+    ingest gate asks once per user turn."""
+    global _CACHE_KEY, _CACHE
     path = ledger_path()
     try:
         stat = path.stat()
     except OSError:
-        return frozenset()
+        return {}
     key = (str(path), stat.st_mtime, stat.st_size)
     if key == _CACHE_KEY:
-        return _CACHE_SET
-    cutoff = time.time() - _LEDGER_TTL_DAYS * 86400
+        return _CACHE
     from datetime import datetime, timezone
 
-    live: set[str] = set()
+    sent: dict[str, float] = {}
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        # A byte that is no text costs its own line: an exception here made every transcript "unreadable".
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
@@ -112,12 +105,11 @@ def dispatched_hash_set() -> frozenset[str]:
                     when = when.replace(tzinfo=timezone.utc)
             except ValueError:
                 continue
-            if when.timestamp() >= cutoff:
-                live.add(h)
+            sent[h] = max(sent.get(h, 0.0), when.timestamp())
     except OSError:
-        return frozenset()
-    _CACHE_KEY, _CACHE_SET = key, frozenset(live)
-    return _CACHE_SET
+        return {}
+    _CACHE_KEY, _CACHE = key, sent
+    return _CACHE
 
 
 def is_trinity_dispatched(text: str) -> bool:
@@ -126,7 +118,6 @@ def is_trinity_dispatched(text: str) -> bool:
     Trinity's own dispatch echoing back, not the founder typing."""
     if not text or len(text.strip()) < _MIN_RECORD_CHARS:
         return False
-    hashes = dispatched_hash_set()
-    if not hashes:
-        return False
-    return _norm_hash(text) in hashes
+    sent = _dispatched()
+    # The window is counted from now, not from when the file was read: an MCP server runs for weeks.
+    return bool(sent) and sent.get(_norm_hash(text), 0.0) >= time.time() - _LEDGER_TTL_DAYS * 86400

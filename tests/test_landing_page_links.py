@@ -167,8 +167,7 @@ def test_landing_install_command_points_at_a_real_script():
 # product is sold on data sovereignty. A public site that pulls a webfont from
 # fonts.gstatic.com, or a script from a CDN, quietly contradicts that promise on
 # the very page making it — and the dead-link guard won't catch it (an external
-# font <link> isn't a "dead" link). This is the docs/ analog of the app's
-# tests/test_no_cdn_in_rendered_html.py. Verified clean in a real browser
+# font <link> isn't a "dead" link). Verified clean in a real browser
 # 2026-06-02 (Performance API: offOrigin requests = NONE on both templates).
 
 # Asset-LOADING references only — the browser fetches these at render time.

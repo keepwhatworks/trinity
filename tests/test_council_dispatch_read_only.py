@@ -50,8 +50,9 @@ def _dispatches(patch_trinity_home, monkeypatch, *, primary, codex_grant):
 
     seen: list[tuple[str, list[str]]] = []
 
-    def _fake_run_command(self, command, cwd, *, timeout=None):
-        seen.append((self.config.name, list(command)))
+    def _fake_run_command(self, command, cwd, *, timeout=None, prompt=""):
+        command = [*command, prompt]
+        seen.append((self.config.name, command))
         if any("synthesizer" in str(a).lower() for a in command):
             return ProviderResult(provider=self.config.name, stdout=CHAIRMAN,
                                   stderr="", returncode=0)
@@ -135,7 +136,7 @@ def test_a_claude_config_cannot_grant_back_a_write(monkeypatch, grant):
 
     captured = {}
 
-    def _fake(self, command, cwd, *, timeout=None):
+    def _fake(self, command, cwd, *, timeout=None, prompt=""):
         captured["argv"] = list(command)
         return ProviderResult(provider="claude", stdout="ok", stderr="", returncode=0)
 
@@ -147,6 +148,106 @@ def test_a_claude_config_cannot_grant_back_a_write(monkeypatch, grant):
     argv = captured["argv"]
     _assert_claude_reads_only(argv)
     assert argv[-2:] == ["--model", "claude-opus-5-5"], "unrelated config args must survive"
+
+
+@pytest.mark.parametrize("name,command,reads_only", [
+    ("claude-work", ["/opt/homebrew/bin/claude", "-p"], _assert_claude_reads_only),
+    ("second", ["env", "CLAUDE_CONFIG_DIR=/x", "claude", "-p"], _assert_claude_reads_only),
+    ("gemini-2", ["agy", "-p"], lambda argv: argv.index("--sandbox")),
+    ("gemini-3", ["env", "HOME=/tmp/claude", "agy", "-p"], lambda argv: argv.index("--sandbox")),
+    ("gemini-4", ["env", "-C", "/work/claude", "agy", "-p"], lambda argv: argv.index("--sandbox")),
+    ("gemini-5", ["env", "-C", "/work/claude", "--", "agy", "-p"], lambda argv: argv.index("--sandbox")),
+    ("claude-3", ["direnv", "exec", "/work/agy", "CLAUDE.EXE", "-p", "--add-dir", "/x/agy"], _assert_claude_reads_only),
+    ("claude-5", ["npx", "-y", "@anthropic-ai/claude-code@2.1.304", "-p"], _assert_claude_reads_only),
+    ("claude-6", ["claude", "--dangerously-skip-permissions", "-p"], _assert_claude_reads_only),
+])
+def test_a_cli_under_another_name_reads_only_too(monkeypatch, name, command, reads_only):
+    """The limits went by the provider's name, so a second Claude under its own name could write to the
+    user's repository (release sweep, 2026-12-26)."""
+    from trinity_local.config import ProviderConfig
+    from trinity_local.providers import CLIProvider
+
+    captured = {}
+    monkeypatch.setattr(BaseProvider, "_run_command", lambda self, command, cwd, **k: captured.update(argv=list(command)))
+    CLIProvider(ProviderConfig(name=name, type="cli", enabled=True, label=name, command=command,
+                               args=["--permission-mode", "bypassPermissions"] if "agy" not in command else [],
+                               task_types=set())).run("review src/app.py", Path("."))
+    reads_only(captured["argv"])
+
+
+def _argv(monkeypatch, name, command, args, clean):
+    from trinity_local.config import ProviderConfig
+    from trinity_local.providers import CLIProvider
+
+    seen = []
+    monkeypatch.setattr(BaseProvider, "_run_command", lambda self, command, cwd, **k: seen.append(list(command)))
+    provider = CLIProvider(ProviderConfig(name=name, type="cli", enabled=True, label=name, command=command, args=args, task_types=set()))
+    provider.clean_completion = clean
+    provider.run("review src/app.py", Path("."))
+    return seen[0]
+
+
+@pytest.mark.parametrize("clean", [False, True], ids=["council", "verify"])
+@pytest.mark.parametrize("name", ["codex", "codex-2"])
+def test_a_codex_set_up_as_a_plain_cli_is_contained_like_any_other(monkeypatch, name, clean):
+    """It kept the user's own rules and features, and as a verify reader the short spellings of a write grant."""
+    from trinity_local.providers import codex_containment_args
+    argv = _argv(monkeypatch, name, ["codex", "exec"], ["-s", "danger-full-access", "--full-auto", "--profile", "yolo"], clean)
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--sandbox"] == ["read-only"]
+    assert not {"-s", "danger-full-access", "--full-auto", "--profile", "yolo"} & set(argv), argv
+    assert " ".join(codex_containment_args(tool_free=clean)) in " ".join(argv)
+
+
+@pytest.mark.parametrize("clean", [False, True], ids=["council", "verify"])
+@pytest.mark.parametrize("before,after", [
+    ([], ["--yolo"]), ([], ["--dangerously-bypass-approvals-and-sandbox"]), ([], ["-s", "danger-full-access"]),
+    (["--add-dir", "/x"], []), ([], ["--profile", "own"]), (["-c", 'sandbox_mode="danger-full-access"'], []),
+])
+def test_a_grant_written_into_the_codex_command_is_taken_out_too(monkeypatch, before, after, clean):
+    argv = _argv(monkeypatch, "codex", ["env", "-C", "/work", "codex", *before, "exec", *after], [], clean)
+    assert argv[:5] == ["env", "-C", "/work", "codex", "exec"], argv
+    assert not set(before + after) - {"-c"} & set(argv), argv
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--sandbox"] == ["read-only"]
+
+
+@pytest.mark.parametrize("clean", [False, True], ids=["council", "verify"])
+@pytest.mark.parametrize("name", ["antigravity", "gemini-2"])
+@pytest.mark.parametrize("grant", ["--dangerously-skip-permissions", "-dangerously-skip-permissions", "--dangerously-skip-permissions=true", "--sandbox=false"])
+def test_a_gemini_config_cannot_grant_itself_anything(monkeypatch, name, grant, clean):
+    """Only verify took the grant out, and only for a provider called antigravity; a council member kept it."""
+    for command, args in ((["agy", "-p"], [grant]), (["agy", grant, "-p"], [])):
+        argv = _argv(monkeypatch, name, command, args, clean)
+        assert grant not in argv and argv.count("--sandbox") == 1, argv
+        assert argv.index("--sandbox") < argv.index("-p") == argv.index("review src/app.py") - 1
+
+
+@pytest.mark.parametrize("name,kind,command,flags", [
+    ("codex", "cli", ["agy", "-p"], ["--sandbox", "-p"]),                 # what runs decides, not what it is called
+    ("second", "codex", ["my-codex", "exec"], ["--sandbox", "read-only"]),
+    ("claude", "cli", ["my-claude.sh", "-p"], ["--permission-mode", "plan"]),
+])
+def test_what_runs_decides_how_it_is_held(monkeypatch, name, kind, command, flags):
+    from trinity_local.config import ProviderConfig
+    from trinity_local.providers import CLIProvider, make_provider
+    config = ProviderConfig(name=name, type=kind, enabled=True, label=name, command=command, args=[], task_types=set())
+    seen = []
+    monkeypatch.setattr(BaseProvider, "_run_command", lambda self, argv, cwd, **k: seen.append(argv))
+    for make in (make_provider, CLIProvider):       # a council's way in, and verify's
+        make(config).run("hello", Path("."))
+        assert " ".join(flags) in " ".join(seen[-1]), seen[-1]
+
+
+def test_status_names_a_program_that_runs_without_read_only_flags(monkeypatch):
+    import dataclasses
+
+    import trinity_local.config as C
+    from trinity_local.health_checks import _check_config
+    cfg = C.load_config(required=False)
+    assert "no read-only flags" not in _check_config().detail
+    own = dataclasses.replace(cfg.providers["claude"], name="mine", command=["my-model", "-p"], enabled=True)
+    monkeypatch.setattr(C, "load_config", lambda **k: dataclasses.replace(cfg, providers={**cfg.providers, "mine": own}))
+    said = _check_config()
+    assert said.ok and "no read-only flags for mine:" in said.detail
 
 
 @pytest.mark.parametrize("grant", WRITE_GRANTS, ids=lambda g: " ".join(g))

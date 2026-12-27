@@ -7,8 +7,6 @@ role gate keeps every assistant/tool token out of the user's PromptNode corpus
 """
 from __future__ import annotations
 
-from trinity_local.personal_routing import aggregate_routing_table
-
 
 def _council(task_type, chairman, scores=None):
     # Provider scores are required for the task_type to register in the table
@@ -24,30 +22,6 @@ def _council(task_type, chairman, scores=None):
         "routing_label": {"task_type": task_type, "provider_scores": scores},
         "chairman_winner": chairman,
     }
-
-
-class TestChairmanPickDrivesRouting:
-    def test_chairman_pick_counts_as_one_win(self):
-        table = aggregate_routing_table([_council("code", chairman="codex")])
-        wins = table["wins_per_task_type"]["code"]
-        assert wins.get("codex") == 1
-
-    def test_best_per_task_type_is_most_chairman_wins(self):
-        councils = [
-            _council("code", chairman="codex"),
-            _council("code", chairman="codex"),
-            _council("code", chairman="claude"),
-        ]
-        table = aggregate_routing_table(councils)
-        assert table["best_per_task_type"]["code"] == "codex"
-        wins = table["wins_per_task_type"]["code"]
-        assert wins["codex"] == 2 and wins["claude"] == 1
-
-    def test_chairman_pick_used_for_every_council(self):
-        councils = [_council("code", chairman="codex") for _ in range(3)]
-        table = aggregate_routing_table(councils)
-        assert table["best_per_task_type"]["code"] == "codex"
-        assert table["wins_per_task_type"]["code"]["codex"] == 3
 
 
 class TestAssistantTokensNeverIngested:

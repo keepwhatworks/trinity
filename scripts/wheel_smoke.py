@@ -36,8 +36,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 
 # Fixes that are local, quick and harmless in an isolated home: run them for real.
-RUNNABLE_FIXES = {"lens-health", "telemetry-disable", "telemetry-show", "install-extension",
-                  "lens-prompt", "eval-prompt", "status", "install"}
+RUNNABLE_FIXES = {"telemetry-disable", "telemetry-show", "status", "install"}
 
 # The crash sweep (the escape analysis's Control, folded in by its KILL verdict, amd_0421): every
 # verb with no arguments and every MCP tool, resource and prompt with default arguments. Its input
@@ -45,11 +44,9 @@ RUNNABLE_FIXES = {"lens-health", "telemetry-disable", "telemetry-show", "install
 # refused (amd_0425). Oracles: no traceback, no hang, a valid JSON-RPC reply that passes the
 # output schema, and no write outside TRINITY_HOME by a verb whose job is not to write one.
 SWEEP_TIMEOUT = 45
-LONG_RUNNING = {"serve"}                         # a server: running until stopped is its job
-WRITES_BY_DESIGN = {"install", "install-mcp", "install-extension", "install-launcher",
-                    "install-reflex", "install-skill", "install-agent", "export", "uninstall"}
+WRITES_BY_DESIGN = {"install", "install-mcp", "install-reflex", "export", "uninstall"}
 # Without a network sandbox these could download or reinstall; they are skipped and listed.
-NEEDS_NETWORK_SANDBOX = {"update", "download-embedder", "lens-setup"}
+NEEDS_NETWORK_SANDBOX = {"update"}
 SANDBOX_EXEC = shutil.which("sandbox-exec")
 NO_NETWORK = '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'
 
@@ -132,12 +129,12 @@ class Smoke:
         self.check(f"parses: {command}", ok, "" if ok else (r.stderr or r.stdout)[-300:])
 
     def packaged_data(self) -> None:
-        """Files the installed code reads must be in the wheel: a path into the repo (docs/,
-        data/, browser-extension/) resolves to nothing on an install."""
-        code = ("from trinity_local.commands import extension_repair as e\n"
-                "from trinity_local import global_benchmarks as g\n"
-                "assert e._PAGE_HOOK_PATH.is_file(), e._PAGE_HOOK_PATH\n"
-                "assert g._reference_evals_path().is_file(), g._reference_evals_path()\n")
+        """Files the installed code reads must be in the wheel: a path into the repo resolves
+        to nothing on an install."""
+        code = ("import trinity_local\nfrom pathlib import Path\n"
+                "data = Path(trinity_local.__file__).parent / 'data'\n"
+                "missing = [p for p in ('config.example.json', 'skills') if not (data / p).exists()]\n"
+                "assert not missing, missing\n")
         r, ok = self.run([str(self.venv / "bin" / "python"), "-c", code])
         self.check("the data files installed code reads are in the wheel", ok,
                    "" if ok else (r.stderr or r.stdout)[-300:])
@@ -161,7 +158,7 @@ class Smoke:
     def crash_sweep(self) -> None:
         skipped = []
         for verb in self._verbs():
-            if verb in LONG_RUNNING or (verb in NEEDS_NETWORK_SANDBOX and not SANDBOX_EXEC):
+            if verb in NEEDS_NETWORK_SANDBOX and not SANDBOX_EXEC:
                 skipped.append(verb)
                 continue
             argv = [str(self.venv / "bin" / "trinity-local"), verb]
@@ -182,7 +179,7 @@ class Smoke:
                     ok, detail = False, f"wrote, changed or removed outside TRINITY_HOME: {stray[:3]}"
             self.check(f"sweep: `{verb}` with no arguments", ok, detail)
         if skipped:
-            print(f"sweep skipped (no network sandbox or a server): {', '.join(skipped)}", file=sys.stderr)
+            print(f"sweep skipped (no network sandbox): {', '.join(skipped)}", file=sys.stderr)
 
     def mcp(self) -> None:
         argv = [str(self.venv / "bin" / "trinity-local"), "--mcp"]
@@ -265,12 +262,10 @@ class Smoke:
         self.cli("telemetry-show --wire says OFF", ["telemetry-show", "--wire"],
                  must_contain="Sharing is currently: OFF")
         self.cli("--help", ["--help"])
-        for verb in ("lens", "plan", "verify", "trust", "status", "install", "download-embedder",
-                     "uninstall", "lens-setup"):
+        for verb in ("lens", "plan", "verify", "trust", "status", "install", "uninstall"):
             self.cli(f"{verb} --help", [verb, "--help"])
         self.cli("install --check", ["install", "--check"])
-        self.cli("lens-prompt prints the prompt", ["lens-prompt"], must_contain="## ")
-        self.cli("eval-prompt prints the prompt", ["eval-prompt"], must_contain="## ")
+        self.cli("lens with no history says so", ["lens"], expect=1, must_contain='"ok": false')
         self.cli("plan without a question says how", ["plan"], expect=2,
                  must_contain='trinity-local plan "')
         self.cli("uninstall dry run", ["uninstall"])

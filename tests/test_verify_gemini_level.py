@@ -6,11 +6,11 @@ its level in the SKU suffix, so these tests read the model off the argv verify a
 """
 from __future__ import annotations
 
-import subprocess
 from types import SimpleNamespace
 
 import pytest
 
+from trinity_local import children
 from trinity_local import providers as P
 from trinity_local import verify as V
 from trinity_local.config import ProviderConfig
@@ -37,7 +37,7 @@ def _dispatched(name, monkeypatch, tmp_path, config=CONFIG):
             returncode, stdout, stderr = 0, '{"votes": {}}', ""
         return R()
 
-    monkeypatch.setattr(subprocess, "run", spy)
+    monkeypatch.setattr(children, "run", spy)
     monkeypatch.setattr(P, "which_on_runtime_path", lambda b: f"/usr/local/bin/{b}")
     _result, pconf = V._dispatch(name, "PROMPT", tmp_path, config)
     argv = seen["argv"]

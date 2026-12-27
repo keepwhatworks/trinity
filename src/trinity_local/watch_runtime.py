@@ -1,27 +1,8 @@
-"""Transcript-source utilities.
-
-The watcher loop (`watch_once` / `watch_loop`) and its task-recommendation
-machinery were retired 2026-05-17 — the MCP `ask` tool now fires
-`incremental_ingest.ingest_recent()` on every call with a 1s deadline,
-so cursor-based ingestion is automatic and passive on the live product
-path. The watcher CLI surfaces (`watch-once`, `watch-loop`) were the
-v1.0 explicit-mode path; in v1.7+ they're redundant with MCP-triggered
-ingest.
-
-This module is preserved as the source-path resolver shared by
-`incremental_ingest.ingest_recent()` and `cold_start.kick_cold_start_scan()`
-— both walk transcripts under per-provider roots and need a single
-source of truth for "where is provider X's history on disk".
-
-Public utilities:
-- `_source_root(source)` → per-provider transcript directory
-- `_iter_recent_paths(source, since_mtime)` → walk fresh files only
-- `_parse_source_path(source, path)` → adapter dispatch by source name
-"""
+"""Where each app keeps its transcripts, and which parser reads them. incremental_ingest.py walks them."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterator
 
 from .ingest import (
     parse_claude_code_session,
@@ -29,6 +10,7 @@ from .ingest import (
     parse_cowork_session,
     parse_gemini_cli_session,
 )
+from .utils import codex_home
 
 
 def _source_root(source: str) -> Path:
@@ -36,7 +18,7 @@ def _source_root(source: str) -> Path:
     if source == "claude":
         return home / ".claude" / "projects"
     if source == "codex":
-        return home / ".codex" / "sessions"
+        return codex_home() / "sessions"
     if source == "gemini":
         return home / ".gemini" / "tmp"
     if source == "antigravity":
@@ -46,55 +28,68 @@ def _source_root(source: str) -> Path:
     if source == "cowork":
         return home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
     if source == "browser_claude":
-        # v1.6: capture_host writes here when the user sends a message on
-        # claude.ai with the Trinity browser extension installed. The
-        # directory may not exist on installs without the extension —
-        # _iter_recent_paths bails cleanly in that case.
+        # Web chats the old browser extension saved. The directory exists only where it ran.
         from .state_paths import conversations_provider_dir
         return conversations_provider_dir("claude")
     if source == "browser_chatgpt":
         from .state_paths import conversations_provider_dir
         return conversations_provider_dir("chatgpt")
     if source == "browser_gemini":
-        # v1.8 (task #135): captures from gemini.google.com via the
-        # browser extension's adapters/gemini.js. Same lifecycle as
-        # browser_claude / browser_chatgpt — capture_host writes to
-        # conversations/gemini/<conv_id>.stream.json; we read on the
-        # MCP-ingest hot path.
         from .state_paths import conversations_provider_dir
         return conversations_provider_dir("gemini")
     raise ValueError(f"Unknown source: {source}")
 
 
 def _is_conversation_capture(path: Path) -> bool:
-    """Is this browser-capture file a CONVERSATION (vs. provider metadata)?
-
-    ``capture_host.iter_capture_files`` is the documented single source of truth
-    for that question and skips two shapes the extension also writes into
-    ``conversations/<provider>/``:
-
-      * ``_``-prefixed sentinels (``_sidebar.json``) — the recent-conversations
-        snapshot the sync diff reads, written by a ``sidebar_list`` capture;
-      * ``stream-<urlhash>.json`` — raw-fallback orphans with no conv_id,
-        written when no adapter exists for the domain.
-
-    The ingest walker did NOT apply that filter, so it handed a known
-    non-conversation to a conversation parser and booked the inevitable None as
-    a PARSE FAILURE. Measured 2026-07-31 on the live corpus: exactly one
-    ``_sidebar.json`` per provider, so browser_claude / browser_chatgpt /
-    browser_gemini each reported a permanent, unclearable ``skipped_parse`` of
-    1 — the same "reads as breakage, isn't" defect the empty/parse split fixes,
-    on the same counter. (No ``stream-`` orphan exists on that corpus; it is
-    filtered here because ``capture_host`` writes the shape, not because one
-    was observed.)
+    """A saved web chat, not one of the two other files the old browser extension wrote beside them:
+    `_sidebar.json` (its list of recent chats) and `stream-<hash>.json` (a capture with no chat id). A
+    conversation parser given either would book a parse failure that nothing could ever clear.
     """
     return not (path.name.startswith("_") or path.name.startswith("stream-"))
 
 
-def _iter_recent_paths(source: str, since_mtime: float) -> Iterator[Path]:
+def files_of(source: str, path: Path) -> list[Path]:
+    """The files one transcript is made of. Cowork appends the prompts to a second file and leaves the one that
+    names it as it was, so its changes were never seen."""
+    if source != "cowork":
+        return [path]
+    def there(p: Path) -> bool:
+        try:
+            return bool(p.stat())
+        except (FileNotFoundError, NotADirectoryError):
+            return False            # any other error goes up: what is closed to us is not absent (Path.exists says so from 3.14 on)
+    return [path, *filter(there, (path.with_suffix("") / n for n in ("audit.jsonl", "audit1.jsonl")))]
+
+
+def recent_files(source: str, since_mtime: float, also: Iterable[str] = ()) -> list[tuple[float, int, Path]]:
+    """(changed at, size, path) of what changed since then and of the files named in `also`, oldest first. The times
+    are taken here, once: a file that changes while the ones before it are read must not move the cursor past them."""
+    recent = []
+    for path in {*_transcripts(source), *map(Path, also)}:
+        try:
+            stats = [p.stat() for p in files_of(source, path)]
+        except FileNotFoundError:
+            continue
+        except OSError:         # there, and closed to us for now: listed, so that it is tried again
+            recent.append((0.0, 0, path))
+            continue
+        mtime = max(s.st_mtime for s in stats)
+        # Inclusive boundary (>=, not >). Batch-written files (a Takeout
+        # import, a sync that touches many files in one second) share an
+        # mtime. If a deadline-bounded ingest commits the cursor at that
+        # mtime mid-batch, a strict `>` on the next run would skip every
+        # remaining sibling at that exact mtime — permanent silent loss.
+        # `>=` re-includes the boundary, and ingest_recent knows which files
+        # at that mtime it has read.
+        if mtime >= since_mtime or str(path) in also:
+            recent.append((mtime, sum(s.st_size for s in stats), path))
+    return sorted(recent)
+
+
+def _transcripts(source: str) -> Iterable[Path]:
     root = _source_root(source)
     if not root.exists():
-        return
+        return ()
     if source == "claude":
         paths = root.rglob("*.jsonl")
     elif source == "codex":
@@ -119,24 +114,7 @@ def _iter_recent_paths(source: str, since_mtime: float) -> Iterator[Path]:
         paths = (p for p in root.glob("*.json") if _is_conversation_capture(p))
     else:
         paths = root.rglob("local_*.json")
-    recent = []
-    for path in paths:
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        # Inclusive boundary (>=, not >). Batch-written files (a Takeout
-        # import, a sync that touches many files in one second) share an
-        # mtime. If a deadline-bounded ingest commits the cursor at that
-        # mtime mid-batch, a strict `>` on the next run would skip every
-        # remaining sibling at that exact mtime — permanent silent loss.
-        # `>=` re-includes the boundary; the id-dedup in ingest_recent
-        # (existing_ids) skips turns already written, so re-scan is free of
-        # double-writes and the batch eventually drains.
-        if mtime >= since_mtime:
-            recent.append((mtime, path))
-    for _, path in sorted(recent):
-        yield path
+    return paths
 
 
 def _parse_source_path(source: str, path: Path):

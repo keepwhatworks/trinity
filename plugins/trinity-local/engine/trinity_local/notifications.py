@@ -1,15 +1,5 @@
-"""Cross-platform `open <path>` helper.
-
-Used by commands/portal.py, commands/council.py, and
-commands/me_card.py to launch the OS default handler (browser, Preview,
-etc.) for a generated artifact. macOS uses `open`, Linux uses `xdg-open`,
-Windows uses `cmd /c start`, with a `webbrowser.open(file://...)` fallback.
-
-Filename retained for back-compat with existing imports; the system-
-notification feature it formerly housed (`notify`, `notifications_enabled`,
-notifications-enable/disable CLI) was retired pre-launch — the launchpad's
-own progress indicators replace it.
-"""
+"""Open a file with the system's default program: `open` on macOS, `xdg-open` on Linux, and the web browser if those
+fail or there is neither (on Windows it asks the system itself, with no command line to quote for)."""
 from __future__ import annotations
 
 import platform
@@ -19,23 +9,18 @@ import webbrowser
 from pathlib import Path
 
 
+_OPENERS = {"darwin": "open", "linux": "xdg-open"}
+
+
 def open_path(path: str | Path) -> bool:
+    """True when the system took the file: an opener that failed, or hung, opened nothing."""
     target = Path(path).expanduser().resolve()
     try:
-        if platform.system().lower() == "darwin" and shutil.which("open"):
-            subprocess.run(["open", str(target)], capture_output=True, text=True, check=False)
-            return True
-        if platform.system().lower() == "windows" and shutil.which("cmd"):
-            subprocess.run(
-                ["cmd", "/c", "start", "", str(target)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return True
-        if platform.system().lower() == "linux" and shutil.which("xdg-open"):
-            subprocess.run(["xdg-open", str(target)], capture_output=True, text=True, check=False)
-            return True
+        opener = _OPENERS.get(platform.system().lower())
+        if opener and shutil.which(opener):
+            done = subprocess.run([opener, str(target)], capture_output=True, text=True, check=False, timeout=15)
+            if done.returncode == 0:
+                return True
         return webbrowser.open(target.as_uri())
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False

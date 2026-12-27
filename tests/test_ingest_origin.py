@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from trinity_local.ingest import iter_prompt_turns, parse_claude_code_session, parse_codex_session
-from trinity_local.memory.schemas import PromptNode
 
 
 def _claude(path: Path, entrypoint: str | None) -> Path:
@@ -64,12 +63,3 @@ def test_codex_origin(tmp_path, originator, expected):
     assert rec is not None and rec.origin == expected
     turns = list(iter_prompt_turns(rec))
     assert turns and all(t.origin == expected for t in turns)
-
-
-def test_prompt_node_round_trips_origin_and_loads_legacy_rows():
-    n = PromptNode(id="p1", transcript_id="t", provider="claude", source_path="/x", turn_index=0,
-                   text="hi", embedding=[], created_at="2026-10-07T00:00:00+00:00", origin="headless")
-    assert PromptNode.from_dict(n.to_dict()).origin == "headless"
-    legacy = n.to_dict()
-    legacy.pop("origin")
-    assert PromptNode.from_dict(legacy).origin is None

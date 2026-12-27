@@ -54,12 +54,11 @@ def test_defusing_is_idempotent_and_notes_once():
 def _capture(monkeypatch):
     seen: list[list[str]] = []
 
-    def fake(self, command, cwd, *, timeout=None):
-        seen.append(list(command))
+    def fake(self, command, cwd, *, timeout=None, prompt=""):
+        seen.append([*command, prompt])
         return ProviderResult(provider=self.config.name, stdout="ok", stderr="", returncode=0)
 
     monkeypatch.setattr(BaseProvider, "_run_command", fake)
-    monkeypatch.setattr(P.CLIProvider, "_try_sampling", lambda self, prompt: None)
     return seen
 
 
@@ -74,16 +73,6 @@ def test_a_claude_dispatch_never_carries_a_live_mention(patch_trinity_home, monk
     (argv,) = seen
     assert not any("@" + "~/" in a for a in argv), argv
     assert any(f"@{ZWSP}~/.no-such-trinity-canary/auth.json" in a for a in argv), argv
-
-
-def test_the_sampling_path_gets_the_defused_text_too(patch_trinity_home, monkeypatch, tmp_path):
-    from trinity_local.config import load_config
-
-    got: list[str] = []
-    monkeypatch.setattr(P.CLIProvider, "_try_sampling", lambda self, prompt: got.append(prompt) or
-                        ProviderResult(provider="claude", stdout="ok", stderr="", returncode=0))
-    P.CLIProvider(load_config().providers["claude"]).run("see @/no-such-trinity-canary/a", tmp_path)
-    assert got == [without_file_mentions("see @/no-such-trinity-canary/a")]
 
 
 def test_the_ingest_guard_records_the_spelling_the_transcript_holds(patch_trinity_home, monkeypatch, tmp_path):

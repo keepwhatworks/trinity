@@ -28,8 +28,7 @@ class TestStatusCommand:
             mock_state_dir = tmp_path / "test"
             mock_state_dir.mkdir()
 
-            with patch("trinity_local.commands.status.tasks_dir") as mock_tasks:
-                mock_tasks.return_value = mock_state_dir
+            with contextlib.nullcontext():
                 with patch(
                     "trinity_local.commands.status.check_all_adapters"
                 ) as mock_adapters:
@@ -67,8 +66,7 @@ class TestStatusCommand:
             mock_state_dir = tmp_path / "test"
             mock_state_dir.mkdir()
 
-            with patch("trinity_local.commands.status.tasks_dir") as mock_tasks:
-                mock_tasks.return_value = mock_state_dir
+            with contextlib.nullcontext():
                 with patch(
                     "trinity_local.commands.status.check_all_adapters"
                 ) as mock_adapters:
@@ -95,331 +93,15 @@ class TestStatusCommand:
                         assert "Drift:" not in captured.out
 
 
-class TestActionableSignals:
-    """Status surfaces action-takeable signals from the launchpad
-    feature set (#140 lens edits, #141 conflicts, #150 capture-drift)
-    so CLI-only users see them without opening the launchpad. Section
-    silently hidden when all signal counts are zero."""
-
-    def test_signals_section_hidden_when_all_zero(self, tmp_path, monkeypatch, capsys):
-        """Steady-green install: no signals section at all. Keeps the
-        common case terse."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-
-        # Stub the three signal sources to all-zero responses
-        from trinity_local.me import lens_edits as le_mod
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(le_mod, "pending_lens_edits_count", lambda: 0)
-        monkeypatch.setattr(repair_mod, "detect_failure_patterns", lambda diag: [])
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        assert "Signals:" not in out, (
-            "Signals section must be silent when all signal counts are zero"
-        )
-
-    def test_lens_edits_pending_surfaces_signal(self, tmp_path, monkeypatch, capsys):
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.me import lens_edits as le_mod
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(le_mod, "pending_lens_edits_count", lambda: 3)
-        monkeypatch.setattr(repair_mod, "detect_failure_patterns", lambda diag: [])
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        assert "Signals:" in out
-        assert "lens.md edits" in out
-        assert "3 pending" in out
-        assert "trinity-local lens" in out
-
-    def test_code_patch_pattern_surfaces_with_auto_repair_hint(self, tmp_path, monkeypatch, capsys):
-        """The #150 code-patch pattern points at the auto-repair flow.
-        User-action patterns get a separate signal line — they need
-        manual cookie refresh, not a council dispatch."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.me import lens_edits as le_mod
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(le_mod, "pending_lens_edits_count", lambda: 0)
-        monkeypatch.setattr(repair_mod, "detect_failure_patterns", lambda diag: [
-            {"fix_kind": "code-patch", "provider": "gemini", "pattern": "provider-extended-silence"},
-            {"fix_kind": "user-action", "provider": "claude", "pattern": "stale-auth-cookie"},
-        ])
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        assert "capture drift" in out
-        assert "1 code-patch" in out
-        assert "extension repair --auto" in out
-        assert "auth-cookie stale" in out
-        assert "refresh login" in out
-
-    def test_browser_captures_section_silent_on_cold_install(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        """No conversations/ directories exist (cold install) →
-        Captures section silent. Keeps a clean fresh install from
-        rendering an empty/zero-noise block."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.commands import extension_repair as repair_mod
-
-        # Stub the diagnose() result with no providers existing
-        monkeypatch.setattr(
-            repair_mod, "diagnose",
-            lambda: {"providers": {
-                "claude":  {"exists": False, "captures": 0, "hours_since_last": None},
-                "chatgpt": {"exists": False, "captures": 0, "hours_since_last": None},
-                "gemini":  {"exists": False, "captures": 0, "hours_since_last": None},
-            }},
-        )
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        assert "Captures:" not in out, (
-            "Captures section must stay silent when no extension data exists"
-        )
-
-    def test_browser_captures_section_renders_with_per_provider_rows(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        """When the extension is active, status shows per-provider
-        counts + hours-since-last with the same shape as the launchpad
-        browser-capture card."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(
-            repair_mod, "diagnose",
-            lambda: {"providers": {
-                "claude":  {"exists": True, "captures": 50, "hours_since_last": 1.5,
-                            "last_capture": "2026-05-24T00:00:00"},
-                "chatgpt": {"exists": True, "captures": 12, "hours_since_last": 8.0,
-                            "last_capture": "2026-05-23T18:00:00"},
-                "gemini":  {"exists": True, "captures": 200, "hours_since_last": 0.2,
-                            "last_capture": "2026-05-24T01:50:00"},
-            }},
-        )
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        assert "Captures:" in out
-        # Total across the 3 providers
-        assert "262" in out
-        # Per-provider rows present
-        for slug in ("claude", "chatgpt", "gemini"):
-            assert slug in out
-        # Last-capture time surfaced
-        assert "1.5h ago" in out
-        assert "0.2h ago" in out
-
-    def test_browser_captures_directory_exists_but_empty(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        """If a provider's directory exists but has zero files (extension
-        installed, never captured anything yet for that provider),
-        surface the "installed but no captures yet" hint so the user
-        knows to check for capture failures."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(
-            repair_mod, "diagnose",
-            lambda: {"providers": {
-                "claude":  {"exists": True, "captures": 5, "hours_since_last": 1.0},
-                "chatgpt": {"exists": True, "captures": 0, "hours_since_last": None},
-                "gemini":  {"exists": False, "captures": 0, "hours_since_last": None},
-            }},
-        )
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        # chatgpt → installed but no captures yet
-        assert "extension installed but no captures yet" in out
-        # gemini → never captured (directory missing)
-        assert "not yet captured" in out
-
-    def test_captures_show_missing_from_sidebar_when_unsynced(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        """When a provider has captures but the sidebar shows more
-        threads than the on-disk count (real production signal we
-        observed: chatgpt 37 files, sidebar 38, 1 missing), the
-        Captures: line must show the missing count so the user knows
-        to run auto-sync. Same data source as the in-provider sync pill."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.commands import extension_repair as repair_mod
-        from trinity_local import capture_host as capture_mod
-
-        monkeypatch.setattr(
-            repair_mod, "diagnose",
-            lambda: {"providers": {
-                "claude":  {"exists": True, "captures": 30, "hours_since_last": 1.0},
-                "chatgpt": {"exists": True, "captures": 37, "hours_since_last": 2.5},
-                "gemini":  {"exists": True, "captures": 100, "hours_since_last": 0.5},
-            }},
-        )
-
-        def fake_sync(payload):
-            slug = payload.get("provider")
-            # claude fully synced (0 missing); chatgpt has 5 missing;
-            # gemini fully synced
-            if slug == "chatgpt":
-                return {"ok": True, "sidebar_count": 42, "on_disk_count": 37, "missing_count": 5}
-            return {"ok": True, "sidebar_count": 30, "on_disk_count": 30, "missing_count": 0}
-
-        monkeypatch.setattr(capture_mod, "_query_sync_status", fake_sync)
-
-        args = Args(as_json=False)
-        handle_status(args)
-        out = capsys.readouterr().out
-        # chatgpt: missing-from-sidebar suffix present
-        assert "5 missing from sidebar" in out
-        # claude + gemini: NO missing suffix (would be visual noise)
-        # We check by reading the claude line; missing suffix absent
-        for line in out.splitlines():
-            if line.strip().startswith("✅ claude "):
-                assert "missing from sidebar" not in line, (
-                    "claude was fully synced — no missing-suffix should appear"
-                )
-            if line.strip().startswith("✅ gemini "):
-                assert "missing from sidebar" not in line
-
-    def test_signals_in_json_output_when_active(self, tmp_path, monkeypatch, capsys):
-        """JSON output must include the same signals the human output
-        renders — scripts/agents parsing JSON otherwise have no
-        visibility into the action-takeable items.
-
-        The `signals` key is always present (empty list when nothing
-        fires), so callers can `len(status["signals"])` without an
-        existence branch."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.me import lens_edits as le_mod
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(le_mod, "pending_lens_edits_count", lambda: 7)
-        monkeypatch.setattr(repair_mod, "detect_failure_patterns", lambda d: [
-            {"fix_kind": "code-patch", "provider": "gemini"},
-        ])
-        monkeypatch.setattr(repair_mod, "diagnose", lambda: {"providers": {}})
-
-        args = Args(as_json=True)
-        handle_status(args)
-        payload = json.loads(capsys.readouterr().out)
-
-        assert "signals" in payload
-        kinds = [s["kind"] for s in payload["signals"]]
-        assert "lens_edits_pending" in kinds
-        assert "capture_drift" in kinds
-
-        # Per-signal payload carries count + fix_command
-        edits = next(s for s in payload["signals"] if s["kind"] == "lens_edits_pending")
-        assert edits["count"] == 7
-        assert edits["fix_command"] == "trinity-local lens"
-
-    def test_signals_empty_list_when_steady_green_in_json(
-        self, tmp_path, monkeypatch, capsys,
-    ):
-        """The empty case is `signals: []`, not absent. Scripts must be
-        able to `len(...)` without `if "signals" in payload` branch."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.me import lens_edits as le_mod
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(le_mod, "pending_lens_edits_count", lambda: 0)
-        monkeypatch.setattr(repair_mod, "detect_failure_patterns", lambda d: [])
-        monkeypatch.setattr(repair_mod, "diagnose", lambda: {"providers": {}})
-
-        args = Args(as_json=True)
-        handle_status(args)
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["signals"] == []
-
-    def test_captures_in_json_when_extension_active(
-        self, tmp_path, monkeypatch, capsys,
-    ):
-        """Browser-extension captures surface via JSON `captures` key
-        when at least one provider directory exists. Absent (not empty)
-        when no extension data has ever been captured — same shape as
-        human surface's silent-when-cold."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(
-            repair_mod, "diagnose",
-            lambda: {"providers": {
-                "claude":  {"exists": True, "captures": 12, "hours_since_last": 0.5},
-                "chatgpt": {"exists": True, "captures": 5, "hours_since_last": 3.0},
-                "gemini":  {"exists": True, "captures": 100, "hours_since_last": 0.1},
-            }},
-        )
-
-        args = Args(as_json=True)
-        handle_status(args)
-        payload = json.loads(capsys.readouterr().out)
-        assert "captures" in payload
-        assert payload["captures"]["total"] == 117
-        assert "claude" in payload["captures"]["by_provider"]
-        assert payload["captures"]["by_provider"]["claude"]["captures"] == 12
-
-    def test_captures_absent_in_json_when_no_extension_data(
-        self, tmp_path, monkeypatch, capsys,
-    ):
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.commands import extension_repair as repair_mod
-
-        monkeypatch.setattr(
-            repair_mod, "diagnose",
-            lambda: {"providers": {
-                "claude":  {"exists": False, "captures": 0, "hours_since_last": None},
-                "chatgpt": {"exists": False, "captures": 0, "hours_since_last": None},
-                "gemini":  {"exists": False, "captures": 0, "hours_since_last": None},
-            }},
-        )
-
-        args = Args(as_json=True)
-        handle_status(args)
-        payload = json.loads(capsys.readouterr().out)
-        # Captures key intentionally absent (not empty dict) to keep
-        # cold-install JSON terse — same as human side staying silent.
-        assert "captures" not in payload
-
-    def test_signal_block_failure_does_not_break_status(self, tmp_path, monkeypatch, capsys):
-        """Each signal helper is wrapped in try/except — a bug in one
-        must not break the whole status command. Steady-state diagnostic
-        must always render."""
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.me import lens_edits as le_mod
-
-        def explode():
-            raise RuntimeError("simulated lens_edits bug")
-        monkeypatch.setattr(le_mod, "pending_lens_edits_count", explode)
-
-        args = Args(as_json=False)
-        handle_status(args)  # must not raise
-        out = capsys.readouterr().out
-        # Status still renders end-to-end
-        assert "Trinity Local — Status" in out
-        assert "State:" in out
-
-
 # (TestActionsSuggestionFraming removed 2026-07-02 with the action store,
 # #332 — the "Actions: N suggested" line it guarded no longer exists.)
 
 
 class TestSoftDegradedSurfacing:
     """#273: a check that PASSES (ok=True) but carries a fix is degraded-but-
-    functional — the embedding backend on the SHA-1 TF-IDF fallback is the
-    load-bearing one. format_human only prints fixes for FAILING checks, and
+    functional. format_human only prints fixes for FAILING checks, and
     the one-line verdict says "green — N/N pass", so without surfacing these
-    the degradation is silent ("all green while embeddings silently degraded").
+    the gap is silent.
     Status must print the soft-degraded detail + fix right under Health."""
 
     def _run(self, tmp_path, monkeypatch, capsys, checks):
@@ -428,13 +110,11 @@ class TestSoftDegradedSurfacing:
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
         with patch.object(status_mod, "run_doctor", lambda: DoctorReport(checks=checks)), \
              patch.object(status_mod, "state_dir", lambda: tmp_path), \
-             patch.object(status_mod, "tasks_dir", lambda: tmp_path / "t"), \
              patch.object(status_mod, "check_all_adapters", lambda: []):
-            (tmp_path / "t").mkdir(exist_ok=True)
             handle_status(Args(as_json=False))
         return capsys.readouterr().out
 
-    def test_tf_idf_degradation_flips_verdict_to_yellow_not_silent_green(
+    def test_a_passing_check_with_a_fix_flips_verdict_to_yellow_not_silent_green(
         self, tmp_path, monkeypatch, capsys
     ):
         from trinity_local.health_checks import CheckResult
@@ -442,9 +122,9 @@ class TestSoftDegradedSurfacing:
             CheckResult(name="trinity_home_writeable", ok=True, detail="ok"),
             CheckResult(name="provider:claude", ok=True, detail="ready"),
             CheckResult(
-                name="embedding_backend", ok=True,
-                detail="running on the SHA-1 TF-IDF embedding fallback",
-                fix="pip install -e '.[mlx]'",
+                name="council_breadth", ok=True,
+                detail="only one lab is signed in",
+                fix="codex login",
             ),
         ])
         health_line = out.split("Health:")[1].split("\n")[0]
@@ -455,8 +135,7 @@ class TestSoftDegradedSurfacing:
         assert "green — 3/3" not in out, "soft-degraded check still counted as fully green"
         assert "2/3 green" in health_line and "1 optional gap" in health_line, health_line
         # ...and the degradation detail + fix still surface.
-        assert "TF-IDF embedding fallback" in out
-        assert "pip install -e '.[mlx]'" in out
+        assert "only one lab is signed in" in out and "codex login" in out
 
     def test_header_gap_count_equals_displayed_warning_count(
         self, tmp_path, monkeypatch, capsys
@@ -476,10 +155,10 @@ class TestSoftDegradedSurfacing:
             CheckResult(name="trinity_home_writeable", ok=True, detail="ok"),
             CheckResult(name="provider:claude", ok=True, detail="ready"),
             CheckResult(name="lens_built", ok=True, detail="lens not built", fix="trinity-local lens"),
-            CheckResult(name="core_distilled", ok=True, detail="core not distilled", fix="trinity-local dream"),
-            CheckResult(name="vocab", ok=True, detail="vocab not built", fix="trinity-local dream"),
+            CheckResult(name="core_distilled", ok=True, detail="core not distilled", fix="trinity-local lens"),
+            CheckResult(name="council_breadth", ok=True, detail="one lab", fix="codex login"),
         ])
-        health_block = out.split("Health:")[1].split("Schema:")[0]
+        health_block = out.split("Health:")[1]
         warning_count = health_block.count("⚠")
         m = re.search(r"\((\d+) optional gap", health_block)
         assert m, f"no gap count in header: {health_block!r}"
@@ -494,7 +173,7 @@ class TestSoftDegradedSurfacing:
     ):
         """Same invariant on a FRESH home: the first-run rung subsumes lens_built
         and core_distilled, so the header must count the one ⚠ that still
-        prints (vocab), not the three the doctor reported — and say 'first run'."""
+        prints (council_breadth), not the three the doctor reported — and say 'first run'."""
         import re
         from trinity_local.health_checks import CheckResult
         out = self._run(tmp_path, monkeypatch, capsys, [
@@ -502,9 +181,9 @@ class TestSoftDegradedSurfacing:
             CheckResult(name="provider:claude", ok=True, detail="ready"),
             CheckResult(name="lens_built", ok=True, detail="lens not built", fix="trinity-local lens"),
             CheckResult(name="core_distilled", ok=True, detail="core not distilled", fix="trinity-local lens"),
-            CheckResult(name="vocab", ok=True, detail="vocab not built", fix="trinity-local lens"),
+            CheckResult(name="council_breadth", ok=True, detail="one lab", fix="codex login"),
         ])
-        health_block = out.split("Health:")[1].split("Schema:")[0]
+        health_block = out.split("Health:")[1]
         assert "▶ First run" in health_block and "first run" in health_block.split("\n")[0]
         assert "lens not built" not in health_block and "core not distilled" not in health_block
         warning_count = health_block.count("⚠")
@@ -518,83 +197,182 @@ class TestSoftDegradedSurfacing:
         from trinity_local.health_checks import CheckResult
         out = self._run(tmp_path, monkeypatch, capsys, [
             CheckResult(name="trinity_home_writeable", ok=True, detail="ok"),
-            CheckResult(name="embedding_backend", ok=True, detail="MLX live"),
+            CheckResult(name="mcp_available", ok=True, detail="mcp installed"),
         ])
-        health_block = out.split("Health:")[1].split("Schema:")[0]
+        health_block = out.split("Health:")[1]
         assert "⚠" not in health_block, "healthy install should not show degradation warnings"
 
 
-class TestStatusLensFreshnessRender:
-    """SURFACE-BINDING guard: `status` must PAINT lens-build staleness.
+def test_status_says_when_the_history_was_last_read(tmp_path, monkeypatch):
+    """In June 2026 reading stopped for 13 days and no screen said so."""
+    import time
 
-    The 2026-06-29 silent-freeze (lens frozen 18 days / 677 prompts behind while
-    the refresh marker false-greened "done") was invisible because NO surface read
-    ground-truth lens freshness. status.py now calls lens_freshness_status() and
-    paints a ⚠️ line when 'stale'. This drives the real text render with a stale
-    verdict and asserts the line + the manual escape hatch are painted — the
-    'value computed but not surfaced' shape (loop_data_correctness_bug_shape)."""
-
-    def test_stale_lens_is_painted_with_force_hint(self, tmp_path, monkeypatch, capsys):
-        from contextlib import ExitStack
-        from unittest.mock import patch
-
-        from trinity_local.adapters import AdapterStatus
-        from trinity_local.commands.status import handle_status
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        # Force the ground-truth verdict to 'stale' (the freeze condition).
-        monkeypatch.setattr(
-            "trinity_local.cold_start.lens_freshness_status",
-            lambda: ("stale", "677 new prompts, 424h since last build"),
-        )
-        with ExitStack() as st:
-            mock_state = st.enter_context(patch("trinity_local.commands.status.state_dir"))
-            mock_state.return_value = tmp_path
-            (tmp_path / "test").mkdir(exist_ok=True)
-            st.enter_context(patch("trinity_local.commands.status.tasks_dir")).return_value = tmp_path / "test"
-            st.enter_context(patch("trinity_local.commands.status.check_all_adapters")).return_value = [
-                AdapterStatus(provider="claude", cli_name="claude", installed=True, version="1.0", transcript_root=None)
-            ]
-
-            class _Args:
-                as_json = False
-
-            handle_status(_Args())
-
-        out = capsys.readouterr().out
-        assert "lens stale" in out, out[-1500:]
-        assert "lens --force" in out  # the manual escape hatch must be offered
+    from trinity_local.commands.status import _lens_lines
+    from trinity_local.incremental_ingest import INGEST_SOURCES
+    from trinity_local.state_paths import ingest_cursors_path
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+    monkeypatch.delenv("TRINITY_AUTOSCAN_DISABLED")
+    assert not any("History:" in line for line in _lens_lines())
+    for days, due in ((13, True), (0, False)):
+        ingest_cursors_path().write_text(json.dumps(
+            {s: {"last_mtime": 1.0, "scanned_at": time.time() - days * 86400} for s in INGEST_SOURCES}))
+        (line,) = [line for line in _lens_lines() if "History:" in line]
+        assert ("reads what is new" in line) is due, line
+    monkeypatch.setenv("TRINITY_AUTOSCAN_DISABLED", "1")
+    ingest_cursors_path().write_text(json.dumps({s: {"scanned_at": 5.0} for s in INGEST_SOURCES}))
+    assert any("switched off (TRINITY_AUTOSCAN_DISABLED)" in line for line in _lens_lines()), "nothing will read it by itself"
+    ingest_cursors_path().write_text(json.dumps({s: {"scanned_at": 1e20} for s in INGEST_SOURCES}))
+    assert not any("History:" in line for line in _lens_lines()), "a time no calendar has is no time, and no crash"
 
 
-class TestStatusCorpusFreshnessRender:
-    """SURFACE-BINDING guard: `status` paints corpus-ingest staleness — distinct
-    from lens freshness. The 2026-06-29 stall (ingest 13d behind) was invisible
-    because no surface read it; status now warns + offers the manual ingest. Reds
-    if the print block is dropped (value-computed-but-not-surfaced shape)."""
+# ---- what status said that was not so (release sweep of 1.8.0, 2026-12-26) ----------------------
 
-    def test_stale_corpus_is_painted_with_ingest_hint(self, tmp_path, monkeypatch, capsys):
-        from contextlib import ExitStack
-        from unittest.mock import patch
+def _json(capsys) -> dict:
+    handle_status(Args(as_json=True))
+    return json.loads(capsys.readouterr().out)
 
-        from trinity_local.adapters import AdapterStatus
-        from trinity_local.commands.status import handle_status
 
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        monkeypatch.setattr("trinity_local.stale_pass.ingest_freshness",
-                            lambda: ("stale", "last ingest 13d ago (>72h) — the corpus is missing recent transcripts"))
-        with ExitStack() as st:
-            st.enter_context(patch("trinity_local.commands.status.state_dir")).return_value = tmp_path
-            (tmp_path / "test").mkdir(exist_ok=True)
-            st.enter_context(patch("trinity_local.commands.status.tasks_dir")).return_value = tmp_path / "test"
-            st.enter_context(patch("trinity_local.commands.status.check_all_adapters")).return_value = [
-                AdapterStatus(provider="claude", cli_name="claude", installed=True, version="1.0", transcript_root=None)
-            ]
+def test_core_is_renamed_in_the_home_in_use_and_never_deleted(tmp_path, monkeypatch):
+    from trinity_local.commands.status import _lens_lines
+    home = tmp_path / "my home"
+    monkeypatch.setenv("TRINITY_HOME", str(home))
+    home.mkdir()
+    (home / "core.md").write_text("You decide by cost.\n")
+    text = "\n".join(_lens_lines())
+    assert f"mv '{home}/core.md' '{home}/core.md.old'" in text and "delete" not in text and "~/.trinity" not in text
+    (home / "core.md").write_text("")
+    assert "core.md" not in "\n".join(_lens_lines()), "an empty one is not what the chairman reads"
 
-            class _Args:
-                as_json = False
 
-            handle_status(_Args())
+def test_with_no_history_nothing_tells_you_to_build_a_lens(tmp_path, monkeypatch, capsys):
+    """`lens` refuses there, so the advice came back after it was followed."""
+    from trinity_local.commands.status import _lens_lines
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path / ".trinity"))
+    checks = {c["name"]: c for c in _json(capsys)["health"]["checks"]}
+    assert not checks["prompts_seeded"]["fix"] and not checks["lens_built"]["fix"]
+    assert "no history" in _lens_lines()[0]
+    (tmp_path / ".claude" / "projects" / "p").mkdir(parents=True)
+    (tmp_path / ".claude" / "projects" / "p" / "s.jsonl").write_text("{}")
+    (tmp_path / ".trinity" / "prompts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".trinity" / "prompts" / "prompt_nodes.jsonl").write_text("")       # empty, and not the only place to look
+    checks = {c["name"]: c for c in _json(capsys)["health"]["checks"]}
+    assert checks["prompts_seeded"]["fix"] and checks["lens_built"]["fix"] and "`trinity-local lens`" in _lens_lines()[0]
 
-        out = capsys.readouterr().out
-        assert "corpus stale" in out, out[-1500:]
-        assert "ingest-recent" in out  # the manual escape hatch
+
+def test_only_councils_the_user_ran_are_counted(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+    out = tmp_path / "council_outcomes"
+    out.mkdir()
+    (out / "a.json").write_text("not json")
+    (out / "b.json").write_text(json.dumps({"metadata": {"mode": "synthesis_only"}}))
+    assert _json(capsys)["councils"] == 0
+    (out / "c.json").write_text(json.dumps({"metadata": {}}))
+    assert _json(capsys)["councils"] == 1
+
+
+def test_a_prompt_store_that_cannot_be_read_is_a_line_and_not_a_crash(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+    (tmp_path / "prompts" / "prompt_nodes.jsonl").mkdir(parents=True)
+    row = next(c for c in _json(capsys)["health"]["checks"] if c["name"] == "prompts_seeded")
+    assert row["ok"] is False and row["fix"].startswith("chmod")
+
+
+def _labs(tmp_path, monkeypatch, providers: dict | str, signed_in=("claude", "codex")):
+    """Three CLIs on PATH, and a config.json that names some of them."""
+    home, bin_ = tmp_path / "h", tmp_path / "h" / ".local" / "bin"       # looked in before Homebrew's (runtime_env)
+    for d in (home / ".trinity", home / ".codex", bin_):
+        d.mkdir(parents=True)
+    for cli in ("claude", "codex", "agy"):
+        (bin_ / cli).write_text("#!/bin/sh\necho 9.9.9\n")
+        (bin_ / cli).chmod(0o755)
+    if "codex" in signed_in:
+        (home / ".codex" / "auth.json").write_text('{"tokens": 1}')
+    (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"x": 1}} if "claude" in signed_in else {}))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setenv("TRINITY_HOME", str(home / ".trinity"))
+    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    config = tmp_path / "config.json"
+    config.write_text(providers if isinstance(providers, str) else json.dumps({"providers": providers}))
+    monkeypatch.setenv("TRINITY_CONFIG", str(config))
+    from trinity_local import config as C
+    monkeypatch.setattr(C, "config_path", lambda explicit=None: config)
+    return home, bin_
+
+
+def _member(cli: str, enabled: bool = True) -> dict:
+    return {"type": "codex" if cli == "codex" else "cli", "enabled": enabled, "command": [cli], "args": []}
+
+
+def test_a_config_that_does_not_load_or_names_no_lab_is_not_ready(tmp_path, monkeypatch):
+    from trinity_local import health_checks as H
+    _labs(tmp_path, monkeypatch, "{broken")
+    assert H.run_doctor().ready_for_council is False
+    (tmp_path / "two").mkdir()
+    _labs(tmp_path / "two", monkeypatch, {})
+    assert H.authed_providers() == [], "a lab config.json leaves out has no member to run"
+
+
+def test_the_advice_for_a_second_lab_names_the_one_that_is_nearest(tmp_path, monkeypatch):
+    """It said "sign in: codex login or claude auth login", to people signed in to both with one turned off."""
+    from trinity_local import health_checks as H
+    _labs(tmp_path, monkeypatch, {"claude": _member("claude"), "codex": _member("codex", False), "antigravity": _member("agy")})
+    assert H.council_reduced_mode_guidance()["fix"].startswith("trinity-local config --set providers.codex.enabled=true")
+    (tmp_path / "two").mkdir()
+    _labs(tmp_path / "two", monkeypatch, {"claude": _member("claude"), "codex": _member("codex"), "antigravity": _member("agy")}, ("codex",))
+    assert H.council_reduced_mode_guidance()["fix"] == "claude auth login"
+
+
+def test_the_configured_command_is_what_has_to_be_there(tmp_path, monkeypatch):
+    from trinity_local import health_checks as H
+    home, bin_ = _labs(tmp_path, monkeypatch, {"claude": _member(str(tmp_path / "wrap" / "my-claude"))})
+    (bin_ / "claude").unlink()
+    assert H.authed_providers() == []
+    (tmp_path / "wrap").mkdir()
+    (tmp_path / "wrap" / "my-claude").write_text("#!/bin/sh\necho 1.0\n")
+    (tmp_path / "wrap" / "my-claude").chmod(0o755)
+    assert H.authed_providers() == ["claude"]
+
+
+def test_a_cli_that_does_not_print_its_version_is_not_counted_ready(tmp_path, monkeypatch, capsys):
+    from trinity_local import adapters
+    home, bin_ = _labs(tmp_path, monkeypatch, {"claude": _member("claude"), "codex": _member("codex")})
+    assert _json(capsys)["adapters"]["ready"] == 2
+    (bin_ / "codex").write_text("#!/bin/sh\nexit 1\n")
+    adapters._ASKED.clear()
+    said = _json(capsys)
+    assert said["adapters"]["ready"] == 1
+    # Turned off as well: enabling it gets no second lab, so nothing advises that.
+    off = json.dumps({"providers": {"claude": _member("claude"), "codex": {**_member("codex"), "enabled": False}}})
+    (tmp_path / "config.json").write_text(off)
+    assert "enabled=true" not in json.dumps(_json(capsys))
+    (bin_ / "codex").write_text("#!/bin/sh\necho 9.9.9\n")
+    adapters._ASKED.clear()
+    assert "providers.codex.enabled=true" in json.dumps(_json(capsys))
+
+
+def test_advice_repairs_the_config_that_was_named(tmp_path, monkeypatch):
+    from trinity_local import config as C
+    from trinity_local import health_checks as H
+    bad = tmp_path / "my config.json"
+    bad.write_text("{broken")
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(C, "_CHOSEN", str(bad))
+    monkeypatch.setattr(C, "load_config", lambda required=False: json.loads(bad.read_text()))
+    assert H._check_config().fix.startswith(f"trinity-local --config '{bad}' config --init")
+
+
+def test_a_folder_of_the_users_own_is_never_offered_for_deletion(tmp_path, monkeypatch):
+    """TRINITY_HOME may be a shared folder. Its cache/ and models/ were offered to `rm -rf`."""
+    from trinity_local.health_checks import _check_retired_dirs_reclaimable
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "shared"))
+    for name in ("models/personal.dat", "cache/embeddings.jsonl", "cache/mine.txt", "task_sync/a.json", "evals/eval_1.json"):
+        path = tmp_path / "shared" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+    row = _check_retired_dirs_reclaimable()
+    assert row.fix == f"rm -rf {tmp_path}/shared/task_sync"
+    assert all(f"{n}/ " in row.detail for n in ("models", "cache", "evals")), "what is there is still named"

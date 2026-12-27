@@ -105,22 +105,13 @@ def test_multi_harness_detection_and_the_live_gates(tmp_path, monkeypatch, capsy
 
 
 def test_the_reflex_names_only_live_tools():
-    """The reflex is written into three harnesses' instruction files. It named
-    three retired tools for weeks, and the founder's CLAUDE.md grew a paragraph
-    telling agents to ignore it -- the fix applied to the output, not the
-    source. Every backticked name here must be registered in mcp_server and
-    absent from the retirement registry."""
+    """The reflex is written into three harnesses' instruction files. It named three retired tools for
+    weeks, and the founder's CLAUDE.md grew a paragraph telling agents to ignore it: the fix applied to
+    the output, not the source."""
     import re
-    from pathlib import Path
-    from trinity_local import retired_names
     from trinity_local.commands.install import REFLEX_TEXT
-    src = (Path(__file__).resolve().parent.parent
-           / "src/trinity_local/mcp_server.py").read_text(encoding="utf-8")
-    live = set(re.findall(r'name="([a-z_]+)"', src))
-    retired = {n.split(":")[-1] for n in retired_names.names_by_kind("mcp_tool")}
-    named = set(re.findall(r"`([a-z_]+)(?:\(|`)", REFLEX_TEXT))
-    tools = named & (live | retired | {"ask", "choose"})
-    assert tools, "the reflex names no tool at all"
-    assert not (tools & retired), f"reflex names retired tools: {sorted(tools & retired)}"
-    assert "choose" not in named, "choose is not an MCP tool"
-    assert {"run_council", "verify"} <= tools <= live
+    from trinity_local.registry import MCP_TOOL_NAMES
+    tools = set(re.findall(r"`([a-z]+(?:_[a-z]+)*)(?:\(|`)", REFLEX_TEXT))
+    assert {"run_council", "verify"} <= tools
+    assert tools & {"ask", "choose", "get_persona", "route", "run_eval", "import_provider_memory"} == set()
+    assert {t for t in tools if "_" in t} <= set(MCP_TOOL_NAMES) | {"exclude_lab", "agreed_claims", "disagreed_claims"}

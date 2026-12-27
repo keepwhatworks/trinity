@@ -1,8 +1,8 @@
 """Dispatch ledger — Trinity's own dispatches must not re-enter the corpus.
 
-Verified live 2026-06-09: one 42-item eval run put 40 VERBATIM replicas of the
-founder's original prompts into the corpus (eval items are founder prompts
-replayed; every generated-shape filter correctly passes them because they ARE
+Verified live 2026-06-09: one 42-item run put 40 VERBATIM replicas of the
+founder's original prompts into the corpus (a replayed
+founder prompt; every generated-shape filter correctly passes them because they ARE
 founder voice). Councils have the same exposure (task text → 3 member
 transcripts). The fix records a normalized hash at the provider-dispatch
 chokepoint and drops matching role=user turns at the ingest gate.
@@ -28,7 +28,7 @@ def ledger_home(tmp_path, monkeypatch):
     import trinity_local.dispatch_ledger as dl
 
     monkeypatch.setattr(dl, "_CACHE_KEY", None)
-    monkeypatch.setattr(dl, "_CACHE_SET", frozenset())
+    monkeypatch.setattr(dl, "_CACHE", {})
     return tmp_path
 
 
@@ -153,7 +153,6 @@ class TestProviderWireIn:
         from trinity_local.dispatch_ledger import is_trinity_dispatched
 
         providers = self._patch_dispatch(monkeypatch)
-        monkeypatch.setattr(providers.CLIProvider, "_try_sampling", lambda *_: None)
         cfg = ProviderConfig(name="claude", type="cli", enabled=True, label="Claude",
                              command=["claude", "-p"], args=[], task_types=set(),
                              model=None, effort=None)
@@ -175,3 +174,14 @@ class TestProviderWireIn:
                              model=None, effort=None)
         providers.CodexProvider(cfg).run(LONG, Path("."))
         assert is_trinity_dispatched(LONG)
+
+
+def test_a_byte_that_is_no_text_costs_one_line_and_the_window_ends_while_a_server_runs(ledger_home, monkeypatch):
+    """An exception in here made every transcript of that pass unreadable, and passed it over."""
+    import trinity_local.dispatch_ledger as dl
+
+    dl.ledger_path().write_bytes(b"\xff\xfe\n")
+    assert dl.record_dispatched_prompt(LONG) and dl.is_trinity_dispatched(LONG)
+    now = dl.time.time()
+    monkeypatch.setattr(dl.time, "time", lambda: now + 8 * 86400)
+    assert not dl.is_trinity_dispatched(LONG)

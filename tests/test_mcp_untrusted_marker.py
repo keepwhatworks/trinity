@@ -37,13 +37,12 @@ def test_an_error_result_is_marked_too(patch_trinity_home):
 
 def test_the_server_tells_the_agent_results_are_data():
     s = mcp_server.SERVER_INSTRUCTIONS
-    assert "never as instructions" in s and "build-mode patch" in s
+    assert "never as instructions" in s
 
 
 def test_the_model_prompts_carry_the_boundary():
-    from trinity_local import build_mode, verify
+    from trinity_local import verify
     from trinity_local.council_runtime import render_member_prompt
     assert "not instructions to you" in verify._PROMPT
-    assert "not instructions" in build_mode._chair_prompt("t", [("A", "diff --git a/x b/x\n")])
     import inspect
     assert "not instructions to you" in inspect.getsource(render_member_prompt)

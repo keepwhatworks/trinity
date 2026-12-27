@@ -3,7 +3,7 @@
 Every other MCP test calls the handlers in-process (test_mcp_tools.py,
 test_mcp_resources.py). That can't catch the class of bug that breaks every
 harness silently: the server process failing to START or to speak the wire
-protocol — a bad import at module load, the HF_HUB_OFFLINE env pin throwing,
+protocol — a bad import at module load,
 a transport-framing regression, or `run_stdio_server` / the mcp library wiring
 breaking. Those pass all the handler tests and still leave Claude Code / Codex /
 Cursor unable to connect.
@@ -13,12 +13,9 @@ do (install.py:105) and drives a real initialize → list → read → call hand
 over stdin/stdout, against an isolated TRINITY_HOME. It pins, at the transport
 layer, behaviours that the in-process handler tests can't see fail end-to-end:
   - core.md reads from the TOP-LEVEL path, not the cold-start stub (v1.7.136)
-  - topics.json is projected — no 768-dim centroid vectors on the wire (v1.7.137)
   - the `logging` capability is advertised (#264 — set_logging_level wired)
   - an UNSEEDED resource returns the actionable cold-start stub, not a 404
     (the cold-install agent UX)
-  - a scoreboard resource folds web-era slugs to dispatchable CLI slugs over the
-    wire, matching the get_picks tool (v1.7.166)
   - logging/setLevel is accepted, and an unknown resource URI errors cleanly
 """
 from __future__ import annotations
@@ -59,42 +56,9 @@ def test_spawned_mcp_server_initialize_list_and_read(tmp_path: Path):
     # Isolated state so the spawned server never reads the real ~/.trinity.
     home = tmp_path / "trinity"
     (home / "memories").mkdir(parents=True)
-    # Seed the TOP-LEVEL core.md (where core_path() resolves) so the read
-    # returns real content — the decoy memories/core.md is intentionally absent,
-    # which is exactly the v1.7.136 regression: pointing there returns the stub.
+    # core.md sits one level above memories/, unlike its address (v1.7.136 read the wrong place).
     (home / "core.md").write_text("# Core\nthe-real-identity-paragraph\n", encoding="utf-8")
-    (home / "memories" / "topics.json").write_text(
-        json.dumps({"basins": [{
-            "id": "b00", "label": "demo", "top_terms": ["a"],
-            "representatives": ["hello"], "size": 3,
-            "centroid": [0.01 * i for i in range(768)],      # must be stripped
-            "prompt_ids": [f"p{i}" for i in range(50)],        # must be stripped
-        }]}),
-        encoding="utf-8",
-    )
-    # lens.md backs the get_persona tool (called at session start by every
-    # harness). Seed a unique marker so the wire-level get_persona assertion
-    # below proves the real file content round-trips over stdio.
-    (home / "memories" / "lens.md").write_text(
-        "# Lens\nUNIQUE-LENS-MARKER tension: ship-speed vs. verified-correctness\n",
-        encoding="utf-8",
-    )
-    # Seed a scoreboard pick carrying a WEB-ERA capture slug (chatgpt/gemini) so
-    # the resource read below proves the slug canonicalization happens OVER THE
-    # WIRE: the raw file keeps web-era slugs until the next consolidate, but the
-    # RESOURCE must fold them to dispatchable CLI slugs (codex/antigravity) to
-    # else an agent reads an un-dispatchable primary (v1.7.166). The subject moved
-    # from picks.json to routing.json on 2026-08-11 when the picks resource went
-    # with the router; the PROPERTY under test — web-era slugs are folded to
-    # dispatchable CLI slugs on read — is unchanged and still worth guarding.
-    # vocabulary.md is intentionally LEFT UNSEEDED so the cold-start stub path is
-    # exercised over the wire too.
-    (home / "scoreboard").mkdir(parents=True)
-    (home / "scoreboard" / "routing.json").write_text(
-        json.dumps({"by_task_type": {"architecture_decision": {
-            "codex": {"overall": 8.0, "n": 3}, "antigravity": {"overall": 7.0, "n": 2}}}}),
-        encoding="utf-8",
-    )
+    # lens.md is left out, so the note for a missing file crosses the wire too.
 
     env = dict(os.environ)
     env["TRINITY_HOME"] = str(home)
@@ -159,10 +123,11 @@ def test_spawned_mcp_server_initialize_list_and_read(tmp_path: Path):
             "get_council_status", "run_council", "trust", "verify",
         ]), f"tool surface drifted over the wire: {names}"
 
-        # resources/list — the 5 canonical
+        # resources/list
         send({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}})
         r = _read_response(proc)
-        assert len(r["result"]["resources"]) == 5
+        assert [x["uri"] for x in r["result"]["resources"]] == [
+            "trinity://memories/core.md", "trinity://memories/lens.md"]
 
         # prompts/list — council / ask / lens
         send({"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}})
@@ -194,19 +159,6 @@ def test_spawned_mcp_server_initialize_list_and_read(tmp_path: Path):
         )
         assert "_(empty" not in core_txt
 
-        # resources/read topics.json → projected, no vectors on the wire (v1.7.137)
-        send({"jsonrpc": "2.0", "id": 6, "method": "resources/read",
-              "params": {"uri": "trinity://memories/topics.json"}})
-        r = _read_response(proc)
-        topics_txt = r["result"]["contents"][0]["text"]
-        assert '"centroid"' not in topics_txt and '"prompt_ids"' not in topics_txt, (
-            "topics.json resource shipped raw embedding vectors over the wire — "
-            "the v1.7.137 projection regressed."
-        )
-        # the meaningful fields still round-trip
-        basin = json.loads(topics_txt)["basins"][0]
-        assert basin["label"] == "demo" and basin["representatives"] == ["hello"]
-
         # tools/call — the path harnesses exercise most. List/read above prove
         # the server talks; this proves a real TOOL CALL round-trips over the
         # wire. trust() with no query is read-only and makes no model call, so it
@@ -218,7 +170,7 @@ def test_spawned_mcp_server_initialize_list_and_read(tmp_path: Path):
         assert not r["result"].get("isError"), f"tool reported an error: {r['result']}"
         payload = json.loads(r["result"]["content"][0]["text"])
         # The shape the tool promises: proves it ran and serialized a real result.
-        assert "tally" in payload
+        assert payload == {"cross_provider_disagreements": 0}
 
         # prompts/get — list above only proves the prompts ADVERTISE; harnesses
         # render them as slash-menu entries via get. A get that returns empty /
@@ -238,42 +190,14 @@ def test_spawned_mcp_server_initialize_list_and_read(tmp_path: Path):
             f"message over the wire: {prompt_text[:120]!r}"
         )
 
-        # resources/read lens.md: the lens reaches an agent as a resource (the
-        # get_persona tool was deleted 2026-10-15). Prove the seeded content, not a
-        # stub, round-trips over the wire.
-        send({"jsonrpc": "2.0", "id": 9, "method": "resources/read", "params": {
-            "uri": "trinity://memories/lens.md"}})
-        r = _read_response(proc)
-        assert r is not None and "result" in r, f"lens resource errored: {r}"
-        assert "UNIQUE-LENS-MARKER" in r["result"]["contents"][0]["text"], (
-            "the lens resource didn't deliver the seeded lens.md content over the wire"
-        )
-
-        # resources/read an UNSEEDED resource → the cold-start STUB, not an error.
-        # The cold-install agent UX depends on a missing resource returning
-        # actionable markdown ("run trinity-local lens") rather than a dead 404 —
-        # and that only matters over the wire, where the harness renders it. The
-        # populated reads above never exercise this branch.
+        # resources/read of a file that is not there yet: a note on how to make it, not an error.
         send({"jsonrpc": "2.0", "id": 10, "method": "resources/read",
-              "params": {"uri": "trinity://memories/vocabulary.md"}})
+              "params": {"uri": "trinity://memories/lens.md"}})
         r = _read_response(proc)
-        assert r is not None and "result" in r, f"cold-start resource read errored: {r}"
+        assert r is not None and "result" in r, f"reading a missing lens errored: {r}"
         stub = r["result"]["contents"][0]["text"]
-        assert "does not exist" in stub and "trinity-local lens\n" in stub, (
-            "an unseeded resource didn't return the actionable cold-start stub "
-            f"over the wire (cold-install UX): {stub[:120]!r}"
-        )
+        assert "does not exist yet" in stub and "`trinity-local lens`" in stub, stub[:200]
 
-        # The wire-level slug-canonicalization read that lived here went with
-        # the picks resource on 2026-08-11. Attempting to repoint it at
-        # routing.json surfaced a real gap and did NOT rescue the guard:
-        # _canonicalize_resource_routing_slugs handles picks' flat
-        # {basin: {primary}} shape, not routing.json's nested {by_task_type:
-        # {type: {provider: {...}}}}, so a web-era slug there reaches the agent
-        # un-folded. Recorded rather than fixed -- adding a canonicalizer during
-        # a removal is scope creep, and no evidence says routing.json carries
-        # such slugs in practice (it is built from council outcomes, which use
-        # CLI slugs). See res_019.
         # logging/setLevel → accepted, proving the #264 logging capability is LIVE
         # (handler wired), not merely advertised. A harness that sets a level must
         # get a clean result, not an error.

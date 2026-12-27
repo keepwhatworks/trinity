@@ -67,7 +67,7 @@ The information-theory reading of *why* the loop is the moat: the bits that carr
 ### 8. Narrow waist between layers
 *From Design the Affordance.* A thin, stable interface in the middle with rich diversity above and below, so layers evolve independently and new species attach to either side.
 
-- **Enforce (dev):** `~/.trinity/` (its files and schemas) is the invariant contract across the MCP server, the pip engine, and the Chrome extension. A new backend/surface must read and write the existing schemas rather than inventing a parallel store. Schema changes go through versioned migrations and guard the **shape/type**, not just `json.loads`.
+- **Enforce (dev):** `~/.trinity/` (its files and schemas) is the invariant contract between the MCP server and the CLI. A new backend/surface must read and write the existing schemas rather than inventing a parallel store. Schema changes go through versioned migrations and guard the **shape/type**, not just `json.loads`.
 - **Seed (new app):** Define one thin, stable data contract (file format + schema) as the system's waist. Make every surface a thin client of it. Version the waist explicitly and migrate, never fork it.
 
 ### 9. The lever is one layer deeper than the symptom
@@ -79,7 +79,7 @@ The information-theory reading of *why* the loop is the moat: the bits that carr
 ### 10. Separation of powers: the optimizer never holds the pen on its own objective
 *From The Architecture of Endurance.* No agent sits on a loop that authorizes itself. The definition of "better" lives outside the components it judges.
 
-- **Enforce (dev):** The supervision target (the lens, the definition of "better") must be unwritable by the components it judges. Enforce the airgap **by type**: the miner/proposer cannot reach the validator's accept/reject. The optimizer (chairman/router) reads the lens but has no path to mutate the definition of "better." *Status today:* the lens is sourced from the user's own transcripts (taste anchored outside any reward objective). But the chairman re-authors `lens.md` each build, and the held-out **regression-gate validator ships flag-gated default-OFF** (`TRINITY_REGRESSION_GATE`, shadow mode) pending shadow-log validation. Copy that asserts the airgap as a *running* invariant must be softened until that flag defaults ON. And the flag is armed only by an external action, never by internal code.
+- **Enforce (dev):** The supervision target (the lens, the definition of "better") must be unwritable by the components it judges. Enforce the airgap **by type**: the miner/proposer cannot reach the validator's accept/reject. The optimizer (chairman/router) reads the lens but has no path to mutate the definition of "better." *Status today:* the lens is sourced from the user's own transcripts (taste anchored outside any reward objective). But the chairman re-authors `lens.md` each build, and the held-out **regression-gate validator ships flag-gated default-OFF** (`TRINITY_REGRESSION_GATE`, shadow mode) pending shadow-log validation. Copy that asserts the airgap as a *running* invariant must be softened: that flag stays default-OFF. And the flag is armed only by an external action, never by internal code.
 - **Seed (new app):** Type the roles as a graph from day one (proposer, checker, judge) and verify no node has an edge to its own objective. The success criterion lives in a module the working components can read but cannot write. Build the self-authorization check as a structural test.
 
 ### 11. Don't widen. Repeat.

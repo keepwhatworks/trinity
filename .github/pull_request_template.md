@@ -13,12 +13,10 @@ it's a feature, name the use case. -->
 
 - [ ] `pytest -q` runs green locally
 - [ ] `bash scripts/launch-check.sh` runs green (or the change is doc-only)
-- [ ] Manual smoke (if UI / dispatch / install path)
+- [ ] Tried by hand (if it touches dispatch or install)
 
 <!-- If you added behavior, name the test that covers it. If a test
-isn't possible, say so — silent un-tested PRs are how Trinity's
-"every shipped feature gets a smoke regression guard within one tick"
-discipline (see `docs/historical/principles.md` #14) gets diluted. -->
+isn't possible, say so. -->
 
 ## Anything reviewers should know
 

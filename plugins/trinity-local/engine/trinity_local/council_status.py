@@ -3,15 +3,15 @@ from __future__ import annotations
 import json
 import os
 import time
-from threading import Lock
+from pathlib import Path
+from threading import RLock
 from typing import Any
 
-from .markdown_utils import render_markdown
-from .state_paths import council_status_dir, council_status_js_path, council_status_json_path
-from .utils import now_iso, safe_error_message
+from .state_paths import council_status_dir, council_status_json_path
+from .utils import atomic_write_text, now_iso, safe_error_message
 
 
-_STATUS_LOCK = Lock()
+_STATUS_LOCK = RLock()     # reentrant: Ctrl-C's handler writes the end of a council from inside one of these writes
 
 # Status files outlive their usefulness as soon as the council completes
 # and the canonical outcome lands in council_outcomes/. But they stayed
@@ -23,35 +23,33 @@ _STATUS_LOCK = Lock()
 _STATUS_FILE_MAX_AGE_S = 14 * 24 * 3600
 
 
+def _we_wrote(path: Path) -> bool:
+    """The name is not enough: only a file this module wrote says which council it is. Releases up to 1.7.408 wrote
+    the same record, answers included, as a script beside it."""
+    if path.suffix == ".js":
+        return path.read_text(encoding="utf-8").startswith("window.__TRINITY_COUNCIL_STATUS__ = ")
+    return path.suffix == ".json" and "status_token" in (_read_status(path) or {})
+
+
 def _prune_old_status_files() -> None:
     cutoff = time.time() - _STATUS_FILE_MAX_AGE_S
     try:
         for path in council_status_dir().iterdir():
             if not path.is_file():
                 continue
-            name = path.name
-            # Only target our own naming convention — leave anything
-            # else (manual notes, sibling state) alone.
-            if not name.startswith("council_status_"):
+            if not path.name.startswith("council_status_"):
                 continue
             try:
-                if path.stat().st_mtime < cutoff:
+                if path.stat().st_mtime < cutoff and _we_wrote(path):
                     path.unlink()
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
     except OSError:
         pass
 
 
 def _runner_is_alive(payload: dict[str, Any]) -> bool:
-    pgid = payload.get("runner_pgid")
     pid = payload.get("runner_pid")
-    try:
-        if isinstance(pgid, int) and pgid > 0:
-            os.killpg(pgid, 0)
-            return True
-    except OSError:
-        pass
     try:
         if isinstance(pid, int) and pid > 0:
             os.kill(pid, 0)
@@ -63,8 +61,7 @@ def _runner_is_alive(payload: dict[str, Any]) -> bool:
 
 # A "running" council whose status hasn't been written in this long is dead: pid-liveness
 # ALONE can't tell, because a dead runner's pid can be REUSED by an unrelated live process
-# (observed 2026-06-08: an interrupted council 17h old still read "running" → the
-# launchpad's Launch button stayed disabled forever). So a council is "alive" only if its
+# (observed 2026-06-08: an interrupted council 17h old still read "running"). So a council is "alive" only if its
 # pid is alive AND its status is fresh.
 #
 # There is no heartbeat: the status is written as members start and finish, so a member
@@ -98,7 +95,8 @@ def _running_status_is_stale(status_token: str, payload: dict[str, Any]) -> bool
             epoch = council_status_json_path(status_token).stat().st_mtime
         except OSError:
             return False  # can't tell when it last updated → fail open (keep running)
-    return (time.time() - epoch) > _STALE_RUNNING_SECONDS
+    limit = payload.get("quiet_for_at_most")        # the run's own limit: this process may have a shorter one
+    return (time.time() - epoch) > (limit if isinstance(limit, (int, float)) else _STALE_RUNNING_SECONDS)
 
 
 def _coerce_stale_running_status(status_token: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -106,28 +104,34 @@ def _coerce_stale_running_status(status_token: str, payload: dict[str, Any]) -> 
         return payload
     # Alive ONLY if the runner process is alive AND the status is fresh. Staleness
     # catches the pid-reuse case the liveness check alone misses.
-    if _runner_is_alive(payload) and not _running_status_is_stale(status_token, payload):
+    def runs(status: dict[str, Any]) -> bool:
+        return _runner_is_alive(status) and not _running_status_is_stale(status_token, status)
+    if runs(payload):
         return payload
+    # Look again: the run may have written its end, or the next step, since `payload` was read, and then ended.
+    payload = _read_status(council_status_json_path(status_token)) or payload
+    if payload.get("status") != "running" or runs(payload):
+        return payload
+    # Said, never written: another process may be saving an answer at this moment, and one that slept goes on.
+    why = "Council runner exited before completion." if not _runner_is_alive(payload) else \
+        "The council wrote nothing for longer than its labs may take, so it counts as stopped."     # asleep, or its pid reused
+    payload = {**payload, "status": "failed", "error": payload.get("error") or why,
+               "completed_at": payload.get("updated_at") or now_iso()}
+    _close_open_parts(payload, "failed", why)
+    return payload
 
-    members = dict(payload.get("members") or {})
-    for provider, member_state in list(members.items()):
-        if (member_state or {}).get("status") == "running":
-            members[provider] = {
-                **member_state,
-                "status": "failed",
-                "completed_at": now_iso(),
-                "reasoning_summary": "Council runner exited before completion.",
-            }
-    payload = {
-        **payload,
-        "status": "failed",
-        "members": members,
-        "active_provider": None,
-        "active_providers": [],
-        "error": payload.get("error") or "Council runner exited before completion.",
-        "completed_at": now_iso(),
-    }
-    return _write_status(status_token, payload)
+
+_OPEN = ("pending", "running")
+
+
+def _close_open_parts(payload: dict[str, Any], status: str, why: str | None = None) -> None:
+    """What was still running when a council ended early ended with it."""
+    payload["active_provider"], payload["active_providers"] = None, []
+    said = {"completed_at": now_iso(), "reasoning_summary": why} if why else {}
+    payload["members"] = {n: {**m, "status": status, **said} if (m or {}).get("status") in _OPEN else m
+                          for n, m in (payload.get("members") or {}).items()}
+    if (payload.get("synthesis") or {}).get("status") in _OPEN:
+        payload["synthesis"] = {**payload["synthesis"], "status": status}
 
 
 def _extract_reasoning_summary(text: str, max_length: int = 120) -> str:
@@ -143,36 +147,29 @@ def _extract_reasoning_summary(text: str, max_length: int = 120) -> str:
     return text[:max_length]
 
 
-def load_council_status(status_token: str) -> dict[str, Any] | None:
-    path = council_status_json_path(status_token)
-    if not path.exists():
-        return None
+def _read_status(path: Path) -> dict[str, Any] | None:
+    """The file as a dict, or None: missing, damaged (bytes that are no text included), or not an object."""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
-    # guard_shape_not_just_parse: a valid-JSON-but-non-dict status file (partial
-    # write, hand-edit) would crash _coerce_stale_running_status's `.get(...)` —
-    # on the get_council_status MCP tool + the live-council poll path. Honor the
-    # `-> dict | None` contract.
-    if not isinstance(payload, dict):
-        return None
-    return _coerce_stale_running_status(status_token, payload)
+    return payload if isinstance(payload, dict) else None
+
+
+def load_council_status(status_token: str) -> dict[str, Any] | None:
+    payload = _read_status(council_status_json_path(status_token))
+    return None if payload is None else _coerce_stale_running_status(status_token, payload)
 
 
 def _write_status(status_token: str, payload: dict[str, Any]) -> dict[str, Any]:
     payload["status_token"] = status_token
     payload["updated_at"] = now_iso()
-    council_status_json_path(status_token).write_text(
-        json.dumps(payload, indent=2),
-        encoding="utf-8",
-    )
-    js = (
-        "window.__TRINITY_COUNCIL_STATUS__ = window.__TRINITY_COUNCIL_STATUS__ || {};\n"
-        f"window.__TRINITY_COUNCIL_STATUS__[{json.dumps(status_token)}] = {json.dumps(payload, separators=(',', ':'), ensure_ascii=True)};\n"
-    )
-    council_status_js_path(status_token).write_text(js, encoding="utf-8")
+    # Whole or not at all: the host polls this file while the council writes it, and half of one read as no council.
+    atomic_write_text(council_status_json_path(status_token), json.dumps(payload, indent=2))
     return payload
+
+
+_ENDED_EARLY = ("failed", "canceled")
 
 
 def write_council_status(
@@ -191,7 +188,7 @@ def write_council_status(
     active_providers: list[str] | None = None,
 ) -> dict[str, Any]:
     with _STATUS_LOCK:
-        payload = load_council_status(status_token) or {}
+        payload = _read_status(council_status_json_path(status_token)) or {}
         payload["status"] = status
         if task_text is not None:
             payload["task_text"] = task_text
@@ -217,6 +214,9 @@ def write_council_status(
             payload["active_provider"] = active_provider
         if active_providers is not None:
             payload["active_providers"] = active_providers
+        if status in _ENDED_EARLY:
+            _close_open_parts(payload, status)
+            payload["completed_at"] = payload.get("completed_at") or now_iso()      # or its seconds count on for ever
         return _write_status(status_token, payload)
 
 
@@ -229,7 +229,6 @@ def init_council_run_state(
     metadata: dict[str, Any] | None = None,
     council_id: str | None = None,
     runner_pid: int | None = None,
-    runner_pgid: int | None = None,
     member_models: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     member_models = member_models or {}
@@ -249,7 +248,7 @@ def init_council_run_state(
         "review_path": None,
         "error": None,
         "runner_pid": runner_pid,
-        "runner_pgid": runner_pgid,
+        "quiet_for_at_most": _STALE_RUNNING_SECONDS,
         "metadata": metadata or {},
     }
     # Opportunistic GC on every council launch — keeps the status dir
@@ -269,8 +268,8 @@ def _existing_member_model(payload: dict[str, Any], provider: str) -> str | None
 
 def start_member_progress(status_token: str, provider: str, *, model: str | None = None) -> None:
     with _STATUS_LOCK:
-        payload = load_council_status(status_token)
-        if not payload:
+        payload = _read_status(council_status_json_path(status_token))
+        if not payload or payload.get("status") != "running":       # stopped meanwhile: nothing starts in it any more
             return
         members = dict(payload.get("members") or {})
         active = list(payload.get("active_providers") or [])
@@ -291,7 +290,7 @@ def update_member_progress(
     status_token: str, provider: str, response_text: str, *, model: str | None = None,
 ) -> None:
     with _STATUS_LOCK:
-        payload = load_council_status(status_token)
+        payload = _read_status(council_status_json_path(status_token))
         if not payload:
             return
         members = dict(payload.get("members") or {})
@@ -301,7 +300,6 @@ def update_member_progress(
             "model": model or _existing_member_model(payload, provider),
             "reasoning_summary": _extract_reasoning_summary(response_text),
             "response_text": response_text,
-            "response_html": render_markdown(response_text),
         }
         active = [item for item in (payload.get("active_providers") or []) if item != provider]
         payload["members"] = members
@@ -313,15 +311,15 @@ def update_member_progress(
 def update_member_failure(
     status_token: str, provider: str, error_text: str, *, model: str | None = None,
 ) -> None:
-    # The member-failure detail is painted VERBATIM as the failed row's
-    # reasoning_summary on the live council page / launchpad running card. Several
+    # The member-failure detail is shown VERBATIM as the failed member's
+    # reasoning_summary in the council's status. Several
     # callers pass a raw `str(exc)` (council_runner member/chain exception paths)
     # or `result.stderr`, which can carry an absolute filesystem path / [Errno N]
     # / a Python type name. Sanitize at this SINK — the one choke point every
     # caller flows through — so no leak reaches the painted member row (#43102d25).
     safe_text = safe_error_message(error_text, fallback="Provider failed.")
     with _STATUS_LOCK:
-        payload = load_council_status(status_token)
+        payload = _read_status(council_status_json_path(status_token))
         if not payload:
             return
         members = dict(payload.get("members") or {})
@@ -346,17 +344,15 @@ def update_synthesis_progress(
     routing_label: dict[str, Any] | None = None,
 ) -> None:
     with _STATUS_LOCK:
-        payload = load_council_status(status_token)
-        if not payload:
+        payload = _read_status(council_status_json_path(status_token))
+        if not payload or (status == "running" and payload.get("status") != "running"):
             return
         synthesis: dict[str, Any] = {
             "status": status,
             "updated_at": now_iso(),
         }
         if output_text:
-            cleaned = _strip_routing_fence(output_text)
-            synthesis["response_text"] = cleaned
-            synthesis["response_html"] = render_markdown(cleaned)
+            synthesis["response_text"] = _strip_routing_fence(output_text)
         if routing_label is not None:
             synthesis["routing_label"] = routing_label
         payload["synthesis"] = synthesis
@@ -372,10 +368,11 @@ def _strip_routing_fence(text: str) -> str:
     import re
 
     return re.sub(
-        r"```routing-json\s*\n.*?\n```\s*$",
+        # The last block only, not from the first one on, in every spelling the verdict is read from.
+        r"```\s*routing[-_ ]?json\s*\n(?:(?!```).)*?\n\s*```\s*$",
         "",
         text,
-        flags=re.DOTALL,
+        flags=re.DOTALL | re.IGNORECASE,
     ).rstrip()
 
 
@@ -389,7 +386,7 @@ def finalize_council_run_state(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     with _STATUS_LOCK:
-        payload = load_council_status(status_token)
+        payload = _read_status(council_status_json_path(status_token))
         if not payload:
             return None
         payload["status"] = status

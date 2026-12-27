@@ -64,7 +64,7 @@ def test_a_kernel_of_only_vacuous_tests_is_not_relevant(repo):
     cwd, diff = repo
     out = verify([_crit("t_old", "test_old.py")], diff, "", cwd, run_panel=False)
     assert out["kernel"]["green"] is True and out["kernel"]["relevant"] is False
-    assert out["triage"] == "READ" and "does not exercise" in out["reason"]
+    assert out["triage"] == "READ" and "no blocking test was seen to depend on this change" in out["reason"]
 
 
 def test_a_red_test_still_stops_whatever_the_measurement(repo):
@@ -81,10 +81,13 @@ def test_relevance_stays_declared_when_nothing_can_be_measured(repo):
     out = verify([_crit("t_old", "test_old.py")], tests_only, "", cwd, run_panel=False)
     assert out["differential"]["ran"] is False and "only test files" in out["differential"]["reason"]
     assert out["kernel"]["relevant"] is True and out["kernel"]["relevance_basis"] == "declared"
+    assert out["unverified"] == ["t_old"]           # nothing showed that it depends on the change
     stale = diff.replace("return (a or 0) + (b or 0)", "return (a or 0) + (b or 9)")
     out = verify([_crit("t_none", "test_none.py")], stale, "", cwd, run_panel=False)
     assert out["differential"]["ran"] is False and "reverse-apply" in out["differential"]["reason"]
-    assert out["kernel"]["relevance_basis"] == "declared"
+    assert out["kernel"]["relevance_basis"] == "declared" and out["unverified"] == ["t_none"]
+    bare = "".join(ln for ln in diff.splitlines(keepends=True) if not ln.startswith("diff --git "))
+    assert verify([_crit("t_none", "test_none.py")], bare, "", cwd, run_panel=False)["unverified"] == ["t_none"]
 
 
 def test_switched_off_it_does_not_run(repo):
@@ -151,3 +154,49 @@ def test_a_relative_cwd_measures_like_an_absolute_one(repo, monkeypatch):
                  run_panel=False)
     assert out["differential"]["ran"] is True
     assert out["differential"]["status"] == {"t_none": "detects", "t_old": "vacuous"}
+
+
+def test_a_test_that_never_uses_the_changed_code_does_not_count(repo):
+    """`true` stayed green without the change and with its files gone, and kept the relevance its caller declared:
+    with three approving labs the reason said would_skip (sweep of 1.8.0). MUTATION: take not_loaded out of
+    differential._MEASURED."""
+    cwd, diff = repo
+    out = verify([{"id": "t", "kind": "test", "statement": "s", "command": "true"}], diff, "", cwd, run_panel=False)
+    assert out["differential"]["status"] == {"t": "not_loaded"} and out["kernel"]["relevant"] is False
+    assert out["unverified"] == ["t"] and "no blocking test was seen to depend" in out["reason"]
+
+
+@pytest.mark.parametrize("ignored", [True, False])
+def test_what_one_run_leaves_behind_does_not_decide_the_next(repo, ignored):
+    """The control run made the file, the run without the change found it and failed, so any change at all was
+    'detected'. MUTATION: take a copy.restore() out of differential.measure."""
+    cwd, diff = repo
+    if ignored:
+        (cwd / ".gitignore").write_text("flag\n")
+    made = differential.measure([("t", "test ! -e flag && touch flag")], diff, cwd)
+    assert made["status"] == {"t": "not_loaded"}, made
+
+
+def test_a_clean_tree_check_does_not_detect_the_revert(repo):
+    """Taking the change out made the copy dirty, and that was read as the test noticing the change."""
+    cwd, diff = repo
+    _git(cwd, "commit", "-qm", "after")
+    assert differential.measure([("t", "git diff --quiet HEAD")], diff, cwd)["status"] == {"t": "vacuous"}
+
+
+def test_a_later_test_may_need_what_an_earlier_one_built(repo):
+    cwd, diff = repo
+    (cwd / ".gitignore").write_text("built.py\n")
+    m = differential.measure([("build", "cp calc.py built.py"),
+                              ("t", f"{PY} -c 'import built; assert built.add(None, 3) == 3'")], diff, cwd)
+    assert m["status"]["t"] == "detects", m
+
+
+def test_outside_git_the_copy_is_made_again(tmp_path):
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return (a or 0) + b\n")
+    diff = ("diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n"
+            "-    return a + b\n+    return (a or 0) + b\n")
+    m = differential.measure([("made", "test ! -e flag && touch flag"),
+                              ("t", f"{PY} -c 'import calc; assert calc.add(None, 3) == 3'")], diff, tmp_path)
+    assert m["status"] == {"made": "not_loaded", "t": "detects"}, m
+    assert not (tmp_path / "flag").exists()

@@ -17,16 +17,6 @@ labels: enhancement
 
 <!-- If you've already poked at the code, name the file/module. Optional. -->
 
-- [ ] New MCP tool
-- [ ] New CLI subcommand
-- [ ] Launchpad UI affordance
-- [ ] Chrome extension capture surface
-- [ ] Council mechanic (chairman, member, chain mode)
-- [ ] Cortex / picks / routing layer
-- [ ] Lens pipeline / `lens-build`
-- [ ] Provider adapter (Cursor / Windsurf / Aider / Cline / OpenCode / …)
-- [ ] Something else
-
 ## Alternatives you've considered
 
 <!-- Are you already doing this with grep + jq + a shell alias? That's

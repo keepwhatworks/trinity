@@ -92,6 +92,29 @@ class TestItDegradesWithoutInventing:
         assert parse_claude_json(bad) is None
 
 
+def test_a_failed_run_without_a_result_is_an_error_not_an_answer():
+    """error_max_turns has `errors` and no `result`. Its raw JSON used to pass as the member's answer."""
+    out = parse_claude_json(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                                        "errors": ["Maximum turns reached"]}))
+    assert (out["text"], out["is_error"]) == ("Maximum turns reached", True)
+    assert parse_claude_json('{"type":"result","is_error":true,"result":null,"errors":["x"]}')["text"] == "x"
+    assert parse_claude_json('{"type":"result","is_error":true}')["text"] == "failed, no reason given"
+
+
+@pytest.mark.parametrize("answer", ['{"answer": 1}', '{"is_error": "false", "answer": 1}', '{"is_error": true, "line": 3}'])
+def test_an_answer_that_happens_to_be_json_stays_an_answer(answer):
+    assert parse_claude_json(answer) is None
+
+
+def test_an_error_subtype_without_a_result_is_a_failed_run():
+    out = parse_claude_json('{"type":"result","subtype":"error_max_turns","is_error":false,"errors":[""]}')
+    assert (out["text"], out["is_error"]) == ("error_max_turns", True)
+
+
+def test_only_a_real_true_marks_a_failed_run():
+    assert parse_claude_json('{"result": "fine", "is_error": "false"}')["is_error"] is False
+
+
 class TestTheGuardIsNotTrippedByAHelper:
     """The consequence that made this urgent: the substitution guard drops a
     member whose echo disagrees with the pinned model."""

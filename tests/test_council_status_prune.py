@@ -38,7 +38,7 @@ class TestStatusFilePrune:
         d = _status_dir(home)
         d.mkdir(parents=True, exist_ok=True)
         old = d / "council_status_oldtoken.json"
-        old.write_text("{}", encoding="utf-8")
+        old.write_text('{"status_token": "oldtoken"}', encoding="utf-8")
         # Backdate the mtime to 30 days ago — well past the 14-day cutoff.
         ancient = time.time() - (30 * 24 * 3600)
         os.utime(old, (ancient, ancient))

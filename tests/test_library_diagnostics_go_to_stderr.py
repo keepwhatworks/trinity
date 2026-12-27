@@ -1,8 +1,7 @@
 """Library modules write diagnostics to stderr; stdout belongs to CLI and MCP JSON contracts (AGENTS.md). A
-long-lived MCP server speaks JSON-RPC on stdout, and a lens build runs inside it: me_builder's progress output
+long-lived MCP server speaks JSON-RPC on stdout, and a lens build's progress output
 once corrupted MCP parsing that way. Only `status --json` was checked (internal/rule-enforcement.md, 2026-10-26),
-and five bare print() calls had reached library code: the regression gate, the eval runner and the share-card
-install hint. Every print() outside the command layer now names its stream."""
+and five bare print() calls had reached library code. Every print() outside the command layer now names its stream."""
 from __future__ import annotations
 
 import ast
@@ -32,6 +31,6 @@ def test_no_library_module_prints_to_stdout():
             continue
         scanned += 1
         bad += [f"{rel}:{line}" for line in _bare_prints(p.read_text(encoding="utf-8"))]
-    assert scanned > 100, scanned                # the scan saw the real package
+    assert scanned > 30, scanned                 # the scan saw the real package
     assert not bad, ("library modules print to stdout, which the MCP server's JSON-RPC stream shares; "
                      "pass file=sys.stderr:\n  " + "\n  ".join(bad))

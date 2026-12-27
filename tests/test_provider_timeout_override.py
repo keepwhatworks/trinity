@@ -13,43 +13,22 @@ can buy headroom.
 
 from __future__ import annotations
 
-import importlib
+import os
+import subprocess
+import sys
+
+import pytest
 
 
-def _reload():
-    import trinity_local.providers as P
-
-    return importlib.reload(P)
-
-
-class TestTheCeilingIsOverridable:
-    def test_env_var_raises_it(self, monkeypatch):
-        monkeypatch.setenv("TRINITY_PROVIDER_TIMEOUT_SECONDS", "1500")
-        assert _reload().DEFAULT_PROVIDER_TIMEOUT_SECONDS == 1500.0
-
-    def test_default_is_unchanged_when_unset(self, monkeypatch):
-        monkeypatch.delenv("TRINITY_PROVIDER_TIMEOUT_SECONDS", raising=False)
-        assert _reload().DEFAULT_PROVIDER_TIMEOUT_SECONDS == 480.0
-
-    def test_garbage_falls_back_rather_than_crashing_the_council(self, monkeypatch):
-        monkeypatch.setenv("TRINITY_PROVIDER_TIMEOUT_SECONDS", "")
-        assert _reload().DEFAULT_PROVIDER_TIMEOUT_SECONDS == 480.0
-
-
-class TestASoloCouncilIsNotAContest:
-    def test_the_ledger_cannot_admit_a_one_member_council(self):
-        """The trust tally requires both sides occupied by DISTINCT labs.
-
-        This is what kept the fake council out of the per-model rates: with one
-        member there are no disagreed_claims, so nothing reaches the key. Pinned
-        because it is the invariant that made a timeout bug harmless instead of
-        silently moving a published number.
-        """
-        import pathlib
-
-        src = (pathlib.Path(__file__).resolve().parent.parent / "src" / "trinity_local"
-               / "disagreement_ledger.py").read_text()
-        assert "single lab arguing with itself" in src, (
-            "the both-sides-occupied guard is the thing standing between a "
-            "degraded council and the trust ledger — do not remove it"
-        )
+@pytest.mark.parametrize("value,seconds", [("1500", 1500.0), (None, 480.0), ("", 480.0)],
+                         ids=["raised", "unset", "empty"])
+def test_the_ceiling_is_read_from_the_environment(value, seconds):
+    """In a fresh interpreter: reloading the module here would leave other tests patching classes nothing uses."""
+    env = {k: v for k, v in os.environ.items() if k != "TRINITY_PROVIDER_TIMEOUT_SECONDS"}
+    if value is not None:
+        env["TRINITY_PROVIDER_TIMEOUT_SECONDS"] = value
+    out = subprocess.run(
+        [sys.executable, "-c", "from trinity_local.providers import DEFAULT_PROVIDER_TIMEOUT_SECONDS as s; print(s)"],
+        capture_output=True, text=True, env=env, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert float(out.stdout) == seconds

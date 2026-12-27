@@ -32,7 +32,7 @@ def test_a_diff_that_fits_reaches_readers_whole_deleted_files_included():
 def test_over_the_cap_a_deleted_file_reaches_readers_as_one_line():
     diff = _file("gone.py", 5000, deleted=True) + _file("kept.py", 3)
     shown, partial = V.reader_diff(diff, cap=2000)
-    assert partial == ""
+    assert "1 deleted file held is not shown" in partial      # the readers did not see what went
     assert "deleted file (5000 lines removed; contents not shown)" in shown
     assert "+new line 2" in shown and "-old line 1" not in shown
 
@@ -80,3 +80,17 @@ def test_code_reaches_the_readers_before_docs_and_tests():
     shown, partial = V.reader_diff(diff, cap=len(_file("src/pkg/core.py", 40)) + 10)
     assert "src/pkg/core.py" in shown.split("[verify:")[0]
     assert "README.md" in partial and "tests/test_x.py" in partial
+
+
+def test_one_oversized_document_reaches_the_readers_cut_not_empty():
+    """The split's empty first piece counted as shown, so the only file was left out whole. MUTATION: keep it."""
+    shown, partial = V.reader_diff(_file("docs/long.md", 5000), cap=2000)
+    assert "+new line 1" in shown and "cut at 2,000 characters" in partial
+
+
+def test_a_character_nobody_sees_is_shown_by_its_name():
+    """A zero-width space or a turned reading direction in a change looked like no change to every reader."""
+    shown, partial = V.reader_diff("diff --git a/x.py b/x.py\n-send('@path')\n+send('@\u200bpath')\n+a = '\u202eb'\n")
+    assert "+send('@<U+200B>path')" in shown and "+a = '<U+202E>b'" in shown and not partial
+    family = "\U0001f468\u200d\U0001f469"
+    assert family in V.reader_diff(f"diff --git a/x b/x\n+{family}\n")[0], "an emoji built from two is left whole"

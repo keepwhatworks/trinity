@@ -279,8 +279,10 @@ class TestMemberLensConditioning:
         from trinity_local.council_runtime import render_member_prompt
         bundle, _ = _bundle_and_members()
         prompt = render_member_prompt(bundle)
-        assert "prefer pole-1a over pole-1b" in prompt  # lean direction: pole_a wins
-        assert "FIRST pole" in prompt
+        assert "pole-1a ↔ pole-1b" in prompt
+        # A tension is two goods the user trades both ways (lens._TENSIONS_PROMPT). "They consistently choose the
+        # first" was false, and told every member to lean one way.
+        assert "each side at the other's cost" in prompt and "FIRST pole" not in prompt
         assert "Never sacrifice correctness" in prompt  # the generation-side quality guard
         assert "Evidence for tension" not in prompt      # compact block, not raw lens.md
 
@@ -293,7 +295,7 @@ class TestMemberLensConditioning:
         from trinity_local.council_runtime import render_member_prompt
         bundle, _ = _bundle_and_members()
         prompt = render_member_prompt(bundle)
-        assert "prefer pole-1a" not in prompt and "FIRST pole" not in prompt
+        assert "pole-1a" not in prompt and "Shape your answer for THIS user" not in prompt
 
     def test_no_lens_keeps_prompt_clean(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
@@ -301,7 +303,7 @@ class TestMemberLensConditioning:
         from trinity_local.council_runtime import render_member_prompt
         bundle, _ = _bundle_and_members()
         prompt = render_member_prompt(bundle)
-        assert "FIRST pole" not in prompt
+        assert "Shape your answer for THIS user" not in prompt
         assert "Task:" in prompt
 
     def test_tension_cap_six_members(self, tmp_path, monkeypatch):
@@ -311,5 +313,5 @@ class TestMemberLensConditioning:
         from trinity_local.council_runtime import render_member_prompt
         bundle, _ = _bundle_and_members()
         prompt = render_member_prompt(bundle)
-        assert "prefer pole-6a over pole-6b" in prompt
+        assert "pole-6a ↔ pole-6b" in prompt
         assert "pole-7a" not in prompt

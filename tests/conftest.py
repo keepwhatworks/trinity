@@ -1,31 +1,21 @@
 """Shared test fixtures for trinity-local."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-# A runner with no real embedder runs the suite on the TF-IDF stub, through the test/CI escape hatch the product
-# reserves for exactly this (embeddings.require_real_embedder). Public CI installs `.[test]`, which has neither
-# backend, and never set it: 16 lens and ledger tests refused there, as the product should outside tests
-# (measured on 3.10, 3.11 and 3.12, 2026-10-26). Where a real backend is installed nothing changes. Set before any
-# test imports trinity_local.embeddings, which picks its backend at import.
-if not any(importlib.util.find_spec(m) for m in ("mlx_embeddings", "sentence_transformers")):
-    os.environ.setdefault("TRINITY_DISABLE_MLX", "1")
-
 # Tests never touch the real ~/.trinity (AGENTS.md; internal/rule-enforcement.md found nothing enforcing it,
 # 2026-10-26). A run with no TRINITY_HOME, as public CI's and CONTRIBUTING's plain `pytest -q` are, gets a fresh
-# temporary home, removed at the end; a run pointed at the real home stops before any test. (Two real_corpus
-# topology classes read Path.home()/.trinity/memories/topics.json directly and read-only; the rest of the
-# real_corpus tests take the real_corpus_home fixture below, which reads a COPY.)
+# temporary home, removed at the end; a run pointed at the real home stops before any test.
 _SESSION_HOME: str | None = None
 
 
@@ -38,6 +28,15 @@ def pytest_configure(config):
     elif Path(home).expanduser().resolve() == (Path.home() / ".trinity").resolve():
         pytest.exit("TRINITY_HOME points at the real ~/.trinity; the suite runs only against an isolated home "
                     "(TRINITY_HOME=$(mktemp -d) pytest ...)", returncode=4)
+    # Repositories made by tests are not the user's: without this they are signed with the user's own key, run the
+    # user's hooks, and, when a commit hook starts the suite, are written into the repository being committed to.
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        os.environ.pop(name, None)
+    os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+    # A shell starts `pytest ... &` with Ctrl-C ignored, every program started from here inherits that, and Trinity
+    # leaves an ignored signal ignored: the tests that press Ctrl-C would wait for nothing.
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     _snapshot_real_config()
 
 
@@ -133,7 +132,7 @@ def pytest_collection_modifyitems(config, items):
     if selected_marker:
         return
     skip_slow = pytest.mark.skip(
-        reason="slow test (real Chrome / MLX / provider subprocess). "
+        reason="slow test (browser or provider subprocess). "
         "Run with TRINITY_SLOW=1 or `pytest -m slow`."
     )
     for item in items:
@@ -141,26 +140,7 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_slow)
 
 
-# ───────────────────────────────────────────────────────────────────────
-# Measured-run snapshot (2026-07-31)
-#
-# The published test count used to be FABRICATED: scripts/render_docs.py
-# ran `pytest --collect-only -q`, scraped "N tests collected", then
-# subtracted a hardcoded 4 for "skipped". `--collect-only` never emits a
-# skip summary (skips are a RUNTIME outcome), so the fallback constant
-# always fired and every doc surface published `collected - 4` as
-# "N tests passing + 4 skipped" — two numbers nothing had observed.
-#
-# Fix: the only place that KNOWS the run outcome is the run itself.
-# This hook writes what the terminal summary actually counted; render_docs
-# reads that file and REFUSES (raises) when it is missing, stale, or from
-# a red run. No fallback constants — an unmeasured number is an error,
-# not a default.
-# ───────────────────────────────────────────────────────────────────────
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_TESTS_DIR = _REPO_ROOT / "tests"
-RUN_SNAPSHOT_PATH = _REPO_ROOT / "test-run-snapshot.json"
 
 # The public export (internal/export_public_repo.py) drops internal/, CLAUDE.md and .claude/. A test that reads
 # them is marked private_only; a file of nothing else goes on the export's EXCLUDE_TESTS instead. Public CI sat
@@ -170,151 +150,56 @@ private_only = pytest.mark.skipif(not PRIVATE_TREE, reason="reads the private tr
                                                            "which the public export drops")
 
 
-def _is_whole_suite_run(config) -> bool:
-    """True only when this invocation selects the DEFAULT whole suite.
-
-    A partial run (``pytest tests/test_foo.py``, ``-k``, ``-m``, ``--lf``)
-    must never overwrite the snapshot, or the published headline silently
-    becomes "the 12 tests I happened to run". Explicit paths are allowed
-    only when they name the repo root or ``tests/`` itself, because
-    ``pytest tests/ -v`` is the documented dev command.
-    """
-    if getattr(config.option, "collectonly", False):
-        return False  # nothing ran; there is no outcome to record
-    for opt in ("keyword", "markexpr", "last_failed", "failed_first"):
-        if getattr(config.option, opt, None):
-            return False
-    # Use config.args (pytest's PARSED positional paths), never
-    # invocation_params.args (the raw argv). Walking raw argv and skipping
-    # anything that starts with "-" misreads an OPTION'S VALUE as a test path:
-    # `-p no:cacheprovider` made this function resolve "no:cacheprovider" as a
-    # path, find it outside the repo root, and return False. That silently
-    # disqualified the exact command the trinity-discipline skill documents as
-    # the gate, so a red snapshot could never be cleared by running the
-    # prescribed fix — the advice-closure failure this repo has a guard class
-    # for. Any option taking a value (-p/-k/-m/-n/-c/-o/--rootdir) hit it.
-    base = Path(getattr(config.invocation_params, "dir", _REPO_ROOT))
-    for arg in getattr(config, "args", []) or []:
-        candidate = Path(str(arg).split("::", 1)[0])
-        if not candidate.is_absolute():
-            candidate = base / candidate
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            return False
-        if resolved not in (_REPO_ROOT, _TESTS_DIR):
-            return False
-    return True
+# No test starts a real provider: each call spends the user's subscription and sends a prompt out. A test that means to
+# fake one can miss (2026-12-22: a reloaded module left the fake on a dead class, and one test ran real councils for six
+# minutes), so the refusal sits where the program starts. A fake CLI in a temporary directory is fine, and so are the
+# subcommands that only report. A test marked slow may start one; those run only when asked for by name.
+_PROVIDER_PROGRAMS = {"claude", "codex", "agy", "gemini"}
+_REPORT_ONLY = {"--version", "--help", "features", "mcp"}
+_real_popen_init = subprocess.Popen.__init__
+_refused: list[str] = []
+_provider_allowed = False
 
 
-def _test_skips(reports) -> int:
-    """Skipped TESTS. A file skipped while it is imported (pytest.skip(allow_module_level=True), a module-level
-    importorskip) leaves a collect-time report under "skipped" but is never selected, so counting it made the
-    snapshot's outcomes outnumber its selected tests. In the public export two files skip that way, and every
-    whole-suite run there wrote a snapshot the next run's coherence check refused (2026-10-26)."""
-    return sum(1 for r in reports if getattr(r, "when", None) != "collect")
+def real_provider(args: Any, env: dict[str, str] | None = None) -> str | None:
+    """The installed provider program `args` would start, or None."""
+    argv = [str(a) for a in args] if isinstance(args, (list, tuple)) else str(args).split()
+    if not argv or Path(argv[0]).name not in _PROVIDER_PROGRAMS or (len(argv) > 1 and argv[1] in _REPORT_ONLY):
+        return None
+    exe = shutil.which(argv[0], path=(env if env is not None else os.environ).get("PATH"))
+    # Resolved, so a link in a temporary directory to the installed program still counts as the installed program.
+    if exe is None or Path(tempfile.gettempdir()).resolve() in Path(exe).resolve().parents:
+        return None
+    return exe
 
 
-def pytest_terminal_summary(terminalreporter, exitstatus, config):
-    """Record the OBSERVED outcome of a whole-suite run to disk.
-
-    Written on green AND red runs — the file carries ``exit_status`` and
-    ``failed``/``errors`` so the consumer can refuse a red run rather
-    than the run being unable to report itself (which would deadlock:
-    a stale-snapshot guard could never be cleared).
-    """
-    if not _is_whole_suite_run(config):
-        return
-    stats = terminalreporter.stats
-
-    def _n(key: str) -> int:
-        return len(stats.get(key, []))
-
-    selected = int(getattr(terminalreporter, "_numcollected", 0))
-    deselected = _n("deselected")
-    snapshot = {
-        # How the numbers were produced — a count is only meaningful
-        # alongside the invocation that produced it.
-        "invocation": "pytest -q (default shard)"
-        if os.environ.get("TRINITY_SLOW") != "1"
-        else "TRINITY_SLOW=1 pytest -q (full shard)",
-        "trinity_slow": os.environ.get("TRINITY_SLOW") == "1",
-        "exit_status": int(exitstatus),
-        # What the terminal summary actually counted.
-        "collected": selected + deselected,
-        "selected": selected,
-        "deselected": deselected,
-        "passed": _n("passed"),
-        "failed": _n("failed"),
-        "errors": _n("error"),
-        "skipped": _test_skips(stats.get("skipped", [])),
-        "xfailed": _n("xfailed"),
-        "xpassed": _n("xpassed"),
-        "measured_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-    }
-    try:
-        previous = json.loads(RUN_SNAPSHOT_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        previous = None
-    if isinstance(previous, dict):
-        # Keep the diff quiet: only rewrite when a NUMBER moved, so a
-        # no-op re-run doesn't churn a tracked file with a new timestamp.
-        comparable = {k: v for k, v in snapshot.items() if k != "measured_at"}
-        if all(previous.get(k) == v for k, v in comparable.items()):
-            return
-    try:
-        RUN_SNAPSHOT_PATH.write_text(
-            json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-    except OSError:
-        pass  # a read-only checkout must not fail the suite over bookkeeping
+def _guarded_popen_init(self, args, *rest, **kwargs):
+    exe = None if _provider_allowed else real_provider(args, kwargs.get("env"))
+    if exe:
+        _refused.append(exe)
+        raise RuntimeError(f"a test tried to start the real {exe}")
+    return _real_popen_init(self, args, *rest, **kwargs)
 
 
-_NM_MANIFEST_NAME = "local.trinity.capture.json"
+subprocess.Popen.__init__ = _guarded_popen_init
 
 
-def _real_native_messaging_manifests() -> list[Path]:
-    """The developer's REAL Chrome/Edge native-messaging host manifests, from
-    the actual home dir (Path.home() is still real at session-collection time).
-    Best-effort — returns [] if the install module can't be imported."""
-    try:
-        from trinity_local.commands.install import _native_messaging_dirs
-
-        return [
-            d / _NM_MANIFEST_NAME
-            for _label, d in _native_messaging_dirs(["chrome", "edge"])
-            if not str(d).startswith("registry:")
-        ]
-    except Exception:
-        return []
-
-
-@pytest.fixture(autouse=True, scope="session")
-def _protect_real_native_messaging_manifests():
-    """Snapshot the user's real native-messaging host manifests before the test
-    session and restore any that a test clobbers.
-
-    Without this, a test that registers the capture host without isolating
-    Path.home() overwrites the user's real Chrome manifest — pointing `path`
-    at a now-deleted pytest tmp dir and `allowed_origins` at a fake extension
-    id — silently killing browser capture until a reinstall (#265, found
-    2026-05-30 when a stale May-29 test run had broken live capture). This
-    makes `pytest` safe to run on a machine with Trinity installed.
-    """
-    snapshots: dict[Path, bytes] = {}
-    for p in _real_native_messaging_manifests():
-        try:
-            if p.exists():
-                snapshots[p] = p.read_bytes()
-        except Exception:
-            pass
+@pytest.fixture(autouse=True)
+def _no_real_provider(request):
+    """Fail the test that tried, even when the code under test turned the refusal into a failed member."""
+    global _provider_allowed
+    _provider_allowed = request.node.get_closest_marker("slow") is not None
+    _refused.clear()
     yield
-    for p, data in snapshots.items():
-        try:
-            if not p.exists() or p.read_bytes() != data:
-                p.write_bytes(data)  # a test clobbered it — heal silently
-        except Exception:
-            pass
+    _provider_allowed = False
+    if _refused:
+        pytest.fail(f"this test tried to start a real provider: {sorted(set(_refused))}")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_model_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What agy serves changes from day to day (2026-12-27: all of Gemini 3.8 gone), and no test may change with it."""
+    monkeypatch.setattr("trinity_local.setup_check.agy_listed_models", lambda timeout=0: [])
 
 
 @pytest.fixture(autouse=True)
@@ -326,44 +211,9 @@ def _no_real_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _disable_cold_start_autoscan(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block the MCP cold-start auto-scan from firing during tests.
-
-    Without this, ``cold_start.is_cold_start()`` reads ``Path.home()`` to
-    look for ``~/.claude``, ``~/.codex`` etc — i.e., the developer's
-    real corpus — and would either scan it (slow + unexpected) or skip
-    based on whatever happens to be on the machine (flaky). Tests opt
-    in to cold-start behavior by clearing this var inside their own
-    monkeypatch.
-    """
+def _no_background_transcript_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A council or a tool call starts the daily transcript pass, which would read this machine's own history."""
     monkeypatch.setenv("TRINITY_AUTOSCAN_DISABLED", "1")
-
-
-@pytest.fixture
-def real_corpus_home(monkeypatch: pytest.MonkeyPatch) -> Path:
-    """TRINITY_HOME pointed at TRINITY_REAL_CORPUS, a COPY of a real ~/.trinity, for the
-    real_corpus tests that check the real data distribution through the normal readers.
-
-    Under the isolated home every one of them could only skip, with a reason that read
-    like a fact about the data ("corpus too small (0)"). They are the only checks against
-    a real distribution, so they are opt-in rather than deleted (amd_0619):
-
-        cp -R ~/.trinity /tmp/trinity-copy
-        TRINITY_REAL_CORPUS=/tmp/trinity-copy pytest -m real_corpus
-
-    The live ~/.trinity is refused: tests never point at it.
-    """
-    copy = os.environ.get("TRINITY_REAL_CORPUS")
-    if not copy:
-        pytest.skip("real-data check: set TRINITY_REAL_CORPUS to a copy of a real ~/.trinity "
-                    "and run `pytest -m real_corpus`")
-    path = Path(copy).expanduser().resolve()
-    if path == (Path.home() / ".trinity").resolve():
-        pytest.fail("TRINITY_REAL_CORPUS points at the live ~/.trinity; give it a copy")
-    if not path.is_dir():
-        pytest.skip(f"TRINITY_REAL_CORPUS={copy} is not a directory")
-    monkeypatch.setenv("TRINITY_HOME", str(path))
-    return path
 
 
 @pytest.fixture(scope="module")
@@ -382,13 +232,8 @@ def render_docs_module():
 def tmp_state_dir(tmp_path: Path) -> Path:
     """Create a temporary state directory mimicking trinity-local's ~/.trinity/ layout."""
     state = tmp_path / "trinity_home"
-    # `watcher` was here historically but watcher_dir() retired
-    # 2026-05-17 (see state_paths.py L217). The fixture kept creating
-    # the dir long after — harmless but dead, and the post-launch
-    # consistency loop caught it 2026-05-23.
     for sub in [
-        "todos", "actions", "prompt_bundles", "council_outcomes",
-        "task_sync", "portal_pages", "review_pages",
+        "prompt_bundles", "council_outcomes", "portal_pages", "review_pages",
     ]:
         (state / sub).mkdir(parents=True)
     return state
@@ -679,3 +524,23 @@ def cowork_session_dir(tmp_path: Path) -> Path:
         for entry in COWORK_AUDIT_LINES:
             f.write(json.dumps(entry) + "\n")
     return meta_path
+
+
+@pytest.fixture(autouse=True)
+def _nothing_remembered_from_another_test():
+    """A usage limit and a `--config` are remembered for the life of the process."""
+    from trinity_local import config, provider_quota
+    provider_quota.clear()
+    config.choose_config(None)
+    yield
+    provider_quota.clear()
+    config.choose_config(None)
+
+
+@pytest.fixture(autouse=True)
+def _no_run_stays_stopped():
+    """A test that stops a run stops its whole process (children.stop_all): later tests start programs again."""
+    yield
+    from trinity_local import children
+    for group in list(children._GROUPS):
+        group.stopped = False

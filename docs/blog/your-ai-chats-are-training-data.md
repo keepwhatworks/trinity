@@ -1,5 +1,4 @@
 ---
-class: aspirational
 title: "Your AI chats are someone else's training data. I built a local layer that keeps mine, and turns them into a model of my taste."
 published: true
 description: "Every correction you make teaches a model what you want, and you give that signal away. I built a local layer that reads the same chats on your own machine and builds a model of your taste that you own. Nothing uploads."
@@ -31,7 +30,7 @@ I didn't want to stop using the models. I wanted to stop being the only one in t
 
 The constraint was absolute. Nothing uploads.
 
-Trinity reads the transcripts already on your disk. Claude Code, Codex, and Antigravity write session logs locally, and a small browser extension captures your claude.ai, chatgpt.com, and Gemini chats *to your own machine* as you use them. No server, no account, no API key.
+Trinity reads the transcripts already on your disk. Claude Code, Codex, and Antigravity write session logs locally, and you can import your ChatGPT, Claude, and Gemini exports. No server, no account, no API key.
 
 Then it does what the labs do, except the output is yours. It mines the corrections, the moments you rewrote, redirected, rejected, and builds a *lens*. A small, readable model of how you think.
 Every piece runs on your hardware. The embedding model downloads once and never phones home. There are no LLM calls anywhere except the ones you explicitly trigger, and those ride your own subscriptions.
@@ -57,5 +56,5 @@ So I built it on my side. My transcripts never leave my machine. The model of my
 And the models I pay for are finally the thing I rent. Not the thing that quietly owns the most valuable artifact in the whole exchange.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/keepwhatworks/trinity/main/scripts/install.sh | bash
+curl -LsSf https://keepwhatworks.com/install.sh | sh
 ```

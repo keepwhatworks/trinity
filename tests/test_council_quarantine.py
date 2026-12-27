@@ -15,17 +15,16 @@ import json
 import pytest
 
 from trinity_local import council_runtime
+from trinity_local.council_schema import CouncilMemberResult, CouncilOutcome
 from trinity_local.state_paths import trinity_home
 
 
-def _outcome(**kw):
-    o = type("O", (), {})()
-    o.council_run_id = kw.get("cid", "council_test123")
-    o.synthesis_output = kw.get("synth", "PART 1\nthe chairman said things but emitted no fence")
-    o.routing_label = kw.get("label")
-    o.primary_provider = "claude"
-    o.primary_model = "claude-opus-5"
-    return o
+def _outcome(cid="council_test123", label=None):
+    return CouncilOutcome(
+        council_run_id=cid, bundle_id="bundle_t", task_cluster_id="tc_t",
+        primary_provider="claude", primary_model="claude-opus-5",
+        member_results=[CouncilMemberResult(provider="codex", output_text="the answer codex gave")],
+        synthesis_output="PART 1\nthe chairman said things but emitted no fence", routing_label=label)
 
 
 class TestQuarantine:
@@ -43,6 +42,7 @@ class TestQuarantine:
         rec = json.loads(q.read_text())
         assert "emitted no fence" in rec["synthesis_output"]
         assert rec["primary_model"] == "claude-opus-5", "need the model to attribute the failure"
+        assert rec["member_results"][0]["output_text"] == "the answer codex gave", "a paid-for answer was lost"
 
     def test_quarantine_failure_never_masks_the_refusal(self, tmp_path, monkeypatch):
         """Diagnostics must not become a new failure mode."""

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from trinity_local.adapters import AdapterStatus, check_adapter, _count_transcripts
 
 
@@ -64,6 +66,20 @@ class TestCheckAdapter:
         assert status.provider == "testprov"
         assert status.installed is False
         assert status.error is not None
+
+    @pytest.mark.parametrize("script, says", [
+        ("echo \"You've hit your usage limit\"", "failed (exit 0): You've hit"), ("echo boom >&2; exit 3", "failed (exit 3): boom"),
+        ("exit 0", "no output"), ("echo 2.1.9", None)])
+    def test_a_cli_that_is_there_and_fails_is_not_called_missing(self, tmp_path, monkeypatch, script, says):
+        """It said "not found in PATH" beside a line that counted the same CLI as ready; and a notice printed with
+        exit 0 passed for its version."""
+        cli = tmp_path / "somecli"
+        cli.write_text(f"#!/bin/sh\n{script}\n")
+        cli.chmod(0o755)
+        status = check_adapter({"provider": "p", "cli_name": "somecli", "version_args": [str(cli), "--version"],
+                                "transcript_root": lambda: tmp_path, "glob": "*.none"})
+        assert status.installed is True and (status.version == "2.1.9" if says is None else says in status.error)
+        assert "not found" not in (status.error or "")
 
     def test_desktop_app_missing(self, tmp_path):
         spec = {

@@ -1,15 +1,14 @@
 """Opt-in per-store retention (#7): TRINITY_STORE_CAP bounds the high-churn
-entity stores (todos / task_sync / prompt_bundles) that otherwise grow one
-record per council forever. Default OFF must be byte-identical to no retention.
+prompt_bundles store, which otherwise grows one record per council forever. Default OFF must be byte-identical to no retention.
 
 Mutation-proof: delete the `prune_store_to_cap` call in a writer and
-`test_cap_bounds_todos_store` reds (the store keeps growing past the cap).
+`test_every_council_is_saved_through_the_cap` reds.
 """
 from __future__ import annotations
 
 import time
 
-from trinity_local.state_paths import prune_store_to_cap, tasks_dir
+from trinity_local.state_paths import prune_store_to_cap
 
 
 def _write_n(directory, n):
@@ -70,43 +69,15 @@ class TestStoreRetention:
         monkeypatch.setenv("TRINITY_STORE_CAP", "5")
         assert prune_store_to_cap(tmp_path / "does_not_exist") == 0
 
-    def test_cap_bounds_todos_store(self, tmp_path, monkeypatch):
-        """END-TO-END through the real writer: with the cap armed, saving more
-        task records than the cap keeps the store bounded — and the LATEST write
-        always survives (it's the newest). Deleting the prune_store_to_cap call
-        in save_task_record reds this (the store grows past the cap)."""
+    def test_every_council_is_saved_through_the_cap(self, tmp_path, monkeypatch):
+        """End to end through the real writer: the store stays at the cap and the newest record survives."""
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
         monkeypatch.setenv("TRINITY_STORE_CAP", "5")
-        from trinity_local.council_runtime import create_prompt_bundle
-        from trinity_local.task_runtime import create_task_record, save_task_record
+        from trinity_local.council_runtime import create_prompt_bundle, save_prompt_bundle
+        from trinity_local.state_paths import prompt_bundles_dir
 
-        last_id = None
         for i in range(12):
-            bundle = create_prompt_bundle(task_cluster_id=f"c{i}", task_text=f"task {i}")
-            rec = create_task_record(bundle=bundle)
-            save_task_record(rec)
-            last_id = rec.task_id
-            time.sleep(0.001)  # keep mtimes strictly increasing
-
-        remaining = list(tasks_dir().glob("*.json"))
-        assert len(remaining) <= 5, (
-            f"store retention not enforced: {len(remaining)} records > cap 5 — "
-            "the prune_store_to_cap call in save_task_record is missing"
-        )
-        # The most recent record must still be readable (never pruned).
-        assert (tasks_dir() / f"{last_id}.json").exists()
-
-
-def test_both_capped_stores_wired():
-    """Static tripwire: both high-churn store writers (todos / prompt_bundles) call
-    prune_store_to_cap. Guards against a future refactor silently dropping the retention hook
-    from one of them. (task_sync/ was the third; nothing read it and its writer retired
-    2026-10-15.)"""
-    import inspect
-
-    from trinity_local import council_runtime, task_runtime
-
-    sources = inspect.getsource(task_runtime) + inspect.getsource(council_runtime)
-    assert sources.count("prune_store_to_cap(") >= 2, (
-        "expected both high-churn store writers (todos / prompt_bundles) to call prune_store_to_cap"
-    )
+            path = save_prompt_bundle(create_prompt_bundle(task_cluster_id=f"c{i}", task_text=f"task {i}"))
+            time.sleep(0.002)  # keep the file times strictly increasing
+        assert len(list(prompt_bundles_dir().glob("*.json"))) <= 5
+        assert path.exists()

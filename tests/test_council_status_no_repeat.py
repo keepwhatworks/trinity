@@ -30,39 +30,11 @@ def test_unparsed_fence_is_kept_as_the_only_record():
     assert _synthesis_for_agent(text, None) == text
 
 
-def test_cold_open_rides_only_the_first_response(monkeypatch):
-    from trinity_local import mcp_server
-
-    monkeypatch.setattr(mcp_server, "_COLD_OPEN_SHOWN", False)
-    monkeypatch.setattr("trinity_local.cold_start.cold_open_tension", lambda: "one tension")
-    first = json.loads(mcp_server._text({"x": 1})["text"])
-    second = json.loads(mcp_server._text({"x": 2})["text"])
-    assert first.get("lens_cold_open") == "one tension"
-    assert "lens_cold_open" not in second
-
-
-def test_a_cold_install_does_not_spend_the_one_showing(monkeypatch):
-    from trinity_local import mcp_server
-
-    monkeypatch.setattr(mcp_server, "_COLD_OPEN_SHOWN", False)
-    monkeypatch.setattr("trinity_local.cold_start.cold_open_tension", lambda: None)
-    mcp_server._text({"x": 1})
-    monkeypatch.setattr("trinity_local.cold_start.cold_open_tension", lambda: "later")
-    assert json.loads(mcp_server._text({"x": 2})["text"]).get("lens_cold_open") == "later"
-
-
 # ---- one builder, every path (council_10e38944ddbdb84c, amd_0266) ----------
 
 import asyncio  # noqa: E402
 
-import pytest  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def _reset_cold_open(monkeypatch):
-    """_COLD_OPEN_SHOWN is process-global; without a reset, test order decides."""
-    from trinity_local import mcp_server
-    monkeypatch.setattr(mcp_server, "_COLD_OPEN_SHOWN", False)
+  # noqa: E402
 
 
 def _fake_council(monkeypatch):

@@ -21,66 +21,49 @@ wrong — never for the council that dropped it.
 """
 from __future__ import annotations
 
-import inspect
-
-from trinity_local import council_runner as CR
+import pytest
 
 
-class TestTheAnswerIsPreserved:
-    def test_the_failure_payload_carries_the_answer(self):
-        src = inspect.getsource(CR)
-        assert '"answer_text": _text' in src, (
-            "a dropped member's answer must be preserved, or a wrong drop can only "
-            "be repaired by re-dispatching every member")
+@pytest.fixture
+def council(patch_trinity_home, monkeypatch):
+    """A real run whose Claude is pinned to one model and answers with another."""
+    from pathlib import Path
 
-    def test_it_also_records_how_much_was_preserved(self):
-        src = inspect.getsource(CR)
-        assert '"answer_chars"' in src, (
-            "an empty preserved answer and a missing one must be distinguishable")
+    from trinity_local.config import load_config
+    from trinity_local.council_runner import run_council
+    from trinity_local.council_runtime import create_prompt_bundle
+    from trinity_local.providers import ProviderResult
+    read = []
 
-    def test_the_detail_says_it_is_recoverable(self):
-        src = inspect.getsource(CR)
-        assert "recoverable by" in src and "re-synthesis" in src, (
-            "whoever reads this payload months later needs to know the text is there")
+    class Lab:
+        def __init__(self, cfg): self.name = cfg.name
+
+        def run(self, prompt, cwd):
+            if "synthesizer" in prompt.lower():
+                read.append(prompt)
+                return ProviderResult(provider=self.name, stderr="", returncode=0,
+                                      stdout='```routing-json\n{"winner":"codex","decision":"B"}\n```')
+            return ProviderResult(provider=self.name, stdout=f"PAID-FOR {self.name}", stderr="", returncode=0,
+                                  model_echo="claude-haiku-4-5" if self.name == "claude" else None)
+    monkeypatch.setattr("trinity_local.council_runner.make_provider", Lab)
+    out = run_council(config=load_config(), bundle=create_prompt_bundle(task_cluster_id="c", task_text="q", goal="g"),
+                      member_providers=["claude", "codex"], primary_provider="codex", cwd=Path(patch_trinity_home))
+    return out.outcome, read[0]
 
 
-class TestTheDroppedAnswerStaysOutOfTheCouncil:
+def test_the_failure_says_what_was_asked_what_answered_and_keeps_the_answer(council):
+    outcome, _ = council
+    (lost,) = outcome.metadata["member_failures"]
+    assert lost["reason"] == "model_substitution" and outcome.metadata["failed_members"] == ["claude"]
+    assert lost["answered"] == "claude-haiku-4-5" and lost["requested"].startswith("claude-")
+    assert lost["answer_text"] == "PAID-FOR claude" and lost["answer_chars"] == len("PAID-FOR claude")
+
+
+def test_the_dropped_answer_stays_out_of_the_council(council):
     """Preservation must not become participation."""
-
-    def test_output_text_is_still_emptied(self):
-        """AST, not a string slice. The first version of this test sliced source
-        text around the substitution marker and matched an `output_text=""` from
-        a DIFFERENT error path — so letting the dropped answer through to the
-        chairman passed it. A test that can match the wrong line is not a guard.
-
-        This finds the return statement that builds the substitution payload and
-        asserts on ITS keyword."""
-        import ast
-        tree = ast.parse(inspect.getsource(CR))
-        found = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Call):
-                continue
-            kws = {k.arg: k.value for k in node.value.keywords if k.arg}
-            payload = kws.get("error_payload")
-            if not isinstance(payload, ast.Dict):
-                continue
-            reasons = [v.value for k, v in zip(payload.keys, payload.values)
-                       if isinstance(k, ast.Constant) and k.value == "reason"
-                       and isinstance(v, ast.Constant)]
-            if "model_substitution" not in reasons:
-                continue
-            found.append(kws.get("output_text"))
-        assert found, "could not locate the substitution return; the branch moved"
-        for ot in found:
-            assert isinstance(ot, ast.Constant) and ot.value == "", (
-                "the substitution branch must pass output_text='' — a dropped member "
-                "that reaches the chairman is not dropped, it is laundered")
-
-    def test_the_member_is_still_recorded_as_failed(self):
-        src = inspect.getsource(CR)
-        assert "member_failures.append(execution.error_payload)" in src, (
-            "the council must still report itself degraded")
+    outcome, chairman_read = council
+    assert "PAID-FOR codex" in chairman_read and "PAID-FOR claude" not in chairman_read
+    assert [m.provider for m in outcome.member_results] == ["codex"]
 
 
 class TestTheGuardStillFiresOnlyWhenItShould:

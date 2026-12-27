@@ -1,34 +1,16 @@
-"""``trinity-local import-export PATH`` — bulk Takeout / web-export import (#148).
+"""`import-export PATH` reads a downloaded ChatGPT, Claude.ai or Gemini export into the prompt
+store; `export` zips the lens for backup.
 
-The retired ``seed-from-taste-terminal`` command (sunset 2026-05-27)
-required a personal-rig directory layout
-(``~/projects/taste-terminal/data/exports/...``). End users with their
-own Takeout / ChatGPT-export downloads have arbitrary paths, so they
-couldn't use it. This is its replacement.
-
-This command auto-detects the export type by probing structure:
-
-- File ``conversations.json`` with array of dicts containing
-  ``mapping`` → ChatGPT export
-- File ``conversations.json`` with array of dicts containing
-  ``chat_messages`` → Claude.ai export
-- File ``MyActivity.html`` (or directory containing one under
-  ``My Activity/Gemini Apps/``) → Gemini Takeout
-
-If the path is a directory, walks it looking for any of the above
-patterns. Each detected source is parsed and the SessionRecords are
-indexed via the shared Stage 0–1 pipeline in
-``src/trinity_local/ingest_helpers.py`` (``existing_prompt_node_ids``
-+ ``stage_session`` + ``flush_chunk``).
-
-This is the backend primitive the launchpad bulk-import UI will call.
-Slice 1 of task #148 ships the CLI; the launchpad UI follows as
-slice 2.
+The kind of export is read off its content: a `conversations.json` whose entries hold `mapping`
+is ChatGPT's, one with `chat_messages` is Claude.ai's, and a `MyActivity.html` is Gemini's from
+Google Takeout. A folder is searched for all three. Re-importing adds only what is new.
 """
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +20,6 @@ def register(subparsers):
         "import-export",
         help="Bulk-import a Takeout / web-export at any path. Auto-detects ChatGPT / Claude.ai / Gemini-Takeout (#148).",
     )
-    # Positional preserved for CLI ergonomics; `--path` mirror added so
-    # the capture-host action dispatcher (--flag VALUE shape) can fire
-    # this from the launchpad without a positional-arg special case.
     parser.add_argument(
         "path",
         nargs="?",
@@ -51,7 +30,7 @@ def register(subparsers):
         "--path",
         dest="path_flag",
         default=None,
-        help="Alias for the positional path arg. Used when invoked via capture-host action dispatch.",
+        help="Alias for the positional path arg.",
     )
     parser.add_argument(
         "--source", default=None,
@@ -67,38 +46,23 @@ def register(subparsers):
         help="Max sessions per detected source (default: all).",
     )
     parser.add_argument(
-        "--batch-size", type=int, default=64,
-        help="Embedding batch size (default 64).",
-    )
-    parser.add_argument(
-        "--dim", type=int, default=768,
-        help="Embedding dimension (default 768 — Nomic).",
-    )
-    parser.add_argument(
         "--progress", action="store_true",
         help=(
-            "Stream per-chunk progress lines to stderr "
-            "(default off — JSON on stdout stays clean for "
-            "the launchpad dispatch path)."
+            "Print a line to stderr after every 100 sessions "
+            "(default off; the JSON result is on stdout)."
         ),
     )
     parser.set_defaults(handler=handle_import_export)
 
-    # ── export: the backup sibling (blindspot fix 2026-07-04) ──────────────
-    # import-export IMPORTS raw histories; nothing exported the DERIVED taste
-    # state (lens registry evolution, ledger, scoreboards) — unrecoverable on
-    # disk loss because it isn't a pure projection of the raw corpus (it
-    # accumulates chairman namings + registry support over time).
     ex = subparsers.add_parser(
         "export",
-        help="Back up your derived taste state (memories/, core.md, me/, "
-             "scoreboard/, evals/) to a zip. Raw corpora (prompts/, "
-             "conversations/) are excluded — rebuildable via ingest. "
-             "Restore = unzip into ~/.trinity.",
+        help="Zip your lens (memories/, me/, core.md) for backup. Your prompts (prompts/, conversations/) are left "
+             "out because they are large. Copy them yourself: a CLI deletes its old transcripts, so for many "
+             "prompts Trinity holds the only copy. Restore by unzipping into ~/.trinity.",
     )
     ex.add_argument(
         "--out", default=None,
-        help="Output zip path (default: ./trinity-taste-export-<UTC timestamp>.zip).",
+        help="Output zip path (default: ./trinity-lens-export-<UTC timestamp>.zip).",
     )
     ex.set_defaults(handler=handle_export)
 
@@ -260,9 +224,6 @@ def _zero_yield_warnings(
 
 
 def handle_import_export(args):
-    # Accept either the positional path OR --path (capture-host
-    # action-dispatch path uses --path because the host's allowlist
-    # entry format is --flag VALUE pairs only).
     path_arg = args.path or getattr(args, "path_flag", None)
     if not path_arg:
         print(json.dumps({"ok": False, "error": "path is required (pass as positional or --path)"}, indent=2))
@@ -302,135 +263,104 @@ def handle_import_export(args):
         }, indent=2))
         return
 
-    # Ingest phase — shared chunked indexer in ingest_helpers.py
-    from ..ingest_helpers import (
-        existing_prompt_node_ids,
-        flush_chunk,
-        stage_session,
-    )
+    from ..incremental_ingest import store_turns
+    from ..ingest import iter_prompt_turns
+    from ..prompt_store import stored_prompts
 
-    existing_ids = existing_prompt_node_ids()
-    chunk: list[dict] = []
-    prompts_indexed = 0
-    windows_indexed = 0
-    transcripts_indexed = 0
-    sessions_indexed = 0
-    sessions_seen = 0
-
-    def _flush():
-        nonlocal prompts_indexed, windows_indexed, transcripts_indexed, sessions_indexed
-        if not chunk:
-            return
-        p, w, t = flush_chunk(chunk, existing_ids, dim=args.dim, batch_size=args.batch_size)
-        prompts_indexed += p
-        windows_indexed += w
-        transcripts_indexed += t
-        sessions_indexed += sum(
-            1 for s in chunk
-            if not s["already_indexed"] and s["keepers"]
-        )
-        if args.progress:
-            import sys
-            print(
-                f"  ingested {sessions_indexed} sessions / "
-                f"{prompts_indexed} prompts",
-                file=sys.stderr,
-                flush=True,
-            )
-        chunk.clear()
-
-    chunk_size_target = 32
-    per_source_counts: dict[str, int] = {}
+    known = stored_prompts()
+    seen: dict[str, int] = {}
+    prompts_indexed = sessions_indexed = 0
     for entry in detected:
         source = entry["source"]
-        path = Path(entry["path"])
-        n_for_source = 0
-        for session in _parse_for_source(source, path):
-            if args.limit is not None and n_for_source >= args.limit:
-                break
-            sessions_seen += 1
-            n_for_source += 1
-            staged = stage_session(session, existing_ids)
-            if staged is None:
-                continue
-            chunk.append(staged)
-            if len(chunk) >= chunk_size_target:
-                _flush()
-        per_source_counts[source] = per_source_counts.get(source, 0) + n_for_source
-
-    _flush()  # tail
+        seen.setdefault(source, 0)
+        sessions = _parse_for_source(source, Path(entry["path"]))
+        for session in sessions if args.limit is None else islice(sessions, max(args.limit - seen[source], 0)):
+            seen[source] += 1
+            added, _ = store_turns(iter_prompt_turns(session), known)
+            prompts_indexed += added
+            sessions_indexed += bool(added)
+            if args.progress and sum(seen.values()) % 100 == 0:
+                print(f"  read {sum(seen.values())} sessions, {prompts_indexed} new prompts", file=sys.stderr, flush=True)
 
     result: dict[str, Any] = {
         "ok": True,
         "detected": detected,
-        "per_source_sessions_seen": per_source_counts,
+        "per_source_sessions_seen": seen,
         "totals": {
-            "sessions_seen": sessions_seen,
+            "sessions_seen": sum(seen.values()),
             "sessions_indexed": sessions_indexed,
             "prompts_indexed": prompts_indexed,
-            "windows_indexed": windows_indexed,
-            "transcripts_indexed": transcripts_indexed,
         },
     }
-    # After a successful import, point the user at the next step. Building the
-    # lens is the actual value, and the bare index counts don't tell a non-coder
-    # what to do with their freshly-indexed history — the acquisition path
-    # otherwise dead-ends on a JSON object. Only emit when something landed; a
-    # zero-yield import gets the honest `warnings` below instead (#238), which is
-    # the more useful signal there.
     if prompts_indexed > 0:
         result["next_steps"] = [
-            "trinity-local lens         — build your taste lens from the imported history",
-            "trinity-local portal-html  — open the launchpad to see your lens and run a council",
+            "trinity-local lens         — build your lens from your history",
+            "trinity-local lens-show    — read it",
         ]
-    warnings = _zero_yield_warnings(detected, per_source_counts, args.limit, prompts_indexed)
+    warnings = _zero_yield_warnings(detected, seen, args.limit, prompts_indexed)
     if warnings:
         result["warnings"] = warnings
     print(json.dumps(result, indent=2))
 
 
-def handle_export(args):
-    """Zip the derived taste state. Deterministic membership: the four derived
-    roots + core.md; raw corpora excluded by design (rebuildable, huge)."""
+def _write_zip(files: list[tuple[Path, str]], out: Path | None) -> Path:
+    """Write the archive beside its place and move it there whole: a run that fails leaves an earlier backup as it
+    was. Only the user may read it. Without `out` it gets a name nobody has yet, also when two runs start at once."""
+    import os
+    import tempfile
     import zipfile
-    from pathlib import Path
-    from ..state_paths import trinity_home
     from ..utils import now_iso
 
+    fd, tmp = tempfile.mkstemp(dir=out.parent if out else Path.cwd(), prefix=".trinity-export-")      # 0600
+    try:
+        with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+            for path, name in files:
+                z.write(path, name)
+        name, n = f"trinity-lens-export-{now_iso().replace(':', '').replace('+0000', 'Z')}", 1
+        while out is None:
+            place = Path.cwd() / (f"{name}.zip" if n == 1 else f"{name}-{n}.zip")
+            try:
+                os.close(os.open(place, os.O_CREAT | os.O_EXCL, 0o600))
+                out = place
+            except FileExistsError:
+                n += 1
+        os.replace(tmp, out)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return out
+
+
+def handle_export(args):
+    """Zip what is made from the prompts, not the prompts themselves (`help` above says why)."""
+    from ..state_paths import trinity_home
+
     home = trinity_home()
-    roots = ["memories", "me", "scoreboard", "evals"]
-    single_files = ["core.md"]
-    out = args.out or f"trinity-taste-export-{now_iso().replace(':', '').replace('+0000', 'Z')}.zip"
-    out_path = Path(out).expanduser().resolve()
-    n_files = 0
-    total = 0
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
-        for root in roots:
-            base = home / root
-            if not base.exists():
-                continue
-            for f in sorted(base.rglob("*")):
-                if not f.is_file():
-                    continue
-                z.write(f, f.relative_to(home).as_posix())
-                n_files += 1
-                total += f.stat().st_size
-        for name in single_files:
-            f = home / name
-            if f.is_file():
-                z.write(f, name)
-                n_files += 1
-                total += f.stat().st_size
+    folders, single_files = ["memories", "me"], ["core.md"]
+    real = home.resolve()
+    found = [(f, real / folder) for folder in folders for f in sorted((home / folder).rglob("*"))]
+    found += [(home / name, real / name) for name in single_files]
+    # A link can lead to the prompts, or to any other file: what is behind it is not the lens.
+    links = [f for f, base in found if f.is_file() and not f.resolve().is_relative_to(base)]
+    files = [(f, f.relative_to(home).as_posix()) for f, _ in found if f.is_file() and f not in links]
+    out_path = None
+    if files:
+        try:
+            out_path = _write_zip(files, Path(args.out).expanduser().resolve() if args.out else None)
+        except OSError as exc:
+            print(f"trinity-local export: could not write the archive ({exc})", file=sys.stderr)
+            return 1
     print(json.dumps({
-        "ok": n_files > 0,
-        "path": str(out_path),
-        "files": n_files,
-        "bytes_uncompressed": total,
-        "included": roots + single_files,
-        "excluded": ["prompts/", "conversations/", "council_outcomes/ (rebuild via ingest + councils)"],
+        "ok": bool(files),
+        "path": str(out_path) if out_path else None,
+        "files": len(files),
+        "bytes_uncompressed": sum(f.stat().st_size for f, _ in files),
+        "included": folders + single_files,
+        "excluded": ["prompts/", "conversations/", "council_outcomes/"],
+        "links_left_out": [f.relative_to(home).as_posix() for f in links],
         "restore": "unzip into ~/.trinity (files land under the same relative paths)",
     }, indent=2))
-    if n_files == 0:
-        print("  Nothing to export yet — build the lens first (`trinity-local lens`).")
+    if not files:
+        print("  Nothing to export yet, so no file was written. Build the lens first (`trinity-local lens`).", file=sys.stderr)
         return 1
     return 0

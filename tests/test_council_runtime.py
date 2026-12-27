@@ -73,19 +73,14 @@ class TestChairmanPromptOrdering:
         from trinity_local.council_runtime import render_primary_council_prompt
         from trinity_local.council_schema import CouncilMemberResult, PromptBundle
 
-        # Force /me to exist for this test by writing a synthetic lens.
-        # (Pre-rename path was ~/.trinity/me.md — file auto-migrates.)
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "me.md").write_text(
-            "# /me\nUser profile: prefers terse answers.\n",
-            encoding="utf-8",
-        )
+        (tmp_path / "core.md").write_text("Prefers terse answers.\n", encoding="utf-8")
 
         bundle = PromptBundle(bundle_id="b", task_cluster_id="c", task_text="Pick a cache.")
         members = [CouncilMemberResult(provider="claude", model="opus", output_text="Redis.")]
         prompt = render_primary_council_prompt(bundle, members)
 
-        me_pos = prompt.find("User profile")
+        me_pos = prompt.find("Prefers terse answers.")
         task_pos = prompt.find("Original task:")
         member_pos = prompt.find("Council member outputs:")
 
@@ -122,295 +117,23 @@ class TestChairmanPromptOrdering:
             "it duplicates context and defeats the distillation."
         )
 
-    def test_chairman_falls_back_to_lens_when_core_missing(self, tmp_path, monkeypatch):
-        """Cold install — no core.md distilled yet. Chairman must still load
-        the lens so it has SOMETHING to personalize on."""
+    def test_without_core_the_chairman_gets_the_tensions_and_no_more(self, tmp_path, monkeypatch):
+        """lens.md holds the user's own words as evidence. While core.md was missing the whole of it went to the
+        chairman's lab, though the README, `lens --help` and the MCP resource all say "a short part"."""
         from trinity_local.council_runtime import render_primary_council_prompt
         from trinity_local.council_schema import CouncilMemberResult, PromptBundle
 
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        # core.md absent, only lens.md present.
         (tmp_path / "memories").mkdir()
         (tmp_path / "memories" / "lens.md").write_text(
-            "# Lens\nFallback context line.\n", encoding="utf-8",
-        )
+            "# Lens\n\n### 1. speed ↔ certainty\n\nMARKER a sentence the user typed\n", encoding="utf-8")
+        from trinity_local.lens import council_tensions
+        assert council_tensions() == [("speed", "certainty")], "the fixture must be a lens the reader can read"
 
         bundle = PromptBundle(bundle_id="b", task_cluster_id="c", task_text="Pick a cache.")
-        members = [CouncilMemberResult(provider="claude", model="opus", output_text="Redis.")]
-        prompt = render_primary_council_prompt(bundle, members)
-
-        assert "Fallback context line" in prompt
-        assert "core.md" not in prompt or "not yet distilled" in prompt, (
-            "When core.md is absent, prompt should still mention WHY "
-            "the lens is being read directly."
-        )
-
-
-class TestHorizonHint:
-    """#139: chairman context appends a horizon hint so lens-card weighting
-    matches the query's resolution. Strategic/philosophical queries get an
-    explicit hint; tactical (the default) gets no hint — keeps the prompt
-    quiet on the common case."""
-
-    def _bundle(self, task: str):
-        from trinity_local.council_schema import CouncilMemberResult, PromptBundle
-
-        return (
-            PromptBundle(bundle_id="b", task_cluster_id="c", task_text=task),
-            [CouncilMemberResult(provider="claude", model="opus", output_text="x")],
-        )
-
-    def test_strategic_query_gets_horizon_hint(self, tmp_path, monkeypatch):
-        from trinity_local.council_runtime import render_primary_council_prompt
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        bundle, members = self._bundle("Should I bet on Antigravity this quarter?")
-        prompt = render_primary_council_prompt(bundle, members)
-        assert "Query horizon: strategic" in prompt
-        assert "[strategic]" in prompt  # points chairman at the tag
-
-    def test_philosophical_query_gets_horizon_hint(self, tmp_path, monkeypatch):
-        from trinity_local.council_runtime import render_primary_council_prompt
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        bundle, members = self._bundle("What kind of company do I want to be building five years from now?")
-        prompt = render_primary_council_prompt(bundle, members)
-        assert "Query horizon: philosophical" in prompt
-        assert "[philosophical]" in prompt
-
-    def test_tactical_query_omits_hint(self, tmp_path, monkeypatch):
-        """Tactical is the default — chairman doesn't need a hint to use
-        local-shape lenses. Suppress the line to keep the prompt quiet on
-        the 80% case."""
-        from trinity_local.council_runtime import render_primary_council_prompt
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        bundle, members = self._bundle("How do I write a regex for email validation?")
-        prompt = render_primary_council_prompt(bundle, members)
-        assert "Query horizon:" not in prompt
-
-
-class TestThreadManifest:
-    def _outcome(self, council_id: str, *, root: str | None = None, parent: str | None = None, round_number: int = 1, started_at: str = ""):
-        from trinity_local.council_schema import CouncilOutcome
-
-        # Mirror real Trinity convention: bundle_id is the canonical chain
-        # root identifier. For root councils, chain_root_id falls back to
-        # bundle_id. For chain rounds, chain_root_id is the root's bundle_id.
-        bundle_id = f"bundle_{council_id}"
-        metadata = {"round_number": round_number}
-        if root:
-            # Translate the test's logical "root council_id" into its bundle_id
-            metadata["chain_root_id"] = f"bundle_{root}"
-        if parent:
-            metadata["parent_council_id"] = parent
-        if started_at:
-            metadata["started_at"] = started_at
-        return CouncilOutcome(
-            council_run_id=council_id,
-            bundle_id=bundle_id,
-            task_cluster_id="c",
-            primary_provider="claude",
-            created_at=started_at or "2026-05-06T00:00:00",
-            metadata=metadata,
-        )
-
-    def test_root_only_writes_single_segment(self, tmp_path, monkeypatch):
-        from trinity_local.council_runtime import update_thread_manifest
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "council_outcomes").mkdir(parents=True, exist_ok=True)
-
-        path = update_thread_manifest(self._outcome("root1"))
-
-        from trinity_local.council_runtime import _read_thread_manifest
-        text = path.read_text()
-        # Manifest is keyed off bundle_id (canonical chain root)
-        assert "_thread_bundle_root1.js" in str(path)
-        assert "bundle_root1" in text
-        body = _read_thread_manifest(path)
-        assert body["chain_root_id"] == "bundle_root1"
-        assert len(body["segments"]) == 1
-        assert body["segments"][0]["council_id"] == "root1"
-        assert body["segments"][0]["round_number"] == 1
-
-    def test_appends_chained_segments_in_order(self, tmp_path, monkeypatch):
-        from trinity_local.council_runtime import update_thread_manifest
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "council_outcomes").mkdir(parents=True, exist_ok=True)
-
-        update_thread_manifest(self._outcome("root1", started_at="2026-05-06T00:00:00"))
-        update_thread_manifest(self._outcome("c2", root="root1", parent="root1", round_number=2, started_at="2026-05-06T00:01:00"))
-        path = update_thread_manifest(self._outcome("c3", root="root1", parent="c2", round_number=3, started_at="2026-05-06T00:02:00"))
-
-        from trinity_local.council_runtime import _read_thread_manifest
-        body = _read_thread_manifest(path)
-        assert [s["council_id"] for s in body["segments"]] == ["root1", "c2", "c3"]
-        assert body["segments"][2]["parent_council_id"] == "c2"
-
-    def test_re_save_is_idempotent(self, tmp_path, monkeypatch):
-        from trinity_local.council_runtime import update_thread_manifest
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "council_outcomes").mkdir(parents=True, exist_ok=True)
-
-        update_thread_manifest(self._outcome("root1"))
-        update_thread_manifest(self._outcome("c2", root="root1", parent="root1", round_number=2))
-        path = update_thread_manifest(self._outcome("c2", root="root1", parent="root1", round_number=2))
-
-        from trinity_local.council_runtime import _read_thread_manifest
-        body = _read_thread_manifest(path)
-        # c2 appears once even after re-save
-        ids = [s["council_id"] for s in body["segments"]]
-        assert ids.count("c2") == 1
-        assert ids == ["root1", "c2"]
-
-    def test_consensus_rounds_sharing_bundle_id_all_appear(self, tmp_path, monkeypatch):
-        """Regression for the lost-iterations bug.
-
-        consensus_round rounds derive their bundle_id deterministically from
-        (task_cluster_id, task_text, goal, origin_session) — so all rounds of
-        a refinement chain share ONE bundle_id. The old dedup-by-bundle_id
-        wiped the prior round each time update_thread_manifest ran, leaving
-        only the latest round visible at `?thread_id=bundle_X`.
-
-        This test pins the fix: rounds 1+2+3 of the same bundle MUST all
-        appear in the manifest, ordered by round_number.
-        """
-        from trinity_local.council_runtime import update_thread_manifest, _read_thread_manifest
-        from trinity_local.council_schema import CouncilOutcome
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "council_outcomes").mkdir(parents=True, exist_ok=True)
-
-        # All three rounds share bundle_id (deterministic hash).
-        SHARED_BUNDLE = "bundle_42f8cea9c9e705e5"
-
-        def _round(council_id: str, round_number: int, parent: str | None) -> CouncilOutcome:
-            meta = {"chain_root_id": SHARED_BUNDLE, "round_number": round_number}
-            if parent:
-                meta["parent_council_id"] = parent
-            return CouncilOutcome(
-                council_run_id=council_id,
-                bundle_id=SHARED_BUNDLE,
-                task_cluster_id="copywriting_polish",
-                primary_provider="claude",
-                created_at=f"2026-05-12T14:3{round_number}:00",
-                metadata=meta,
-            )
-
-        update_thread_manifest(_round("council_caf", round_number=1, parent=None))
-        update_thread_manifest(_round("council_32b", round_number=2, parent="council_caf"))
-        path = update_thread_manifest(_round("council_dd0", round_number=3, parent="council_32b"))
-
-        # Manifest lives at the bundle-keyed filename (matches the URL the
-        # launchpad emits for this bundle).
-        assert path.name == f"_thread_{SHARED_BUNDLE}.js"
-
-        body = _read_thread_manifest(path)
-        ids = [s["council_id"] for s in body["segments"]]
-        assert ids == ["council_caf", "council_32b", "council_dd0"], (
-            f"All three rounds must survive in the manifest; got {ids}"
-        )
-        round_numbers = [s["round_number"] for s in body["segments"]]
-        assert round_numbers == [1, 2, 3]
-
-    def test_pending_to_finalized_only_replaces_same_round(self, tmp_path, monkeypatch):
-        """When register_pending_round adds a placeholder for round 2 and
-        update_thread_manifest later replaces it, prior rounds' completed
-        entries must not be collateral damage."""
-        from trinity_local.council_runtime import (
-            update_thread_manifest, register_pending_round, _read_thread_manifest
-        )
-        from trinity_local.council_schema import CouncilOutcome
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "council_outcomes").mkdir(parents=True, exist_ok=True)
-
-        SHARED = "bundle_shared_xyz"
-
-        def _round(cid: str, rn: int) -> CouncilOutcome:
-            return CouncilOutcome(
-                council_run_id=cid, bundle_id=SHARED, task_cluster_id="c",
-                primary_provider="claude",
-                created_at=f"2026-05-12T14:3{rn}:00",
-                metadata={"chain_root_id": SHARED, "round_number": rn},
-            )
-
-        # Round 1 finalized.
-        update_thread_manifest(_round("c1", 1))
-        # Round 2 pending (no council_id yet).
-        register_pending_round(
-            chain_root_id=SHARED, bundle_id=SHARED, status_token="tok2",
-            round_number=2, parent_council_id="c1",
-        )
-        # Round 2 finalizes — should REPLACE only the pending round-2 entry.
-        path = update_thread_manifest(_round("c2", 2))
-
-        body = _read_thread_manifest(path)
-        ids = [s["council_id"] for s in body["segments"]]
-        assert ids == ["c1", "c2"], (
-            f"Pending→finalized handoff must only replace round 2's entry; got {ids}"
-        )
-
-    def test_pending_round_is_replaced_by_completed_outcome(self, tmp_path, monkeypatch):
-        # When a chain round starts we register a pending segment (no
-        # council_id yet, status_token set, running=true) so the thread
-        # view picks it up mid-flight. When the round saves, the matching
-        # pending entry must be replaced by the completed one — keyed off
-        # bundle_id, since council_run_id is allocated only at finalize time.
-        # All threads use bundle_id as the chain root identifier.
-        from trinity_local.council_runtime import (
-            register_pending_round,
-            update_thread_manifest,
-            _read_thread_manifest,
-        )
-        from trinity_local.council_schema import CouncilOutcome
-
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "council_outcomes").mkdir(parents=True, exist_ok=True)
-
-        # Root council: chain_root_id == bundle_id == "bundle_root1"
-        update_thread_manifest(self._outcome("root1", started_at="2026-05-06T00:00:00"))
-
-        # Round 2 starts: pending entry under chain_root_id = root's bundle_id
-        path = register_pending_round(
-            chain_root_id="bundle_root1",
-            bundle_id="bundle_round2",
-            status_token="status_xyz",
-            round_number=2,
-            parent_council_id="root1",
-            started_at="2026-05-06T00:01:00",
-        )
-        body = _read_thread_manifest(path)
-        running = [s for s in body["segments"] if s.get("running")]
-        assert len(running) == 1
-        assert running[0]["status_token"] == "status_xyz"
-        assert running[0]["bundle_id"] == "bundle_round2"
-        assert running[0]["council_id"] is None
-
-        # Round 2 completes: outcome saved, pending entry replaced
-        completed = CouncilOutcome(
-            council_run_id="real_round2_id",
-            bundle_id="bundle_round2",
-            task_cluster_id="c",
-            primary_provider="claude",
-            created_at="2026-05-06T00:02:00",
-            metadata={
-                "chain_root_id": "bundle_root1",
-                "parent_council_id": "root1",
-                "round_number": 2,
-                "started_at": "2026-05-06T00:01:00",
-            },
-        )
-        path = update_thread_manifest(completed)
-        body = _read_thread_manifest(path)
-        # No more pending — replaced by the completed entry
-        assert all(not s.get("running") for s in body["segments"])
-        ids = [s["council_id"] for s in body["segments"]]
-        assert ids == ["root1", "real_round2_id"]
-
+        prompt = render_primary_council_prompt(
+            bundle, [CouncilMemberResult(provider="claude", model="opus", output_text="Redis.")])
+        assert "speed" in prompt and "certainty" in prompt and "MARKER" not in prompt
 
 
 class TestLoadCouncilOutcomeNormalizesProviderSlugs:
@@ -503,47 +226,3 @@ class TestChainStepNormalizesModelProvider:
             "output_text": "y",
         })
         assert step.model_provider == "claude"
-
-
-class TestLoadPromptBundleNormalizesOriginProvider:
-    """`load_prompt_bundle` normalizes legacy "gemini" → "antigravity"
-    in the bundle's `origin_provider` field, so downstream consumers
-    (task_runtime.py:28,38; council_runner.py:323's source_provider;
-    handoff.py's source_providers list) see canonical slugs only."""
-
-    def test_origin_provider_gemini_normalized(self, tmp_path, monkeypatch):
-        import json
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.council_runtime import load_prompt_bundle
-        from trinity_local.state_paths import prompt_bundles_dir
-
-        bundles_dir = prompt_bundles_dir()
-        bundles_dir.mkdir(parents=True, exist_ok=True)
-        path = bundles_dir / "bundle_test_legacy.json"
-        path.write_text(json.dumps({
-            "bundle_id": "bundle_test_legacy",
-            "task_cluster_id": "c1",
-            "origin_provider": "gemini",
-            "task_text": "?",
-        }))
-
-        bundle = load_prompt_bundle("bundle_test_legacy")
-        assert bundle.origin_provider == "antigravity"
-
-    def test_no_origin_provider_field_passes_through(self, tmp_path, monkeypatch):
-        import json
-        monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        from trinity_local.council_runtime import load_prompt_bundle
-        from trinity_local.state_paths import prompt_bundles_dir
-
-        bundles_dir = prompt_bundles_dir()
-        bundles_dir.mkdir(parents=True, exist_ok=True)
-        path = bundles_dir / "bundle_test_no_origin.json"
-        path.write_text(json.dumps({
-            "bundle_id": "bundle_test_no_origin",
-            "task_cluster_id": "c1",
-            "task_text": "?",
-        }))
-
-        bundle = load_prompt_bundle("bundle_test_no_origin")
-        assert bundle.origin_provider is None

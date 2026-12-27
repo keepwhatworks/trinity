@@ -1,120 +1,43 @@
----
-class: live
----
+# Install details
 
-# Install deep dive
+The [README](../README.md) has the one line. This page is for when you want to know what it did, change it, or undo it.
 
-> The README has the one-line install. This file is the long-form
-> companion: prereqs, the three install paths, the embedding model
-> download, what `uninstall` removes, and how to drive Trinity from
-> inside Claude Code.
+## What the installer does
 
-## Prereqs
+`curl -LsSf https://keepwhatworks.com/install.sh | sh` ([read it](install.sh)):
 
-Trinity needs **Python 3.10+**. macOS Sequoia ships with 3.9 by default
-(check with `python3 --version`). If you need to upgrade:
+1. installs [uv](https://docs.astral.sh/uv/) if you don't have it;
+2. installs the newest public release with `uv tool install`, which puts `trinity-local` in `~/.local/bin`;
+3. runs `trinity-local install`, which registers the MCP server in each CLI it finds and prints a read-only check.
 
-```bash
-brew install python   # 3.12 or newer
-```
+It writes one entry in each of these, and leaves the rest of the file alone: `~/.claude.json` (Claude Code), `~/.codex/config.toml` (Codex), `~/.gemini/settings.json` (agy), `~/.cursor/mcp.json` (Cursor). It also adds the `/trinity` skill to Claude Code.
 
-Plus the provider CLIs you want in the council: `claude`, `codex`, and/or
-`agy`, each authenticated to your subscription. `trinity-local status`
-will tell you which are missing.
+You need at least one of the `claude`, `codex` and `agy` CLIs, signed in to your subscription.
 
-## Local models (optional, configured)
+## Local models
 
-Local models are not auto-discovered: that path was retired with the old
-`ask` tool on 2026-10-15. You can still configure one as a provider in
-`~/.trinity/config.json`, with `"type": "ollama"` (a model you pulled with
-[Ollama](https://ollama.com)) or `"type": "mlx"`, plus its `model` name. A
-configured local provider does not join the default council, which stays
-the three cloud CLIs.
+An Ollama or MLX model can be a provider: add it to `~/.trinity/config.json` with `"type": "ollama"` or `"type": "mlx"` and its `model` name. It does not join the default council. Name it in `members` when you want it.
 
-The MCP surface stays at <!-- canonical:mcp_tool_count -->4<!-- /canonical --> tools whatever providers you configure:
-providers are parameters to `run_council`, not tools of their own.
+## Update
 
-## Quickstart (desktop first)
+`trinity-local update` moves to the newest release. Restart your CLIs afterwards: an MCP server that is already running keeps the old code.
+
+## Remove
 
 ```bash
-# One-liner: installs uv if needed, installs Trinity as a uv tool from the
-# newest public release, registers MCP in every CLI it finds, then checks.
-# (Chrome capture: `trinity-local install-extension`. scripts/install.sh is the source-checkout
-# installer and refuses to run over a release install.)
-<!-- canonical:install_command -->curl -LsSf https://keepwhatworks.com/install.sh | sh<!-- /canonical -->
-
-# Then, in Claude Code, Codex or agy (restart them first):
-#   Before you build:        "Run a Trinity council on this plan."
-#   Before you call it done:  "Verify this change with our tests."
+trinity-local uninstall                        # lists what would be removed
+trinity-local uninstall --yes                  # removes the MCP entries and the skill
+trinity-local uninstall --yes --include-data   # also deletes ~/.trinity/, which cannot be undone
 ```
 
-The `/trinity` skill is the primary entry point. It teaches the full CLI
-after the first council. For the raw command reference, run
-`trinity-local --help`.
-
-## Two install paths, two audiences
-
-The CLI (`install-mcp`) is the engine. Every other surface wraps it.
-
-- **Skill** (primary, `/trinity`): what you reach for inside Claude Code.
-- **Chrome extension** (`install-extension`): also the launchpad host.
-  Pin the toolbar icon, click it to open the static launchpad. Native
-  Messaging dispatches launchpad buttons back to the local CLI. Your
-  claude.ai and chatgpt.com conversations grow the corpus passively.
-
-Neither gates the wow: the moment `install-mcp` lands, the first MCP
-spawn auto-scans the CLI transcripts you already have on disk, so your
-first council is personalized.
-
-## Removing Trinity
+## From source
 
 ```bash
-trinity-local uninstall                # dry-run: lists what would be removed
-trinity-local uninstall --yes          # actually remove MCP configs + skill
-trinity-local uninstall --yes --include-data   # also delete ~/.trinity/ (irreversible)
+git clone https://github.com/keepwhatworks/trinity
+cd trinity-local
+python3 -m venv .venv
+.venv/bin/pip install -e .
+.venv/bin/trinity-local install
 ```
 
-The default uninstall removes Trinity from `~/.claude.json`,
-`~/.gemini/settings.json` (and the legacy `~/.gemini.json` if it exists
-from an older install), `~/.cursor/mcp.json`, the `[mcp_servers.trinity-local]`
-block from `~/.codex/config.toml`, the Chrome Native Messaging manifest,
-and the bundled `/trinity` skill. But it **preserves `~/.trinity/`** (your
-corpus, lens, scoreboard, council outcomes) unless you explicitly pass
-`--include-data`. Owning your data cuts both ways: it also means you
-decide when to delete it.
-
-`trinity-local status` checks each provider CLI is installed +
-authenticated, the MCP server dependency is present, and your Trinity
-directory is writable. It surfaces a one-line fix for each ✗ before you
-hit a live council.
-
-## Offline by default, and a one-time embedding model download
-
-Trinity pins `HF_HUB_OFFLINE=1` at startup, so the running system never
-makes outbound HuggingFace calls during normal operation. The embedding
-model (`modernbert-embed-base`, ~600 MB) ships once via an explicit, opt-in
-download:
-
-```bash
-trinity-local download-embedder   # or: HF_HUB_OFFLINE=0 huggingface-cli download nomic-ai/modernbert-embed-base
-```
-
-If the embedder extras are not installed yet (the one-line installer leaves them out), the command
-says so and prints the exact line that adds them for the way you installed Trinity, pinned to your
-version. `trinity-local status` prints the same line followed by the download, ready to paste.
-
-After that the model lives at `~/.cache/huggingface/hub/` (or `$HF_HOME`)
-and Trinity loads it from cache. No Hub contact. Override per-invocation
-if you ever need to pull a new version (`HF_HUB_OFFLINE=0 trinity-local …`).
-Otherwise the offline guarantee holds across every CLI call and every MCP
-child process.
-
-## Drive it from inside Claude Code
-
-`trinity-local install-mcp` also drops a `/trinity` skill into
-`~/.trinity/code/skills/trinity/` (resolved through the back-compat
-symlink at `~/.claude/skills/trinity/` so Claude Code's skill loader
-finds it). Once the install-mcp step above ran, type `/trinity` at the Claude
-Code prompt to redo the install + status + first-council on a fresh
-machine without touching your shell. The skill respects local edits. If
-you've customized the file, future `install-mcp` runs leave it alone.
+A source install carries no analytics key, so it sends no telemetry. If you installed from a git clone at `~/.trinity/code` before December 2026, run the one-line installer once: the old install script is gone.

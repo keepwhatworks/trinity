@@ -52,7 +52,7 @@ def _capture_dir(home):
 
 
 def _frame(conv_id, **over):
-    """The adapter_stream payload browser-extension/adapters/gemini.js writes."""
+    """The adapter_stream payload the old browser extension wrote."""
     payload = {
         "provider": "gemini",
         "conv_id": conv_id,
@@ -147,8 +147,8 @@ class TestBreakageStillReadsAsBreakage:
         f = tmp_path / "s.jsonl"
         f.write_text("{}\n", encoding="utf-8")
         monkeypatch.setattr(
-            watch_runtime, "_iter_recent_paths",
-            lambda source, since: iter([f]) if source == "claude" else iter([]),
+            watch_runtime, "recent_files",
+            lambda source, since, also: [(1.0, 3, f)] if source == "claude" else [],
         )
         monkeypatch.setattr(watch_runtime, "_parse_source_path", lambda source, p: None)
 
@@ -165,8 +165,8 @@ class TestBreakageStillReadsAsBreakage:
             raise ValueError("parser blew up")
 
         monkeypatch.setattr(
-            watch_runtime, "_iter_recent_paths",
-            lambda source, since: iter([f]) if source == "claude" else iter([]),
+            watch_runtime, "recent_files",
+            lambda source, since, also: [(1.0, 3, f)] if source == "claude" else [],
         )
         monkeypatch.setattr(watch_runtime, "_parse_source_path", _boom)
 
@@ -284,7 +284,7 @@ class TestMixedCorpusAndTheShippingSurface:
         `gemini` source reports on EVERY pass.
 
         The inclusive `>=` boundary re-lists the last file forever, and the
-        drained_path/drained_size record skips it without opening it — correct,
+        `drained` record skips it without opening it — correct,
         and it used to leave `scanned=1` with every other counter at 0, i.e. a
         file that disappeared out of its own accounting. Anyone reading that
         line would conclude ingest had silently dropped something."""

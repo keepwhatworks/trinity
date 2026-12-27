@@ -20,9 +20,8 @@ import pytest
 
 from trinity_local import provider_quota
 from trinity_local.providers import (
-    CLIProvider, ProviderResult, _result_is_usable, chairman_fallback_order,
+    CLIProvider, ProviderResult, chair_order, chairman_fallback_order, no_answer,
 )
-from trinity_local.ranker.chairman_picker import predict_strongest_chairman
 
 TRIO = ["antigravity", "codex", "claude"]
 BANNER = "You've hit your usage limit. Your limit resets at 4:12 AM."
@@ -36,21 +35,26 @@ def _clean():
 
 
 class TestThePick:
-    @pytest.mark.parametrize("task", ["fix this failing test", "why does this crash",
-                                      "research the literature", "write a blog post", "hi"])
-    def test_installed_build_chairs_claude_not_gemini(self, task, monkeypatch):
-        """The wheel has no data/reference_evals.json. Reproduce that and pick."""
-        from trinity_local import global_benchmarks
-        monkeypatch.setattr(global_benchmarks, "_reference_evals_path",
-                            lambda: Path("/nonexistent/reference_evals.json"))
-        assert predict_strongest_chairman(task, available_providers=TRIO) == "claude"
+    def test_claude_then_codex_and_gemini_only_when_alone(self):
+        assert chair_order(TRIO)[:2] == ["claude", "codex"]
+        assert chair_order(["antigravity", "codex"])[0] == "codex"
+        assert chair_order(["antigravity"]) == ["antigravity"] and chair_order([]) == []
 
-    def test_codex_chairs_without_claude(self):
-        assert predict_strongest_chairman("fix it", available_providers=["antigravity", "codex"]) == "codex"
+    def test_the_council_command_picks_the_same_chair(self, monkeypatch, patch_trinity_home):
+        """No --primary-provider: the members named, in the fixed order."""
+        from trinity_local.commands import council
+        from trinity_local.main import build_parser
+        picked = []
 
-    def test_gemini_chairs_only_as_the_last_resort(self):
-        assert predict_strongest_chairman("fix it", available_providers=["antigravity"]) == "antigravity"
-        assert predict_strongest_chairman("fix it", available_providers=[]) == ""
+        class Stop(Exception):
+            pass
+
+        def run(**kw):
+            picked.append(kw["primary_provider"])
+            raise Stop
+        monkeypatch.setattr(council, "run_council", run)
+        args = build_parser().parse_args(["council", "--task", "fix it", "--members", "antigravity", "codex"])
+        assert args.handler(args) == 1 and picked == ["codex"]
 
 
 def _config(order):
@@ -76,11 +80,11 @@ class TestTheFallbackChain:
 
 class TestBannersAreNotSyntheses:
     def test_an_exit_zero_banner_is_unusable(self):
-        assert not _result_is_usable(ProviderResult(provider="claude", stdout=BANNER,
+        assert no_answer(ProviderResult(provider="claude", stdout=BANNER,
                                                     stderr="", returncode=0))
 
     def test_a_real_answer_is_usable(self):
-        assert _result_is_usable(ProviderResult(provider="claude", stdout="Pick B: it is reversible.",
+        assert None is no_answer(ProviderResult(provider="claude", stdout="Pick B: it is reversible.",
                                                 stderr="", returncode=0))
 
     def _claude_run(self, monkeypatch, envelope):

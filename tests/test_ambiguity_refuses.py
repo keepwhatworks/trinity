@@ -50,8 +50,9 @@ class TestTwoVerdictsIsNoVerdict:
         votes, why = _parse_votes('{"votes":{"c":"FAIL"},"why":"b unguarded"}', ["c"])
         assert votes == {"c": False} and why == "b unguarded"
 
-    def test_a_preamble_before_one_object_is_unaffected(self):
-        assert _parse_votes('Here: {"votes":{"c":"PASS"},"why":""}', ["c"])[0] == {"c": True}
+    def test_a_preamble_keeps_an_objection_and_drops_an_approval(self):
+        assert _parse_votes('Here: {"votes":{"c":"FAIL"},"why":""}', ["c"])[0] == {"c": False}
+        assert _parse_votes('Here: {"votes":{"c":"PASS"},"why":""}', ["c"]) is None   # an approval is the whole answer
 
     def test_an_echoed_pass_and_a_truncated_fail_is_no_verdict(self):
         """Both documented failure modes at once (coherence review 2026-10-15): the
@@ -125,11 +126,12 @@ class TestAliasesCannotManufactureIndependence:
         p = Panel(ran=True, votes={"claude": True, "codex": True, "antigravity": True})
         assert len(p.labs()) == 3 and p.consensus_pass() is True
 
-    def test_one_unknown_alongside_two_known_labs_still_counts(self):
-        """An unknown provider is a real vote from an undeclared lab, not a
-        non-vote. It just cannot be numerous."""
+    def test_an_undeclared_program_is_not_a_third_lab(self):
+        """Its vote is real and can split the panel. But a wrapper called `work` may start one of the two that
+        already voted, and three independent labs is what consensus claims (sweep of 1.8.0)."""
         p = Panel(ran=True, votes={"claude": True, "codex": True, "mystery": True})
-        assert len(p.labs()) == 3 and p.consensus_pass() is True
+        assert p.consensus_pass() is False
+        assert Panel(ran=True, votes={"claude": True, "mystery": False}).split() is True
 
     def test_two_unknowns_do_not_add_up_to_two_labs(self):
         p = Panel(ran=True, votes={"claude": True, "m1": True, "m2": True})

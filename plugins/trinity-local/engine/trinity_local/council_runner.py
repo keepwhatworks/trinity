@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import os
+import re
 import time
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import AppConfig
+from .children import Stopped, raise_if_stopped
+from .config import CANONICAL_COUNCIL_PROVIDERS, AppConfig, _cli_of
 from .utils import now_iso
 from .council_status import (
     finalize_council_run_state,
@@ -17,7 +20,30 @@ from .council_status import (
     update_member_progress,
     update_synthesis_progress,
 )
-from .council_review import write_unified_council_page
+from .council_page import write_council_page
+from .council_runtime import (
+    chairman_format,
+    member_prompt_framing,
+    create_council_outcome,
+    only_who_answered,
+    parse_routing_label,
+    parse_synthesis_sections,
+    render_member_prompt,
+    render_primary_council_prompt,
+    save_council_outcome,
+)
+from .council_schema import (
+    CouncilMemberResult,
+    CouncilOutcome,
+    PromptBundle,
+    normalize_provider_slug,
+)
+from .providers import (
+    ProviderError,
+    describe_provider_failure,
+    make_provider,
+    no_answer,
+)
 
 
 def _emit_council_telemetry(outcome) -> None:
@@ -34,7 +60,7 @@ def _emit_council_telemetry(outcome) -> None:
         from .telemetry import record_event
         rl = getattr(outcome, "routing_label", None)
         task_type = (getattr(rl, "task_type", None) or "unknown") if rl else "unknown"
-        winner = (getattr(rl, "winner", None) or "unknown") if rl else "unknown"
+        winner = getattr(outcome, "winner_provider", None) or "unknown"      # not the label: it may name a lab that failed
         # CouncilOutcome's field is `member_results`, NOT `responses` — the old
         # `getattr(outcome, "responses", [])` silently defaulted to [] on EVERY
         # call, so the council_complete GA4 event always logged member_count=0
@@ -58,88 +84,11 @@ def _emit_council_telemetry(outcome) -> None:
         pass
 
 
-def _maybe_auto_open(review_path) -> None:
-    """Open the review page in the default browser when
-    ``settings.auto_open_council`` is True. Off by default; macOS-only;
-    failures swallowed (the council write already succeeded — a browser
-    hiccup must not pollute the return). The auto-open-enable /
-    auto-open-disable CLI was retired 2026-05-17 (commit 1fed7fc);
-    flip the setting via `load_telemetry_settings()` + `save_telemetry_settings()`
-    if needed.
-
-    Tab discipline (per the user's UX ask): every council opens into a
-    single named window via ``window.open(url, "trinity-council")``. The
-    browser's named-window mechanism reuses the existing tab — no new
-    tab per council, doesn't touch the launchpad's tab. Opened in
-    background (`-g`) so it doesn't steal focus.
-    """
-    try:
-        from .telemetry import load_telemetry_settings
-        if not load_telemetry_settings().auto_open_council:
-            return
-        import json
-        import subprocess
-        import sys
-        from .state_paths import portal_pages_dir
-
-        if sys.platform != "darwin":
-            return  # macOS-only — Linux/Windows silently skip
-
-        # Stable launcher URL — same path every time, browser is more
-        # likely to reuse the launcher tab too. Tiny page; sole job is to
-        # call window.open into the named "trinity-council" window.
-        launcher = portal_pages_dir() / "_open_council.html"
-        council_url = "file://" + str(review_path)
-        launcher.write_text(
-            "<!DOCTYPE html><html><head>"
-            "<title>Opening council…</title>"
-            '<meta charset="utf-8">'
-            "<script>"
-            f"window.open({json.dumps(council_url)}, 'trinity-council');"
-            "window.close();"
-            "</script></head><body>Opening Trinity council window…</body></html>",
-            encoding="utf-8",
-        )
-        subprocess.Popen(  # noqa: S603 — fixed binary + controlled path
-            ["open", "-g", str(launcher)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        return
-from .council_runtime import (
-    chairman_format,
-    member_prompt_framing,
-    create_council_outcome,
-    create_launch_event,
-    parse_routing_label,
-    parse_synthesis_sections,
-    render_member_prompt,
-    render_primary_council_prompt,
-    save_council_outcome,
-)
-from .council_schema import (
-    CouncilMemberResult,
-    CouncilOutcome,
-    LaunchEvent,
-    PromptBundle,
-)
-from .providers import (
-    ProviderError,
-    describe_provider_failure,
-    make_provider,
-    result_hard_failed,
-)
-from .task_runtime import save_task_record, task_from_council
-
-
 @dataclass
 class CouncilRunResult:
     outcome: CouncilOutcome
     outcome_path: Path
-    review_path: Path
-    launches: list[LaunchEvent]
-    task_path: Path | None = None
+    review_path: Path | None   # None: the page could not be written
 
 
 def _provider_model(config, override: str | None) -> str | None:
@@ -287,12 +236,34 @@ def _warn_model_drift(provider_name: str, config, result) -> None:
               "what runs, and this label does not.", flush=True, file=_sys.stderr)
 
 
+def read_verdict(text: str | None, answered: list[str], asked: Iterable[str] = ()):
+    """(label, winner, why there is none) in what a chairman wrote. Only labs that answered are left in the label. One
+    that names nobody else, and decides and claims nothing, is no verdict."""
+    label, error = parse_routing_label(text)
+    if label is None:
+        return None, None, error
+    winner = _resolve_winner(routing_label=label, sequence=answered, asked=asked)
+    only_who_answered(label, answered)
+    label.winner = winner or ""         # what every reader of the label sees is who really won
+    if not (winner or label.decision or label.agreed_claims or label.disagreed_claims):
+        return None, None, "names_nobody_who_answered"
+    return label, winner, None
+
+
+def unreadable_verdict(answered: list[str], asked: Iterable[str] = ()):
+    """For the chairs' fallback: why no verdict can be read in an answer, or None when one can."""
+    def why(text: str | None) -> str | None:
+        label, _, error = read_verdict(text, answered, asked)
+        return None if label is not None else f"no verdict could be read in its answer ({error})"
+    return why
+
+
 def _synthesize_with_fallback(
-    prompt, config, primary_provider, primary_model, cwd, state_token
+    prompt, config, primary_provider, primary_model, cwd, state_token, among=None, answered=()
 ):
     """Run the chairman synthesis with provider fallback — when the primary
-    chair (default Claude) raises or returns an unusable result (tokens
-    exhausted / rate-limited), fall through to the other enabled providers so
+    chair (default Claude) raises, gives no answer (tokens exhausted, rate-limited) or one
+    without a readable verdict, fall through to the others of this council (`among`) so
     the council still produces a verdict instead of failing.
 
     Returns ``(output, sections, error, chair_provider, chair_model)``. The
@@ -308,24 +279,27 @@ def _synthesize_with_fallback(
     # Pass council_runner's make_provider so tests patching it (+ the council
     # dispatch path) flow through the fallback unchanged.
     res, used, ferr = run_with_chairman_fallback(
-        prompt, config, primary_provider, cwd, provider_factory=make_provider,
+        prompt, config, primary_provider, cwd, provider_factory=make_provider, among=among,
+        unreadable=unreadable_verdict(list(answered), [*(among or ()), *config.providers]),
     )
     try:
         if res is not None:
             if used and used != primary_provider:
                 chair = used
                 model = _provider_model(config.providers.get(used), None)
-            output = res.stdout or res.stderr or ""
+            output = res.stdout or ""
+            model = getattr(res, "model_echo", None) or model      # what the CLI says it ran outranks the label
             sections = parse_synthesis_sections(output)
+            error = ferr            # set when no chair gave a verdict: `output` is then what the first one wrote
         else:
             error = ferr or "all chairmen unavailable (rate-limited / exhausted?)"
     finally:
-        update_synthesis_progress(state_token, "done", output_text=output)
+        update_synthesis_progress(state_token, "failed" if error or not output else "done", output_text=output)
     return output, sections, error, chair, model
 
 
-def _resolve_winner(*, routing_label, sequence: list[str]) -> str | None:
-    """Resolve the winning provider from the chairman's Routing JSON.
+def _resolve_winner(*, routing_label, sequence: list[str], asked: Iterable[str] = ()) -> str | None:
+    """Resolve the winning provider from the chairman's Routing JSON. `sequence` answered; `asked` were asked.
 
     Trusts `routing_label.winner` only. The prior implementation had two
     additional fallbacks (first line of the "Winner" prose section, A/B/C
@@ -336,18 +310,22 @@ def _resolve_winner(*, routing_label, sequence: list[str]) -> str | None:
     """
     if routing_label is None:
         return None
-    candidate = (getattr(routing_label, "winner", "") or "").strip().lower()
+    candidate = str(getattr(routing_label, "winner", "") or "").strip().lower()
+    candidate = normalize_provider_slug(candidate)       # "gemini" is antigravity
     if not candidate:
         return None
     sequence_lower = {p.lower(): p for p in sequence}
     if candidate in sequence_lower:
         return sequence_lower[candidate]
-    # Substring match for cases where the chairman wrote "claude-opus" instead
-    # of "claude". Tightly scoped — no prose scanning.
-    for lower, name in sequence_lower.items():
-        if lower in candidate or candidate in lower:
-            return name
-    return None
+    # A whole word, for a chairman that wrote "claude-opus" instead of "claude", and only when it names one lab, one
+    # that answered: "codex over claude" names two, also when codex gave no answer. The longest name goes first and is
+    # taken out, for `claude-work-opus` is not `claude`.
+    known, named = {*sequence_lower, *CANONICAL_COUNCIL_PROVIDERS, *(str(n).lower() for n in asked)} - {""}, set()
+    for name in sorted(known, key=len, reverse=True):
+        candidate, found = re.subn(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", " ", candidate)
+        named |= {name} if found else set()
+    named |= {normalize_provider_slug(word) for word in re.findall(r"[a-z0-9_]+", candidate)} & known      # "gpt-6 over claude"
+    return sequence_lower.get(named.pop()) if len(named) == 1 else None
 
 
 @dataclass
@@ -384,11 +362,8 @@ class MemberExecutionResult:
 # councils ran with a lab missing (measured 2026-09-28).
 #
 # Exceptions are NOT retried: the one this runner sees in practice is
-# "Provider binary not found", which is permanent. An old frontend-flow test
-# pinning that exact payload caught the first version retrying it.
-_RETRYABLE_MEMBER_FAILURES = frozenset({
-    "nonzero_returncode_without_stdout", "empty_answer", "headless_tool_denied",
-})
+# "Provider binary not found", which is permanent.
+_RETRYABLE_MEMBER_FAILURES = frozenset({"nonzero_exit", "empty_answer", "headless_tool_denied"})
 
 
 def _failure_detail(failure: dict) -> str:
@@ -413,33 +388,18 @@ def run_council(
     cwd: Path,
     member_model_overrides: dict[str, str] | None = None,
     primary_model_override: str | None = None,
-    run_state_token: str | None = None,
-    mode: str = "parallel",
-    sequence: list[str] | None = None,
 ) -> CouncilRunResult:
-    # #251 (Auto-Dream analog): a council launch is the "usage" trigger for the
-    # stale ingest+embed pass — gated on a 24h marker + cross-process lock, run
-    # in a daemon thread, so it never blocks the members dispatching below. The
-    # not-due cost is one marker read.
     from .stale_pass import maybe_kick_stale_pass
-
-    maybe_kick_stale_pass(trigger="run_council")
+    maybe_kick_stale_pass()
     member_model_overrides = member_model_overrides or {}
     member_results: list[CouncilMemberResult] = []
-    launches: list[LaunchEvent] = []
 
     failed_members: list[str] = []
     member_failures: list[dict[str, object]] = []
 
-    try:
-        os.setpgrp()
-    except OSError:
-        pass
-
     council_id = bundle.bundle_id
-    state_token = run_state_token or council_id
-    # Resolve chairman info up front so the live page can render it before
-    # synthesis even starts.
+    state_token = council_id
+    # Resolved up front so the run record names the chairman before synthesis starts.
     chairman_config = config.providers.get(primary_provider)
     chairman_model = _provider_model(chairman_config, primary_model_override) if chairman_config else None
     if load_council_status(state_token) is None:
@@ -455,7 +415,6 @@ def run_council(
             council_id=council_id,
             members=member_providers,
             runner_pid=os.getpid(),
-            runner_pgid=os.getpgid(0),
             member_models=member_models,
             metadata={
                 "kind": "council",
@@ -472,23 +431,11 @@ def run_council(
                 },
             },
         )
-        # Register a pending segment so anyone who opens ?thread_id= for this
-        # council mid-run (via launchpad tile or MCP-returned link) sees it
-        # streaming live instead of an empty placeholder. Replaced by the
-        # completed entry on save_council_outcome.
-        try:
-            from .council_runtime import register_pending_round
-            register_pending_round(
-                chain_root_id=bundle.bundle_id,
-                bundle_id=bundle.bundle_id,
-                status_token=state_token,
-                round_number=1,
-            )
-        except Exception:
-            pass  # observability; never block the run
+    if chairman_config is None or not chairman_config.enabled:      # before any member is paid
+        raise ProviderError(f"Unknown or disabled provider: {primary_provider} (asked to chair this council)")
     member_prompt = render_member_prompt(bundle)
 
-    def _note_quota_wall(provider_name: str, stderr_text: str, why: str) -> tuple[str, bool]:
+    def _note_quota_wall(provider_name: str, stderr_text: str, why: str, stdout: str = "") -> tuple[str, bool]:
         """Classify a member failure and remember a usage wall for this process.
 
         The classifier had the wrong string until 2026-09-02: it carried
@@ -501,30 +448,12 @@ def run_council(
         Returns the message to show (quota walls get a plain-language one) and
         whether this was a wall.
         """
-        from .dispatch_errors import DispatchErrorKind, classify_dispatch_failure
-        from .provider_quota import mark_exhausted
-        try:
-            failure = classify_dispatch_failure(
-                provider=provider_name, returncode=1, stderr=stderr_text
-            )
-        except Exception:
-            return why, False
-        if failure.kind not in (
-            DispatchErrorKind.RATE_LIMITED, DispatchErrorKind.BILLING_EXCEEDED
-        ):
-            return why, False
-        entry = mark_exhausted(
-            provider_name, kind=failure.kind.value, retry_after=failure.retry_after
-        )
-        return entry.describe(), True
+        from .provider_quota import usage_wall
+        wall = usage_wall(provider_name, stdout, stderr_text)
+        return (wall.describe(), True) if wall else (why, False)
 
     def _run_member_once(provider_name: str) -> MemberExecutionResult:
         provider_config = config.providers.get(provider_name)
-        # Effort rotation (default OFF, TRINITY_EFFORT_ROTATION): must happen
-        # BEFORE dispatch so the same rotated config flows to both the CLI
-        # flags and the identity stamp below — one source, no drift.
-        from .providers import rotated_effort_config
-        provider_config = rotated_effort_config(provider_config, council_id)
         if provider_config is None or not provider_config.enabled:
             update_member_failure(state_token, provider_name, "Provider missing or disabled.")
             return MemberExecutionResult(
@@ -568,8 +497,10 @@ def run_council(
             # reader prompt has always carried the equivalent sentence, which is
             # why Gemini voted normally there while failing in councils.
             _prompt = (_NO_TOOLS_PREAMBLE + member_prompt
-                       if provider_name == "antigravity" else member_prompt)
+                       if _cli_of(provider_config) == "antigravity" else member_prompt)
             result = provider.run(_prompt, cwd)
+        except Stopped:                 # not a failure of this member: the run was stopped
+            raise
         except Exception as exc:
             error_text = str(exc)
             error_text, _quota = _note_quota_wall(provider_name, error_text, error_text)
@@ -585,155 +516,39 @@ def run_council(
                 },
             )
 
-        # stdout ONLY. This used to fall back to stderr when stdout was empty.
-        # Measured 2026-09-28 over 914 member results with stdout on record:
-        # 34 "answers" came from stderr and NONE was an answer -- 32 headless
-        # tool denials and 2 "[agy] print timeout ... returning partial output"
-        # with no partial output. The fallback only ever promoted a failure.
+        # stdout ONLY, and only when `no_answer` finds nothing wrong with it. Of 914 member results measured on
+        # 2026-09-28, 34 "answers" came from stderr and none was one; 34 councils had counted Claude's credit notice.
         output_text = result.stdout or ""
-        if result_hard_failed(result):
-            why = describe_provider_failure(
-                result.stdout, result.stderr, result.returncode, provider=provider_name
-            )
-            why, _quota = _note_quota_wall(provider_name, result.stderr or "", why)
+        bad = no_answer(result, provider_config)
+        if bad is None:
+            _warn_model_drift(provider_name, provider_config, result)
+        else:
+            reason, why = bad
+            stdout, stderr = result.stdout or "", result.stderr or ""
+            quota = False
+            if reason == "nonzero_exit" or (reason == "empty_answer" and stderr.strip()):
+                why = describe_provider_failure(stdout, stderr, result.returncode, provider=provider_name)
+            elif reason == "timeout" and result.returncode == -1:
+                why = describe_provider_failure("", stderr, -1, provider=provider_name)
+            if reason in ("quota_banner", "nonzero_exit", "empty_answer"):
+                why, quota = _note_quota_wall(provider_name, stderr, why, stdout=stdout)
             update_member_failure(state_token, provider_name, why)
+            # What it printed is kept here and nowhere the chairman reads. It was paid for, and 21 councils once
+            # lost a healthy member to a wrong model name with nothing left to repair them from (2026-09-16).
             return MemberExecutionResult(
-                provider_name=provider_name,
-                provider_config=provider_config,
-                returncode=result.returncode,
-                stderr=result.stderr,
-                stdout=result.stdout,
-                error_payload={
-                    "provider": provider_name,
-                    "stage": "member",
-                    # A timeout is not retried: a member that hit the ceiling was thinking,
-                    # not stuck, and a second attempt doubled the wait (8 min to 16 min).
-                    "reason": ("timeout" if result.returncode == -1
-                               else "nonzero_returncode_without_stdout"),
-                    "returncode": result.returncode,
-                    "stderr": result.stderr,
-                    "detail": why,
-                },
-            )
-
-        # A USAGE WALL RETURNED AS THE ANSWER. `claude -p` exits 0 and prints
-        # its credit banner on stdout, so result_hard_failed above never fires
-        # and the banner used to reach the chairman as a 145-char "answer":
-        # scored overall 0 / risk 10, counted in routing, the council presented
-        # as three-member when it had two. 34 banked councils, 0 marked failed.
-        # Now it trips the breaker (so the next council skips this provider
-        # instead of buying a second banner), lands in failed_members (so the
-        # degraded-council guard in personal_routing finally sees it), and stays
-        # out of output_text (so the chairman never reads it). The banner text
-        # is kept in the payload, the same non-destructive rule as the
-        # substitution drop below.
-        # A TOOL DENIAL returned as success: exit 0, empty stdout, the reason on
-        # stderr. `output_text = stdout or stderr` above promoted it to Gemini's
-        # answer. Not a quota wall, so the breaker is NOT tripped -- the next
-        # council should try Gemini again.
-        from .dispatch_errors import headless_tool_denial
-        if not (result.stdout or "").strip():
-            _detail = (result.stderr or "").strip()
-            update_member_failure(state_token, provider_name, _detail)
-            return MemberExecutionResult(
-                provider_name=provider_name,
-                provider_config=provider_config,
-                output_text="",
-                returncode=result.returncode,
-                stderr=result.stderr,
-                stdout=result.stdout,
-                error_payload={
-                    "provider": provider_name,
-                    "stage": "member",
-                    "reason": ("headless_tool_denied"
-                               if headless_tool_denial(result.stdout, result.stderr)
-                               else "empty_answer"),
-                    "detail": _detail or "the CLI exited 0 and printed no answer",
-                },
-            )
-
-        from .dispatch_errors import quota_banner_kind
-        _banner_kind = quota_banner_kind(result.stdout)
-        if _banner_kind is not None:
-            _text = result.stdout or ""
-            why, _quota = _note_quota_wall(provider_name, _text, _text.strip())
-            update_member_failure(state_token, provider_name, why)
-            return MemberExecutionResult(
-                provider_name=provider_name,
-                provider_config=provider_config,
-                output_text="",
-                returncode=result.returncode,
-                stderr=result.stderr,
-                stdout=result.stdout,
-                error_payload={
-                    "provider": provider_name,
-                    "stage": "member",
-                    "reason": "quota_banner_as_answer",
-                    "kind": _banner_kind.value,
-                    "breaker_tripped": _quota,
-                    "answer_text": _text,
-                    "detail": why,
-                },
-            )
-
-        _warn_model_drift(provider_name, provider_config, result)
-
-        # A SILENT DOWNGRADE IS WORSE THAN A FAILURE. On 2026-09-11 Trinity
-        # pinned `claude-fable-5-1`, the CLI was out of credits for it, and the
-        # row came back echoing `claude-haiku-4-5`. The stamp was right -- echo
-        # outranks the config label -- but the council still COUNTED a member.
-        # Three answers, one from a model nobody chose, and the disagreement
-        # ledger keyed to whatever happened to answer.
-        #
-        # Only fires when argv PINNED the model: without a flag the provider's
-        # own settings legitimately decide, and calling that a substitution
-        # would fail every unpinned provider. Aliasing does not trip it --
-        # `gpt-6-astra` echoing `GPT-6` is one model, two strings.
-        from .providers import injects_model_flag, is_model_substitution
-
-        _echo = getattr(result, "model_echo", None)
-        if (injects_model_flag(provider_config)
-                and is_model_substitution(getattr(provider_config, "model", None), _echo)):
-            # THE DROP IS NON-DESTRUCTIVE. The first version set output_text=""
-            # and kept only the failure reason, so the answer -- dispatched,
-            # generated and paid for -- was thrown away. When the echo itself
-            # turned out to be wrong (a background helper model appearing first
-            # in claude's modelUsage), 21 councils had a HEALTHY member dropped
-            # and there was nothing left to re-synthesize from: the only repair
-            # was re-dispatching every member. Keeping the text costs nothing
-            # and turns this class of incident from lost into repairable.
-            #
-            # The text is kept OUT of output_text on purpose -- a dropped member
-            # must not reach the chairman or the vote count. It rides the
-            # failure payload, where a human or a later re-synthesis can find it
-            # and where nothing consumes it by accident.
-            _text = (getattr(result, "stdout", "") or "")
-            return MemberExecutionResult(
-                provider_name=provider_name,
-                provider_config=provider_config,
-                output_text="",
-                returncode=result.returncode,
-                stderr=result.stderr,
-                stdout=result.stdout,
-                model_echo=_echo,
+                provider_name=provider_name, provider_config=provider_config, returncode=result.returncode,
+                stderr=stderr, stdout=stdout, model_echo=getattr(result, "model_echo", None),
                 usage=getattr(result, "usage", None),
                 error_payload={
-                    "provider": provider_name,
-                    "stage": "member",
-                    "reason": "model_substitution",
-                    "requested": getattr(provider_config, "model", None),
-                    "answered": _echo,
-                    "answer_text": _text,
-                    "answer_chars": len(_text),
-                    "detail": (f"argv pinned {getattr(provider_config, 'model', None)!r} but the "
-                               f"CLI answered as {_echo!r}. A member that silently becomes a "
-                               f"different model is dropped, not counted -- the council is "
-                               f"degraded and says so, rather than looking complete. The answer "
-                               f"is preserved in `answer_text` so this is recoverable by "
-                               f"re-synthesis if the drop later proves wrong."),
-                },
-            )
-        update_member_progress(state_token, provider_name, output_text)
+                    "provider": provider_name, "stage": "member", "dispatched": True,
+                    # A usage limit gives the same banner the second time, so it is not retried.
+                    "reason": "quota_exhausted" if quota else reason,
+                    "returncode": result.returncode, "stderr": stderr, "detail": why,
+                    **({"answer_text": stdout, "answer_chars": len(stdout)} if stdout.strip() else {}),
+                    **({"requested": getattr(provider_config, "model", None), "answered": result.model_echo}
+                       if reason == "model_substitution" else {}),
+                })
+        update_member_progress(state_token, provider_name, output_text, model=getattr(result, "model_echo", None))
         return MemberExecutionResult(
             provider_name=provider_name,
             provider_config=provider_config,
@@ -769,8 +584,8 @@ def run_council(
         return second
 
     executions: dict[str, MemberExecutionResult] = {}
-    # ContextVar propagation so the MCP active-sampling session set
-    # in mcp_server.handle_call_tool reaches the worker threads.
+    # The MCP session set in mcp_server.handle_call_tool (progress and log
+    # notifications) must reach the worker threads.
     # Python's ThreadPoolExecutor doesn't propagate ContextVars to
     # workers by default. Each submit needs its OWN fresh context
     # copy — a single Context can only be entered once (ctx.run()
@@ -789,6 +604,7 @@ def run_council(
             executions[provider_name] = future.result()
     # Stop here: result processing below is not part of the member phase.
     members_seconds = round(time.monotonic() - members_t0, 1)
+    raise_if_stopped()      # members killed on a stop are not failures, and no chairman is paid
 
     for provider_name in member_providers:
         execution = executions[provider_name]
@@ -831,17 +647,6 @@ def run_council(
             },
         )
         member_results.append(member)
-        event = create_launch_event(
-            bundle=bundle,
-            mode="council",
-            source_provider=bundle.origin_provider,
-            target_provider=provider_name,
-            target_model=member.model,
-            handoff_reason="council_member",
-            source_session_id=bundle.origin_session_id,
-            metadata={"bundle_role": "member"},
-        )
-        launches.append(event)
 
     if not member_results:
         # Each member's own reason ("codex usage limit reached, resets 4:12 AM"), not just its
@@ -853,10 +658,7 @@ def run_council(
             "Cannot proceed with zero successful responses."
         )
 
-    primary_config = config.providers.get(primary_provider)
-    if primary_config is None or not primary_config.enabled:
-        raise ProviderError(f"Unknown or disabled primary provider: {primary_provider}")
-    primary_model = _provider_model(primary_config, primary_model_override)
+    primary_model = _provider_model(chairman_config, primary_model_override)
     synthesis_prompt = render_primary_council_prompt(bundle, member_results)
     primary_prompt = synthesis_prompt or (render_member_prompt(bundle) if not member_results else "")
 
@@ -869,10 +671,12 @@ def run_council(
     # reassigned to whoever actually chaired.
     synthesis_output, sections, synthesis_error, primary_provider, primary_model = (
         _synthesize_with_fallback(
-            primary_prompt, config, primary_provider, primary_model, cwd, state_token
+            primary_prompt, config, primary_provider, primary_model, cwd, state_token, member_providers,
+            [m.provider for m in member_results],
         )
     )
     chairman_seconds = round(time.monotonic() - chairman_t0, 1)
+    raise_if_stopped()
     if synthesis_error:
         synthesis_failure = {
             "provider": primary_provider,
@@ -890,25 +694,19 @@ def run_council(
         ]
     needs_followup = None
     if "followup" in sections:
-        follow = sections["followup"].lower()
-        if "yes" in follow or "true" in follow:
-            needs_followup = True
-        elif "no" in follow or "false" in follow:
-            needs_followup = False
+        # The answer itself, not a word in a sentence: "No migration is needed" says nothing about a follow-up.
+        said = re.match(r"\W*(yes|true|no|false)\b\s*(?:[^\w\s]|$)", sections["followup"].lower())
+        needs_followup = said.group(1) in ("yes", "true") if said else None
 
-    routing_label, routing_label_error = parse_routing_label(synthesis_output)
+    # Only the structured winner counts, and only a lab that answered can be it. Scanning the prose matched labs
+    # mentioned in passing.
+    routing_label, winner_provider, routing_label_error = read_verdict(
+        synthesis_output, [m.provider for m in member_results], [*member_providers, *config.providers])
     if routing_label is not None:
         try:
             update_synthesis_progress(state_token, "done", output_text=synthesis_output, routing_label=routing_label.to_dict())
         except Exception:
             pass
-    # Trust the structured Routing JSON winner FIRST. Text-scanning the
-    # narrative "Winner" section was matching losing providers mentioned in
-    # passing — see _resolve_winner.
-    winner_provider = _resolve_winner(
-        routing_label=routing_label,
-        sequence=[*member_providers, primary_provider],
-    )
 
     final_metadata: dict = {
         "cwd": str(cwd),
@@ -946,7 +744,7 @@ def run_council(
         primary_model=primary_model,
         agreement_score=None,
         winner_provider=winner_provider,
-        winner_model=primary_model if winner_provider == primary_provider else None,
+        winner_model=next((m.model for m in member_results if m.provider == winner_provider), None),
         needs_followup=needs_followup,
         differences=differences,
         synthesis_output=synthesis_output,
@@ -955,43 +753,22 @@ def run_council(
         metadata=final_metadata,
     )
     outcome_path = save_council_outcome(final_outcome)
-    # The only council_complete / activation("council") emit. Its last callers went with the
-    # chain and consensus modes on 2026-07-22, and the tests called the helper directly, so
-    # councils sent nothing for three months while the suite stayed green.
-    _emit_council_telemetry(final_outcome)
-    review_path = write_unified_council_page(bundle, final_outcome)
-    _maybe_auto_open(review_path)
-
-    primary_event = create_launch_event(
-        bundle=bundle,
-        mode="council",
-        source_provider=bundle.origin_provider,
-        target_provider=primary_provider,
-        target_model=primary_model,
-        handoff_reason="council_primary_synthesis",
-        source_session_id=bundle.origin_session_id,
-        metadata={"bundle_role": "primary"},
-    )
-    launches.append(primary_event)
-    task = task_from_council(
-        bundle=bundle,
-        outcome=final_outcome,
-        review_page_path=str(review_path),
-        launch_ids=[launch.launch_id for launch in launches],
-    )
-    task_path = save_task_record(task)
+    review_path = write_council_page(bundle, final_outcome)
 
     finalize_council_run_state(
         state_token,
         status="completed",
         council_id=final_outcome.council_run_id,
-        review_path=str(review_path),
+        review_path=str(review_path) if review_path else None,
     )
+    # After the record: a run stopped while this sends was filed as canceled, with no link to its saved verdict.
+    # The only council_complete / activation("council") emit. Its last callers went with the
+    # chain and consensus modes on 2026-07-22, and the tests called the helper directly, so
+    # councils sent nothing for three months while the suite stayed green.
+    _emit_council_telemetry(final_outcome)
 
     return CouncilRunResult(
         outcome=final_outcome,
         outcome_path=outcome_path,
         review_path=review_path,
-        launches=launches,
-        task_path=task_path,
     )

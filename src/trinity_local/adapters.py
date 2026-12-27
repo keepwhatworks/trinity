@@ -3,18 +3,21 @@
 Checks which provider CLIs are available, their versions, and transcript paths.
 Used by ``trinity-local status`` to render the provider-adapter table.
 (The dedicated ``adapters`` CLI verb was retired 2026-05-27 — see
-``retired_names.py``; this library module survives because status
-and launchpad_data both read AdapterStatus.)
+``retired_names.py``.)
 """
 from __future__ import annotations
 
+import re
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .dispatch_errors import quota_banner_kind
 from .ingest import ANTIGRAVITY_TRANSCRIPT_GLOB, antigravity_brain_root
-from .runtime_env import run_with_runtime_env
+from .runtime_env import run_with_runtime_env, which_on_runtime_path
+from .utils import codex_home
 
 
 @dataclass
@@ -44,7 +47,7 @@ _PROVIDER_SPECS: list[dict[str, Any]] = [
         "provider": "codex",
         "cli_name": "codex",
         "version_args": ["codex", "--version"],
-        "transcript_root": lambda: Path.home() / ".codex" / "sessions",
+        "transcript_root": lambda: codex_home() / "sessions",
         "glob": "**/rollout-*.jsonl",
     },
     {
@@ -66,26 +69,39 @@ _PROVIDER_SPECS: list[dict[str, Any]] = [
         "transcript_root": lambda: (
             Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
         ),
-        "glob": "local_*.json",
+        "glob": "**/local_*.json",
     },
 ]
 
 
-def _run_version(args: list[str]) -> str | None:
-    """Run a version command and return the first line of output."""
+_ASKED: dict[tuple[str, ...], tuple[float, tuple[str | None, bool, str | None]]] = {}
+
+
+def version_of(*args: str) -> tuple[str | None, bool, str | None]:
+    """(version, is it there, what went wrong) of `args`, asked once for the several rows of one `status`."""
+    program = (which_on_runtime_path(args[0]) or args[0], *args[1:])
+    at, said = _ASKED.get(program, (0.0, None))
+    if said is None or time.monotonic() - at > 5:
+        said = _run_version(list(args))
+        _ASKED[program] = (time.monotonic(), said)
+    return said
+
+
+def _run_version(args: list[str]) -> tuple[str | None, bool, str | None]:
+    """A CLI that is there and fails is not "not in PATH", and a usage-limit notice printed with exit 0 is not a version."""
+    cli = args[0]
     try:
-        result = run_with_runtime_env(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        output = (result.stdout or result.stderr or "").strip()
-        if result.returncode == 0 and output:
-            return output.splitlines()[0].strip()
-        return None
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return None
+        result = run_with_runtime_env(args, capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return None, False, f"{cli} not found in PATH"
+    except subprocess.TimeoutExpired:
+        return None, True, f"{cli} is installed, but `{cli} --version` gave no answer in 10 seconds"
+    except OSError as exc:
+        return None, True, f"{cli} is there but does not start: {exc.strerror or exc}"
+    line = next(iter((result.stdout or result.stderr or "").strip().splitlines()), "").strip()
+    if result.returncode == 0 and re.search(r"\d+\.\d+", line) and quota_banner_kind(line) is None:
+        return line, True, None
+    return None, True, f"{cli} is installed, but `{cli} --version` failed (exit {result.returncode}): {line[:120] or 'no output'}"
 
 
 def _count_transcripts(root: Path, glob: str) -> int:
@@ -111,10 +127,7 @@ def check_adapter(spec: dict[str, Any]) -> AdapterStatus:
     error = None
 
     if spec["version_args"]:
-        version = _run_version(spec["version_args"])
-        installed = version is not None
-        if not installed:
-            error = f"{cli_name} not found in PATH"
+        version, installed, error = version_of(*spec["version_args"])
     else:
         # Desktop app — check transcript dir existence
         installed = transcript_root.exists()
@@ -141,8 +154,7 @@ def check_all_adapters() -> list[AdapterStatus]:
     transcript-dir glob count — independent per provider. Sequential
     cost on the real install: ~290ms (3 subprocs × ~70ms + claude's
     39K-file glob ~100ms). Parallel cost: ~110ms wall (bounded by
-    claude's count). Saves ~180ms × 2 callsites (status + launchpad
-    render) per process invocation.
+    claude's count). Saves ~180ms.
     """
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=len(_PROVIDER_SPECS)) as ex:

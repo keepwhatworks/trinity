@@ -1,22 +1,14 @@
 """The commands a new user is shown work (coherence review 2026-10-15).
 
 Reproduced on the shipped v1.7.402 wheel in a clean venv: `status` printed none of its
-failing checks; it showed every user without the optional Chrome extension a failing check;
-the first-run hint `trinity-local council "<question>"` exited 2; `download-embedder` could
-not download because every verb pinned HuggingFace offline first. The launchpad's "Refresh
-memory" and "Repair extension" died at the host's 120 s timeout. `update --deps`, the fix
-status names for a broken `mcp`, ran pip inside a uv tool environment.
+failing checks, and the first-run hint `trinity-local council "<question>"` exited 2.
 """
 from __future__ import annotations
 
-import os
 import shlex
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -38,23 +30,18 @@ def test_status_names_every_failing_check(monkeypatch, capsys, patch_trinity_hom
     assert "✗ codex is signed out" in out and "codex login" in out
 
 
-def test_the_optional_extension_is_not_a_failure(monkeypatch):
-    from trinity_local import health_checks, launchpad_data
-    monkeypatch.setattr(launchpad_data, "dispatch_readiness",
-                        lambda: {"ready": False, "recommended_action": "install the extension"})
-    r = health_checks._check_dispatch_ready()
-    assert r.ok is True and r.fix == "trinity-local install-extension"
-
-
-def test_the_first_run_hint_is_a_command_that_parses(patch_trinity_home):
+def test_the_first_run_hint_is_a_command_that_parses(patch_trinity_home, monkeypatch):
     from trinity_local.commands.status import _first_run_rung
     health = SimpleNamespace(checks=[
-        SimpleNamespace(name="lens_built", ok=True, fix="trinity-local lens"),
-        SimpleNamespace(name="provider:claude", ok=True, fix=None),
-        SimpleNamespace(name="provider:codex", ok=True, fix=None)])
-    for transcripts in (0, 24901):
+        SimpleNamespace(name="lens_built", ok=True, fix="trinity-local lens", detail="lens not built yet"),
+        SimpleNamespace(name="provider:claude", ok=True, fix=None, detail=""),
+        SimpleNamespace(name="provider:codex", ok=True, fix=None, detail="")])
+    skill = Path.home() / ".claude" / "skills" / "trinity" / "SKILL.md"
+    for transcripts, has_skill in ((0, True), (24901, True), (0, False)):
+        monkeypatch.setattr("trinity_local.commands.status._has_skill", lambda: has_skill)
         rung = _first_run_rung(health, 0, transcripts)
-        cmd = rung["fix"].split("# or:", 1)[1].strip()
+        assert ("/trinity" in rung["fix"]) is has_skill, f"the skill is only named when {skill} is there"
+        cmd = rung["fix"].split("# or:", 1)[-1].strip()
         argv = shlex.split(cmd)
         assert argv[:2] == ["trinity-local", "plan"], cmd
         from trinity_local.main import build_parser
@@ -76,54 +63,20 @@ def test_plan_without_a_question_says_how(capsys):
     assert 'trinity-local plan "' in capsys.readouterr().err
 
 
-def _pin_after(argv, tmp_path):
-    probe = (f"import os, sys; sys.argv={argv!r}\n"
-             "from trinity_local import main as M\n"
-             "M._run_schema_migrations=lambda: None\n"
-             "M.build_parser=lambda: (_ for _ in ()).throw(SystemExit(0))\n"
-             "try:\n    M.main()\nexcept SystemExit:\n    pass\n"
-             "print('PIN', os.environ.get('HF_HUB_OFFLINE'))\n")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "TRANSFORMERS_"))}
-    env.update(TRINITY_HOME=str(tmp_path), PYTHONPATH=str(REPO / "src"))
-    r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, timeout=120)
-    return r.stdout
-
-
-@pytest.mark.parametrize("argv", [["trinity-local", "plan", "download-embedder"],
-                                  ["trinity-local", "plan", "--task", "download-embedder"]])
-def test_an_argument_equal_to_the_verb_stays_offline(argv, tmp_path):
-    """Only the verb unpins: an element-membership check skipped the pin for any argument
-    that equalled the verb's name (Gemini's verify read)."""
-    assert "PIN 1" in _pin_after(argv, tmp_path)
-
-
-def test_download_embedder_is_not_pinned_offline(tmp_path):
-    probe = ("import os, sys; sys.argv=['trinity-local','download-embedder','--help']\n"
-             "from trinity_local import main as M\n"
-             "M._run_schema_migrations=lambda: None\n"
-             "try:\n    M.main()\nexcept SystemExit:\n    pass\n"
-             "print('PIN', os.environ.get('HF_HUB_OFFLINE'))\n")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "TRANSFORMERS_"))}
-    env.update(TRINITY_HOME=str(tmp_path), PYTHONPATH=str(REPO / "src"))
-    r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, timeout=120)
-    assert "PIN None" in r.stdout, r.stdout[-300:] + r.stderr[-300:]
-
-
-@pytest.mark.parametrize("kind", ["dream", "extension-repair-auto"])
-def test_long_host_actions_are_detached(kind):
-    from trinity_local import capture_host
-    assert kind in capture_host._DETACHED_ACTIONS
-
-
-def test_update_deps_on_a_uv_install_reruns_the_installer(monkeypatch):
+def test_update_reruns_the_installer_on_a_uv_install_only(monkeypatch, capsys):
     from trinity_local.commands import update as U
+    from trinity_local.facts import INSTALL_COMMAND
     ran = []
-    monkeypatch.setattr(U, "_uv_managed", lambda: True)
-    monkeypatch.setattr(U, "_refresh_pip_deps", lambda j: ran.append("pip") or 1)
     monkeypatch.setattr(U.subprocess, "run", lambda argv, check=False: ran.append(argv[-1]) or
                         SimpleNamespace(returncode=0))
-    assert U.handle_update(SimpleNamespace(deps=True, json=False, check=False, skill_dir=None)) == 0
-    assert "pip" not in ran and ran, ran
+    monkeypatch.setattr(U, "_uv_managed", lambda: True)
+    assert U.handle_update(SimpleNamespace(check=True)) == 0 and not ran
+    assert INSTALL_COMMAND in capsys.readouterr().out
+    assert U.handle_update(SimpleNamespace(check=False)) == 0 and ran == [U._download_then_run(INSTALL_COMMAND)]
+    # A clone from the old git installer: nothing runs, and the message names the way forward.
+    monkeypatch.setattr(U, "_uv_managed", lambda: False)
+    assert U.handle_update(SimpleNamespace(check=False)) == 1 and len(ran) == 1
+    assert INSTALL_COMMAND in capsys.readouterr().err
 
 
 def test_uninstall_removes_the_reflex_blocks_and_nothing_else(tmp_path, monkeypatch, capsys):
@@ -145,10 +98,11 @@ def test_plan_prints_the_decision_not_just_paths():
     outcome = SimpleNamespace(
         routing_label=SimpleNamespace(decision="Ship after the migration.",
                                       flip_condition="If the migration slips past Friday.",
+                                      first_check={"look_at": "The migration ticket", "go_on_if": "It is done", "otherwise": "Wait"},
                                       disagreed_claims=[{"claim": "The cache is safe to ship now."}]),
         metadata={"member_failures": [{"provider": "codex", "reason": "quota_exhausted"}]})
     text = format_verdict(outcome)
-    for want in ("Ship after the migration.", "If the migration slips", "safe to ship now",
+    for want in ("Ship after the migration.", "If the migration slips", "Look at: The migration ticket", "Otherwise: Wait", "safe to ship now",
                  "codex (quota_exhausted)"):
         assert want in text, want
 
@@ -156,10 +110,12 @@ def test_plan_prints_the_decision_not_just_paths():
 def test_the_positional_question_reaches_the_council(monkeypatch, patch_trinity_home):
     from trinity_local.commands import council as C
     seen = {}
-    monkeypatch.setattr(C, "handle_council_start", lambda a: seen.setdefault("bundle", a.bundle))
+    monkeypatch.setattr(C, "run_council", lambda **k: seen.update(k) or SimpleNamespace(
+        review_path=None, outcome_path=patch_trinity_home / "o.json",
+        outcome=SimpleNamespace(council_run_id="council_x")))
+    monkeypatch.setattr(C, "load_config", lambda config: None)
     C.handle_council_launch(SimpleNamespace(
         task=None, task_positional="Ship now or after the migration?", goal="g", instructions="i",
         context_file=None, project_hint="", members=["claude", "codex"], primary_provider=None,
-        cwd=".", config=None, open_browser=False, status_token=None))
-    from trinity_local.council_runtime import load_prompt_bundle
-    assert load_prompt_bundle(seen["bundle"]).task_text == "Ship now or after the migration?"
+        cwd=".", config=None, open_browser=False))
+    assert seen["bundle"].task_text == "Ship now or after the migration?"

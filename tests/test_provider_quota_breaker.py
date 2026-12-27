@@ -118,10 +118,8 @@ class TestStatusDisclosesIt:
 
         provider_quota.mark_exhausted("codex", kind="rate_limited", retry_after="4:12 AM")
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        (tmp_path / "t").mkdir(exist_ok=True)
         with patch.object(status_mod, "run_doctor", lambda: DoctorReport(checks=[])), \
              patch.object(status_mod, "state_dir", lambda: tmp_path), \
-             patch.object(status_mod, "tasks_dir", lambda: tmp_path / "t"), \
              patch.object(status_mod, "check_all_adapters", lambda: []):
             handle_status(type("A", (), {"as_json": False})())
         out = capsys.readouterr().out

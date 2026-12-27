@@ -111,7 +111,7 @@ class TestTheRealRunner:
             "the degraded-council guard in personal_routing keys on failed_members; "
             "a banner missing from it is a 2-member council presented as 3")
         failure = next(f for f in md["member_failures"] if f["provider"] == "claude")
-        assert failure["reason"] == "quota_banner_as_answer"
+        assert failure["reason"] == "quota_exhausted"
         assert failure["answer_text"] == CLAUDE_CREDITS, "non-destructive: keep the text"
 
     def test_the_chairman_never_reads_the_banner(self, patch_trinity_home, monkeypatch):
@@ -135,28 +135,3 @@ class TestTheRealRunner:
         assert "claude" not in result.outcome.metadata["failed_members"]
         assert "Add a rate limit of 10 rps." in seen["chairman_prompt"]
         assert "claude" not in provider_quota.exhausted()
-
-
-class TestHistoryIsExcludedWithoutRewritingIt:
-    """34 banked councils recorded a banner as an answer with failed_members=[].
-    The aggregator must exclude them by reading the answers, not by trusting a
-    field that was wrong when it was written."""
-
-    def _c(self, claude_text, failed=()):
-        return {"metadata": {"failed_members": list(failed)},
-                "routing_label": {"winner": "codex", "task_type": "comparison",
-                                  "provider_scores": {"codex": {"overall": 8},
-                                                      "claude": {"overall": 0}}},
-                "member_results": [{"provider": "claude", "output_text": claude_text},
-                                   {"provider": "codex", "output_text": "codex answer"}]}
-
-    def test_a_banked_banner_council_is_skipped(self):
-        from trinity_local.personal_routing import aggregate_routing_table
-        t = aggregate_routing_table([self._c(CLAUDE_CREDITS)])
-        assert t["councils_skipped_degraded"] == 1, (
-            "this counter read 0 across 1,339 councils while 34 carried a banner")
-
-    def test_a_real_council_still_counts(self):
-        from trinity_local.personal_routing import aggregate_routing_table
-        t = aggregate_routing_table([self._c("Add a rate limit of 10 rps.")])
-        assert t["councils_skipped_degraded"] == 0

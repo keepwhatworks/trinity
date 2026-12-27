@@ -7,7 +7,7 @@ never writes config.json; dispatch_ready named an install-extension that could
 not find a host the check could see). Both are now closed in
 tests/test_advice_closure.py.
 
-This scans every function that builds a CheckResult or LensCheck with a fix=
+This scans every function that builds a CheckResult with a fix=
 and requires tests/test_advice_closure.py to name it (module and function).
 Naming is a floor, not proof: the closure test itself is what has to run the
 fix and watch the warning clear. The functions that predate this guard are
@@ -22,28 +22,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src" / "trinity_local"
 CLOSURE = REPO / "tests" / "test_advice_closure.py"
-ADVICE_TYPES = {"CheckResult", "LensCheck"}
+ADVICE_TYPES = {"CheckResult"}
 
 WITHOUT_CLOSURE = frozenset({
-    "health_checks:_check_core_distilled",
     "health_checks:_check_council_breadth",
-    "health_checks:_check_data_degeneracy",
-    "health_checks:_check_embedding_backend",
-    "health_checks:_check_embedding_coverage",
-    "health_checks:_check_lens_built",
     "health_checks:_check_mcp_available",
-    "health_checks:_check_provider",
     "health_checks:_check_telemetry_destination",
-    "lens_health:_basins",
-    "lens_health:_corpus_and_coverage",
-    "lens_health:_embedding_backend",
-    "lens_health:_freshness",
-    "lens_health:_known_issues",
-    "lens_health:_ledger_contamination",
-    "lens_health:_lens_structure",
-    "lens_health:_palate_prospective",
-    "lens_health:_preference_collapse",
-    "lens_health:_semantic_noise",
 })
 
 
@@ -89,14 +73,12 @@ def test_the_grandfathered_set_only_shrinks():
     assert not gone, f"no longer give fix= advice (renamed or removed), strike them: {sorted(gone)}"
     # A count, not just the two checks above: a new uncovered warning added to
     # the set together with its function would satisfy both.
-    assert len(WITHOUT_CLOSURE) <= 19, (
+    assert len(WITHOUT_CLOSURE) <= 4, (
         f"WITHOUT_CLOSURE grew to {len(WITHOUT_CLOSURE)}; it was frozen at 23 on 2026-10-26 and only shrinks")
 
 
 def test_the_scan_sees_the_warnings_it_guards():
     found = _advice_functions()
-    assert {"health_checks:_check_config", "health_checks:_check_dispatch_ready",
-            "lens_health:_basins"} <= found, sorted(found)
-    assert "replay_tasks:find_tasks" not in found, "a ReplayTask's fix is a commit, not advice"
+    assert {"health_checks:_check_config", "health_checks:_check_mcp_available"} <= found, sorted(found)
     assert not _covered("health_checks:_check_lens_built", "_check_lens_built_extra health_checks")
-    assert not _covered("lens_health:_freshness", "lens_health _check_lens_freshness")
+    assert not _covered("health_checks:_check_lens_built", "other_checks _check_lens_built")

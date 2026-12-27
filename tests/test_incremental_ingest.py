@@ -1,507 +1,356 @@
-"""Tests for tool-triggered incremental ingest.
+"""Reading transcripts into the prompt store (incremental_ingest.py), on real files.
 
-The module's job is small but its bounds matter: it must persist a cursor
-across calls so a second pass doesn't re-walk the same files, it must
-respect the deadline so it can't block MCP latency, and a parser
-breakage on one file must not poison the whole batch.
+The store is the only copy of many prompts, and this runs unattended, so what matters is: nothing
+is stored twice, nothing is passed over for good, and one bad file or a short deadline costs only
+that file or that pass.
 """
 from __future__ import annotations
 
 import json
+import os
 import time
-from pathlib import Path
 
 import pytest
 
-from trinity_local import incremental_ingest
-from trinity_local.incremental_ingest import (
-    IngestResult,
-    _load_cursors,
-    _save_cursors,
-    ingest_recent,
-)
-
-
-class _FakeTurn:
-    def __init__(
-        self,
-        transcript_id: str,
-        turn_index: int,
-        text: str,
-        provider: str = "claude",
-        model: str | None = None,
-        effort: str | None = None,
-    ):
-        self.transcript_id = transcript_id
-        self.turn_index = turn_index
-        self.text = text
-        self.provider = provider
-        self.source_path = f"/fake/{transcript_id}"
-        self.timestamp = "2026-05-11T12:00:00Z"
-        self.preceding_assistant_text = ""
-        self.following_assistant_text = ""
-        # Mirror PromptTurn's optional identity pair. A stand-in that omits a
-        # real field turns a genuine AttributeError into a test-only surprise
-        # (which is exactly how this fake broke when model/effort landed).
-        self.model = model
-        self.effort = effort
-
-
-class _FakeSession:
-    """Minimal session shape the real parsers return."""
-
-
-def _stub_iter_prompt_turns_factory(turns_per_path: dict[Path, list]):
-    """Return a stub for `iter_prompt_turns(session)` that uses session-id
-    threading to look up turns. We tag each fake session with the path so
-    the stub can route correctly."""
-
-    def _stub(session):
-        path = getattr(session, "_path", None)
-        return iter(turns_per_path.get(path, []))
-
-    return _stub
+from trinity_local import incremental_ingest as II
+from trinity_local import watch_runtime
+from trinity_local.incremental_ingest import ingest_recent, last_full_read
+from trinity_local.prompt_store import read_prompts
+from trinity_local.registry import INGEST_SOURCES
+from trinity_local.state_paths import ingest_cursors_path
 
 
 @pytest.fixture
-def isolated_state(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path / ".trinity"))
+    (tmp_path / ".claude" / "projects" / "proj").mkdir(parents=True)
     return tmp_path
 
 
-class TestCursorPersistence:
-    def test_load_empty_when_no_file(self, isolated_state):
-        assert _load_cursors() == {}
-
-    def test_round_trip(self, isolated_state):
-        _save_cursors({"claude": 1234.5, "codex": 2345.6})
-        loaded = _load_cursors()
-        assert loaded == {"claude": 1234.5, "codex": 2345.6}
-
-    def test_legacy_scalar_form_tolerated(self, isolated_state):
-        # Older code may have written `{source: mtime}` directly.
-        from trinity_local.state_paths import ingest_cursors_path
-
-        path = ingest_cursors_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"claude": 1500.0}), encoding="utf-8")
-        loaded = _load_cursors()
-        assert loaded == {"claude": 1500.0}
-
-    def test_atomic_replace_via_tmp(self, isolated_state):
-        from trinity_local.state_paths import ingest_cursors_path
-
-        _save_cursors({"claude": 100.0})
-        # The .tmp file should be gone after the atomic rename completes
-        path = ingest_cursors_path()
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        assert path.exists()
-        assert not tmp.exists()
-
-    @pytest.mark.parametrize("bad", ["[1, 2, 3]", "42", '"corrupt"', "null"])
-    def test_non_dict_cursors_json_degrades_not_crash(self, isolated_state, bad):
-        """guard_shape_not_just_parse: a valid-JSON-but-NON-DICT cursors.json (a
-        partial/concurrent write or a hand-edit leaving a list/scalar/null) must
-        degrade to a fresh cursor — NOT crash `.items()` with an uncaught
-        AttributeError. _load_cursors / _load_drained run on EVERY MCP tool call via
-        ingest_recent; a crash here silently breaks ALL future incremental ingest
-        until the file is hand-fixed. Mutation: drop the `isinstance(raw, dict)`
-        guard in either loader → `.items()` raises → this reds."""
-        from trinity_local.incremental_ingest import _load_drained
-        from trinity_local.state_paths import ingest_cursors_path
-
-        path = ingest_cursors_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(bad, encoding="utf-8")
-        # Both readers degrade to empty; neither raises.
-        assert _load_cursors() == {}
-        assert _load_drained() == {}
-        # And the end-to-end prod path (runs on every MCP call) doesn't crash.
-        ingest_recent(sources=["claude"], deadline_s=1.0)  # must not raise
+def _line(role: str, text: str, session: str, second: int) -> str:
+    content = text if role == "user" else [{"type": "text", "text": text}]
+    return json.dumps({"type": role, "sessionId": session, "timestamp": f"2026-06-01T10:00:{second:02d}Z",
+                       "message": {"role": role, "content": content, "model": "claude-opus-4"}}) + "\n"
 
 
-class TestIngestRecent:
-    def test_no_sources_no_errors(self, isolated_state, monkeypatch):
-        # _iter_recent_paths returns nothing for an empty source.
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._iter_recent_paths",
-            lambda source, since: iter([]),
-        )
-        result = ingest_recent(sources=["claude"])
-        assert isinstance(result, IngestResult)
-        assert result.scanned == 0
-        assert result.added == 0
-        # Cursor should still be written so we don't re-scan from zero.
-        assert _load_cursors() == {"claude": 0.0}
-
-    def test_appends_prompt_nodes_and_updates_cursor(self, isolated_state, monkeypatch, tmp_path):
-        # Two fake transcripts with one turn each.
-        path_a = tmp_path / "a.jsonl"
-        path_b = tmp_path / "b.jsonl"
-        path_a.write_text("{}", encoding="utf-8")
-        path_b.write_text("{}", encoding="utf-8")
-
-        session_a = _FakeSession()
-        session_a._path = path_a
-        session_b = _FakeSession()
-        session_b._path = path_b
-
-        turns_by_path = {
-            path_a: [_FakeTurn("ta", 0, "How do I configure pytest?")],
-            path_b: [_FakeTurn("tb", 0, "Why is my React state stale?")],
-        }
-
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._iter_recent_paths",
-            lambda source, since: iter([path_a, path_b]) if source == "claude" else iter([]),
-        )
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._parse_source_path",
-            lambda source, path: (
-                session_a if path == path_a
-                else session_b if path == path_b
-                else None
-            ),
-        )
-        monkeypatch.setattr(
-            "trinity_local.incremental_ingest.iter_prompt_turns",
-            _stub_iter_prompt_turns_factory(turns_by_path),
-        )
-
-        result = ingest_recent(sources=["claude"])
-        assert result.scanned == 2
-        assert result.added == 2
-        # Cursor updated to the max mtime of the scanned files
-        cursors = _load_cursors()
-        assert "claude" in cursors
-        assert cursors["claude"] > 0
-
-        # Second call should skip everything (cursor + de-dupe both gate)
-        result2 = ingest_recent(sources=["claude"])
-        # Cursor is now >= file mtimes so no paths are returned
-        assert result2.added == 0
-
-    def test_parser_breakage_isolated(self, isolated_state, monkeypatch, tmp_path):
-        """A single broken parser must not stop the whole batch."""
-        good_path = tmp_path / "good.jsonl"
-        bad_path = tmp_path / "bad.jsonl"
-        good_path.write_text("{}", encoding="utf-8")
-        bad_path.write_text("garbage", encoding="utf-8")
-
-        good_session = _FakeSession()
-        good_session._path = good_path
-        turns_by_path = {good_path: [_FakeTurn("good", 0, "Working turn")]}
-
-        def _parse(source, path):
-            if path == bad_path:
-                raise ValueError("parser blew up")
-            return good_session
-
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._iter_recent_paths",
-            lambda source, since: iter([bad_path, good_path]) if source == "claude" else iter([]),
-        )
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._parse_source_path",
-            _parse,
-        )
-        monkeypatch.setattr(
-            "trinity_local.incremental_ingest.iter_prompt_turns",
-            _stub_iter_prompt_turns_factory(turns_by_path),
-        )
-
-        result = ingest_recent(sources=["claude"])
-        assert result.skipped_parse >= 1
-        assert result.added == 1  # the good path still produced its node
-
-    def test_deadline_respected(self, isolated_state, monkeypatch, tmp_path):
-        """When we blow the deadline, we stop and persist what we have."""
-        # Build many paths so the loop has more work than the deadline allows
-        paths = [tmp_path / f"p{i}.jsonl" for i in range(50)]
-        for p in paths:
-            p.write_text("{}", encoding="utf-8")
-        sessions = []
-        turns_by_path = {}
-        for i, p in enumerate(paths):
-            s = _FakeSession()
-            s._path = p
-            sessions.append(s)
-            turns_by_path[p] = [_FakeTurn(f"t{i}", 0, f"Turn {i} text")]
-
-        def _slow_parse(source, path):
-            time.sleep(0.05)  # 50ms per file × 50 files = 2.5s
-            return sessions[paths.index(path)]
-
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._iter_recent_paths",
-            lambda source, since: iter(paths) if source == "claude" else iter([]),
-        )
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._parse_source_path",
-            _slow_parse,
-        )
-        monkeypatch.setattr(
-            "trinity_local.incremental_ingest.iter_prompt_turns",
-            _stub_iter_prompt_turns_factory(turns_by_path),
-        )
-
-        result = ingest_recent(sources=["claude"], deadline_s=0.2)
-        assert result.deadline_hit is True
-        assert result.scanned < len(paths)  # didn't get through them all
-        assert result.took_ms <= 1500  # Some leeway but bounded
-
-    def test_default_sources_when_none_given(self, isolated_state, monkeypatch):
-        seen_sources = []
-
-        def _stub(source, since):
-            seen_sources.append(source)
-            return iter([])
-
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._iter_recent_paths",
-            _stub,
-        )
-        ingest_recent()
-        # Should walk all four default sources
-        assert set(seen_sources) == set(incremental_ingest.DEFAULT_SOURCES)
-
-    def test_cli_handler_threads_args_and_prints_result(self, isolated_state, monkeypatch, capsys):
-        """`trinity-local ingest-recent` is a thin wrapper around ingest_recent()
-        but its job is concrete: thread --source / --deadline through, print the
-        IngestResult shape as JSON. Without this test, a refactor to
-        ingest_recent's kwargs could break the CLI silently."""
-        import json
-        from types import SimpleNamespace
-        from trinity_local import incremental_ingest
-        from trinity_local.commands.watch import handle_ingest_recent
-
-        captured_args: dict = {}
-
-        def stub_ingest(*, sources, deadline_s):
-            captured_args["sources"] = sources
-            captured_args["deadline_s"] = deadline_s
-            return incremental_ingest.IngestResult(
-                scanned=5,
-                added=2,
-                skipped_existing=3,
-                sources=list(sources),
-                took_ms=42,
-            )
-
-        monkeypatch.setattr(incremental_ingest, "ingest_recent", stub_ingest)
-        # Also patch the bound reference in commands/watch.py (it does a
-        # local `from ..incremental_ingest import ingest_recent` inside the
-        # handler, so monkeypatch on the module is the canonical surface).
-
-        handle_ingest_recent(SimpleNamespace(sources=["claude", "codex"], deadline=3.5))
-        out = json.loads(capsys.readouterr().out)
-
-        # Args were honored — not silently dropped via positional-kwarg drift.
-        assert captured_args["sources"] == ["claude", "codex"]
-        assert captured_args["deadline_s"] == 3.5
-        # IngestResult.to_dict() shape is what the JSON output looks like.
-        assert out["scanned"] == 5
-        assert out["added"] == 2
-        assert out["sources"] == ["claude", "codex"]
-
-    def test_cli_handler_defaults_to_all_sources_when_empty(self, isolated_state, monkeypatch, capsys):
-        """args.sources defaults to [] from argparse (action="append"). The
-        handler must fan out to DEFAULT_SOURCES, not pass an empty list to
-        ingest_recent (which would walk zero sources)."""
-        from types import SimpleNamespace
-        from trinity_local import incremental_ingest
-        from trinity_local.commands.watch import handle_ingest_recent
-
-        captured_sources = []
-
-        def stub_ingest(*, sources, deadline_s):
-            captured_sources.extend(sources)
-            return incremental_ingest.IngestResult(sources=list(sources))
-
-        monkeypatch.setattr(incremental_ingest, "ingest_recent", stub_ingest)
-        handle_ingest_recent(SimpleNamespace(sources=[], deadline=10.0))
-        capsys.readouterr()
-
-        assert set(captured_sources) == set(incremental_ingest.DEFAULT_SOURCES)
-
-    def test_dedupe_by_node_id(self, isolated_state, monkeypatch, tmp_path):
-        """Calling twice with the same turn must not insert duplicates."""
-        path = tmp_path / "p.jsonl"
-        path.write_text("{}", encoding="utf-8")
-        session = _FakeSession()
-        session._path = path
-        turn = _FakeTurn("same_transcript", 0, "stable text content")
-        turns_by_path = {path: [turn]}
-
-        # First call: cursor is 0 so file is returned. Make sure the file
-        # mtime stays the same so the second call also returns it (we want
-        # to test dedupe, not cursor gating).
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._iter_recent_paths",
-            lambda source, since: iter([path]) if source == "claude" else iter([]),
-        )
-        monkeypatch.setattr(
-            "trinity_local.watch_runtime._parse_source_path",
-            lambda source, p: session,
-        )
-        monkeypatch.setattr(
-            "trinity_local.incremental_ingest.iter_prompt_turns",
-            _stub_iter_prompt_turns_factory(turns_by_path),
-        )
-
-        # Force cursor stays at zero so file is re-walked
-        monkeypatch.setattr(
-            "trinity_local.incremental_ingest._load_cursors",
-            lambda: {},
-        )
-        # Disable the #216 drained-skip so the file is actually re-parsed and
-        # the node-id dedupe path (not the cheaper drained-skip) is exercised.
-        monkeypatch.setattr(
-            "trinity_local.incremental_ingest._load_drained",
-            lambda: {},
-        )
-
-        r1 = ingest_recent(sources=["claude"])
-        r2 = ingest_recent(sources=["claude"])
-        assert r1.added == 1
-        # Second pass walks the same file, same turn → stable node_id → skip
-        assert r2.added == 0
-        assert r2.skipped_existing >= 1
+def _session(home, name: str, *prompts: str, mtime: float | None = None):
+    path = home / ".claude" / "projects" / "proj" / f"{name}.jsonl"
+    path.write_text("".join(_line("user", p, name, 2 * i) + _line("assistant", f"answer {i}", name, 2 * i + 1)
+                            for i, p in enumerate(prompts)), encoding="utf-8")
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
 
 
-def test_iter_recent_paths_includes_boundary_mtime(tmp_path, monkeypatch):
-    """Review HIGH#4: the cursor boundary must be inclusive (>=). Batch-written
-    files share an mtime; a strict `>` drops every sibling at the cursor's exact
-    mtime after a deadline commits there. id-dedup makes the re-scan safe."""
-    from trinity_local import watch_runtime
-
-    root = tmp_path / "claude"
-    root.mkdir()
-    f = root / "a.jsonl"
-    f.write_text("{}\n", encoding="utf-8")
-    import os
-    os.utime(f, (1000.0, 1000.0))
-
-    monkeypatch.setattr(watch_runtime, "_source_root", lambda source: root)
-    # since_mtime == the file's exact mtime: must still be yielded (inclusive).
-    paths = list(watch_runtime._iter_recent_paths("claude", 1000.0))
-    assert f in paths, "boundary-mtime file dropped — strict > would lose it"
+def _texts() -> list[str]:
+    return sorted(n.text for n in read_prompts())
 
 
-def test_empty_embedding_does_not_shadow_real(tmp_path, monkeypatch):
-    """Review HIGH#5: an empty-embedding record must not shadow an earlier
-    fully-embedded record with the same id (append-upsert latest-wins)."""
-    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-    from trinity_local.memory.store import _iter_jsonl_latest_by_id, prompt_nodes_path
-
-    path = prompt_nodes_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"id": "n1", "embedding": [0.1, 0.2, 0.3], "text": "real"}) + "\n"
-        + json.dumps({"id": "n1", "embedding": [], "text": "cheap"}) + "\n",
-        encoding="utf-8",
-    )
-    records = {r["id"]: r for r in _iter_jsonl_latest_by_id(path, protect_field="embedding")}
-    assert records["n1"]["embedding"] == [0.1, 0.2, 0.3], "empty embedding shadowed the real one"
-    # Without the guard, latest-wins would keep the empty embedding.
-    plain = {r["id"]: r for r in _iter_jsonl_latest_by_id(path)}
-    assert plain["n1"]["embedding"] == []  # confirms the guard is what protects it
+def _entry(source: str) -> dict:
+    return json.loads(ingest_cursors_path().read_text(encoding="utf-8"))[source]
 
 
-def test_drained_boundary_file_skipped_when_unchanged(tmp_path, monkeypatch):
-    """#216: a fully-drained boundary file at the cursor mtime must not be
-    re-parsed on the next call while it's unchanged (the cost of the inclusive
-    `>=` boundary). A size change re-includes it."""
-    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))  # isolate cursors.json + store
-    from trinity_local import incremental_ingest as ii
-    from trinity_local import watch_runtime
-
-    f = tmp_path / "t.jsonl"
-    f.write_text("{}\n", encoding="utf-8")
-
-    # _iter_recent_paths + _parse_source_path are imported into watch_runtime;
-    # iter_prompt_turns is a module attr of incremental_ingest.
-    monkeypatch.setattr(watch_runtime, "_iter_recent_paths",
-                        lambda source, since: iter([f]) if source == "claude" else iter([]))
-    monkeypatch.setattr(watch_runtime, "_parse_source_path", lambda source, p: _FakeSession())
-    parse_calls = {"n": 0}
-    def _count_turns(session):
-        parse_calls["n"] += 1
-        return []
-    monkeypatch.setattr(ii, "iter_prompt_turns", _count_turns)
-
-    ii.ingest_recent(sources=["claude"], deadline_s=5.0)
-    first = parse_calls["n"]
-    assert first == 1, "first run should parse the file"
-
-    # Second call, file unchanged → drained-skip kicks in, no re-parse.
-    ii.ingest_recent(sources=["claude"], deadline_s=5.0)
-    assert parse_calls["n"] == first, "unchanged boundary file was re-parsed"
-
-    # Grow the file → size changes → re-parsed.
-    f.write_text("{}\n{}\n", encoding="utf-8")
-    ii.ingest_recent(sources=["claude"], deadline_s=5.0)
-    assert parse_calls["n"] == first + 1, "grown file should be re-parsed"
+def _seed_cursors(entries) -> None:
+    ingest_cursors_path().parent.mkdir(parents=True, exist_ok=True)
+    ingest_cursors_path().write_text(entries if isinstance(entries, str) else json.dumps(entries), encoding="utf-8")
 
 
-def test_real_end_to_end_claude_session_ingest(tmp_path, monkeypatch):
-    """Integration guard (2026-06-01): every test above MOCKS _parse_source_path /
-    _iter_recent_paths, so the REAL pipeline — the `~/.claude/projects/**/*.jsonl`
-    glob, parse_claude_code_session, cursor persistence, and stable_id dedup — is
-    never exercised end to end. This drives it against a real synthetic session via
-    HOME isolation (ingest_recent appends WITHOUT embeddings, so no embedder).
+def test_a_session_is_read_once_and_a_grown_one_adds_only_what_is_new(home):
+    path = _session(home, "s1", "structure a floor-plan engine")
+    first = ingest_recent(sources=["claude"])
+    assert (first.scanned, first.added) == (1, 1) and _texts() == ["structure a floor-plan engine"]
+    node = read_prompts()[0]
+    assert node.following_assistant_text == "answer 0" and node.model == "claude-opus-4"
+    assert not hasattr(node, "embedding") and '"embedding"' not in json.dumps(node.to_dict())
 
-    Covers the three states a live install hits: a fresh ingest indexes the user
-    turn; a re-run adds nothing (idempotent); a GROWN session (an ongoing
-    conversation that gains a turn) ingests only the new turn and dedups the old.
-    A regression in the real glob/parser/cursor stays green in the mocked units
-    but silently breaks corpus freshness on every MCP `ask`."""
-    import os
+    again = ingest_recent(sources=["claude"])
+    assert (again.added, again.skipped_unchanged) == (0, 1), "an unchanged file is not opened again"
 
-    home = tmp_path / "home"
-    proj = home / ".claude" / "projects" / "proj"
-    proj.mkdir(parents=True)
+    _session(home, "s1", "structure a floor-plan engine", "now add the second storey", mtime=path.stat().st_mtime + 5)
+    grown = ingest_recent(sources=["claude"])
+    assert (grown.added, grown.skipped_existing) == (1, 1)
+    assert _texts() == ["now add the second storey", "structure a floor-plan engine"]
+
+
+def test_files_written_in_the_same_second_as_the_cursor_are_still_read(home):
+    """An export or a sync writes many files with one mtime. A strict `>` boundary would lose
+    every one that a deadline left behind."""
+    _session(home, "a", "the first of the batch", mtime=1000.0)
+    ingest_recent(sources=["claude"])
+    _session(home, "b", "its sibling, same mtime", mtime=1000.0)
+    assert ingest_recent(sources=["claude"]).added == 1
+
+
+def test_one_bad_file_costs_only_itself(home, monkeypatch):
+    _session(home, "good", "a prompt worth keeping")
+    bad = _session(home, "bad", "never reached")
+    real = watch_runtime._parse_source_path
+    monkeypatch.setattr(watch_runtime, "_parse_source_path",
+                        lambda source, path: 1 / 0 if path == bad else real(source, path))
+    result = ingest_recent(sources=["claude"])
+    assert (result.added, result.skipped_parse) == (1, 1)
+
+
+def test_a_prompt_that_cannot_be_written_is_not_passed_over(home, monkeypatch):
+    """The cursor moves past a file only once its prompts are on disk: a full disk must not turn
+    into prompts nobody ever reads again."""
+    _session(home, "s1", "do not lose this one")
+
+    def full_disk(nodes):
+        raise OSError("no space left on device")
+    monkeypatch.setattr(II, "append_prompts", full_disk)
+    with pytest.raises(OSError):
+        ingest_recent(sources=["claude"])
+    monkeypatch.undo()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TRINITY_HOME", str(home / ".trinity"))
+    assert ingest_recent(sources=["claude"]).added == 1
 
-    def _jsonl(*entries):
-        return "".join(json.dumps(e) + "\n" for e in entries)
 
-    sess = proj / "s1.jsonl"
-    sess.write_text(
-        _jsonl(
-            {"type": "user", "sessionId": "s1", "timestamp": "2024-06-01T10:00:00Z",
-             "message": {"role": "user", "content": "structure a floor-plan engine"}},
-            {"type": "assistant", "sessionId": "s1", "timestamp": "2024-06-01T10:00:05Z",
-             "message": {"role": "assistant", "model": "claude-opus-4",
-                         "content": [{"type": "text", "text": "Start with RoomZones."}]}},
-        ),
-        encoding="utf-8",
-    )
+def test_a_deadline_keeps_what_was_read_and_leaves_the_rest_for_next_time(home, monkeypatch):
+    for i in range(6):
+        _session(home, f"s{i}", f"prompt number {i} of the backlog", mtime=1000.0 + i)
+    real, clock = watch_runtime._parse_source_path, [0.0]
 
-    from trinity_local.state_paths import prompts_dir
+    def slow(source, path):
+        clock[0] += 1.0
+        return real(source, path)
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", slow)
+    monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
+    short = ingest_recent(sources=["claude"], deadline_s=2.5)
+    assert short.deadline_hit and short.added == 3
+    assert "scanned_at" not in _entry("claude"), "a source cut short has not been read to its end"
+    rest = ingest_recent(sources=["claude"], deadline_s=30)
+    assert short.added + rest.added == 6 and "scanned_at" in _entry("claude")
 
-    def node_texts():
-        p = prompts_dir() / "prompt_nodes.jsonl"
-        return [json.loads(l)["text"] for l in p.read_text().splitlines()] if p.exists() else []
 
+# ---- a prompt that is never read again (release sweep of 1.8.0, 2026-12-26) --------------------
+
+def test_a_prompt_whose_end_was_edited_or_whose_answer_came_later_is_stored_again(home):
+    long = "the plan for the floor engine, step by step, " * 6
+    path = _session(home, "s1", long + "and keep walls")
+    path.write_text(_line("user", long + "and keep walls", "s1", 0), encoding="utf-8")      # no answer yet
+    assert ingest_recent(sources=["claude"]).added == 1 and read_prompts()[0].following_assistant_text == ""
+    _session(home, "s1", long + "and keep walls", mtime=time.time() + 5)
+    assert ingest_recent(sources=["claude"]).added == 1
+    node, = read_prompts()
+    assert (node.following_assistant_text, node.model) == ("answer 0", "claude-opus-4")
+    _session(home, "s1", long + "and drop walls", mtime=time.time() + 9)
+    assert ingest_recent(sources=["claude"]).added == 1 and _texts() == [long + "and drop walls"]
+    # A copy that still ends the old way is read after it: known, so no new row, and the newer words stay.
+    _session(home, "s1", long + "and keep walls", mtime=time.time() + 12)
+    assert ingest_recent(sources=["claude"]).added == 0 and _texts() == [long + "and drop walls"]
+    path.write_text(_line("user", long + "and drop walls", "s1", 0), encoding="utf-8")      # the answer is gone again
+    os.utime(path, (time.time() + 20,) * 2)
+    assert ingest_recent(sources=["claude"]).added == 0, "what is stored has more"
+
+
+def test_a_rewrite_of_the_same_length_is_read(home):
+    _session(home, "s1", "keep the walls", mtime=1000.0)
     ingest_recent(sources=["claude"])
-    assert node_texts() == ["structure a floor-plan engine"], "fresh ingest must index the user turn"
+    _session(home, "s1", "drop the walls", mtime=1001.0)
+    assert ingest_recent(sources=["claude"]).added == 1
 
+
+def test_a_file_that_could_not_be_opened_is_read_once_it_can(home):
+    bad = _session(home, "a", "typed behind a closed door", mtime=1000.0)
+    _session(home, "b", "typed later", mtime=2000.0)
+    bad.chmod(0)
+    if os.access(bad, os.R_OK):
+        pytest.skip("this user may read everything")
+    first = ingest_recent(sources=["claude"])
+    assert (first.added, first.skipped_parse) == (1, 1)
+    bad.chmod(0o600)
+    os.utime(bad, (1000.0, 1000.0))
+    assert ingest_recent(sources=["claude"]).added == 1 and len(_texts()) == 2
+    assert _entry("claude")["unread"] == [] and ingest_recent(sources=["claude"]).added == 0
+
+
+def test_a_file_that_was_closed_even_to_a_look_is_read_later(home, monkeypatch):
+    """MUTATION: skip it when stat() fails and the cursor passes it by for good."""
+    from pathlib import Path
+    shut = _session(home, "a", "typed behind a closed door", mtime=1000.0)
+    _session(home, "b", "typed later", mtime=2000.0)
+    closed = [True]
+
+    def guard(real):
+        def ask(*args, **kw):
+            if closed[0] and any(isinstance(a, Path) and a.name == shut.name for a in args):
+                raise PermissionError(13, "closed")
+            return real(*args, **kw)
+        return ask
+    monkeypatch.setattr(Path, "stat", guard(Path.stat))
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", guard(watch_runtime._parse_source_path))
     ingest_recent(sources=["claude"])
-    assert node_texts() == ["structure a floor-plan engine"], "re-run must not duplicate"
-
-    # Grow the session (ongoing conversation gains a turn). Bump mtime well past
-    # the cursor so the test is deterministic on coarse-resolution filesystems.
-    with sess.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({
-            "type": "user", "sessionId": "s1", "timestamp": "2024-06-01T10:10:00Z",
-            "message": {"role": "user", "content": "add a Deck zone"},
-        }) + "\n")
-    future = time.time() + 60
-    os.utime(sess, (future, future))
-
+    assert _entry("claude")["unread"] == [str(shut)]
     ingest_recent(sources=["claude"])
-    assert node_texts() == ["structure a floor-plan engine", "add a Deck zone"], (
-        "a grown session must ingest only the new turn and dedup the old"
-    )
+    assert _entry("claude")["unread"] == [str(shut)]
+    closed[0] = False
+    ingest_recent(sources=["claude"])
+    assert _entry("claude")["unread"] == [] and "typed behind a closed door" in " ".join(_texts())
+
+
+def test_a_file_that_was_deleted_unread_is_let_go(home, monkeypatch):
+    path = _session(home, "a", "gone tomorrow", mtime=1000.0)
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", lambda *a: 1 / 0)
+    ingest_recent(sources=["claude"])
+    assert _entry("claude")["unread"] == [str(path)]
+    path.unlink()
+    ingest_recent(sources=["claude"])
+    assert _entry("claude")["unread"] == []
+
+
+def test_giving_up_on_unreadable_files_is_said(home, monkeypatch, capsys):
+    """MUTATION: drop the message and the oldest of too many is forgotten without a word."""
+    paths = [_session(home, name, "x", mtime=1000.0 + n) for n, name in enumerate("abc")]
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", lambda *a: 1 / 0)
+    monkeypatch.setattr(II, "_MAX_UNREAD", 2)
+    ingest_recent(sources=["claude"])
+    said = capsys.readouterr().err
+    assert len(_entry("claude")["unread"]) == 2 and "1 claude transcripts could not be read" in said and str(paths[0]) in said
+
+
+def test_a_file_that_changes_during_the_pass_does_not_carry_the_cursor_past_the_rest(home, monkeypatch):
+    first = _session(home, "a", "read in time", mtime=1000.0)
+    _session(home, "b", "left for the next pass", mtime=2000.0)
+    real, clock = watch_runtime._parse_source_path, [0.0]
+
+    def slow(source, path):
+        clock[0] += 5.0
+        os.utime(first, (3000.0, 3000.0))
+        return real(source, path)
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", slow)
+    monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
+    assert ingest_recent(sources=["claude"], deadline_s=1).added == 1
+    assert ingest_recent(sources=["claude"], deadline_s=60).added == 1
+
+
+def test_a_large_batch_with_one_time_is_read_a_part_at_a_time(home, monkeypatch):
+    """Only one file at the boundary was remembered, so each short pass read the same first ones."""
+    for i in range(7):
+        _session(home, f"s{i}", f"number {i} of the batch", mtime=1000.0)
+    real, clock = watch_runtime._parse_source_path, [0.0]
+
+    def slow(source, path):
+        clock[0] += 1.0
+        return real(source, path)
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", slow)
+    monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
+    assert [ingest_recent(sources=["claude"], deadline_s=1.5).added for _ in range(4)] == [2, 2, 2, 1]
+
+
+def test_loading_the_store_does_not_use_up_the_deadline(home, monkeypatch):
+    _session(home, "s1", "read all the same")
+    clock = [0.0]
+    monkeypatch.setattr(II, "stored_prompts", lambda: clock.__setitem__(0, 99.0) or {})
+    monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
+    assert ingest_recent(sources=["claude"], deadline_s=5).added == 1
+
+
+def test_another_codex_home_is_read_from_its_start(home, monkeypatch):
+    def rollout(root, name, text, mtime):
+        path = root / "sessions" / f"rollout-{name}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("\n".join(json.dumps({"type": k, "timestamp": "2026-06-01T10:00:00Z", "payload": p}) for k, p in (
+            ("session_meta", {"id": name}),
+            ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}))))
+        os.utime(path, (mtime, mtime))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    rollout(home / ".codex", "a", "typed at home", 5000.0)
+    assert ingest_recent(sources=["codex"]).added == 1
+    rollout(home / "work", "b", "typed at work, earlier", 1000.0)
+    monkeypatch.setenv("CODEX_HOME", str(home / "work"))
+    assert ingest_recent(sources=["codex"]).added == 1
+    monkeypatch.delenv("CODEX_HOME")
+    assert ingest_recent(sources=["codex"]).skipped_unchanged == 1, "and each keeps its own place"
+
+
+def test_a_cowork_audit_file_closed_to_us_is_not_an_absent_one(home, monkeypatch):
+    """From Python 3.14 on Path.exists answers False for both, and the session counted as read."""
+    from pathlib import Path
+
+    from trinity_local.watch_runtime import files_of
+    folder = home / "local_1"
+    folder.mkdir()
+    assert files_of("cowork", home / "local_1.json") == [home / "local_1.json"]
+    monkeypatch.setattr(Path, "exists", lambda p, **k: False)
+    folder.chmod(0)
+    try:
+        with pytest.raises(PermissionError):
+            files_of("cowork", home / "local_1.json")
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_cowork_session_is_read_when_its_audit_file_grows(home):
+    root = home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions" / "x"
+    (root / "local_1").mkdir(parents=True)
+    (root / "local_1.json").write_text(json.dumps({"sessionId": "c1"}))
+    os.utime(root / "local_1.json", (1000.0, 1000.0))
+    audit = root / "local_1" / "audit.jsonl"
+    for n, mtime in ((1, 2000.0), (2, 3000.0)):
+        audit.write_text("".join(_line("user", f"cowork prompt {i}", "c1", i) for i in range(n)))
+        os.utime(audit, (mtime, mtime))
+        assert ingest_recent(sources=["cowork"]).added == 1
+    assert _texts() == ["cowork prompt 0", "cowork prompt 1"]
+
+
+def test_the_cursor_file_of_1_7_408_is_carried_on(home):
+    path = _session(home, "s1", "read by the old version", mtime=1000.0)
+    _seed_cursors({"claude": {"last_mtime": 1000.0, "drained_path": str(path), "drained_size": path.stat().st_size}})
+    assert ingest_recent(sources=["claude"]).skipped_unchanged == 1
+
+
+def _order(monkeypatch, cursors: dict, sources=None) -> list[str]:
+    _seed_cursors(cursors)
+    seen: list[str] = []
+    monkeypatch.setattr(watch_runtime, "recent_files", lambda source, since, also: seen.append(source) or [])
+    ingest_recent(sources=sources, deadline_s=30)
+    return seen
+
+
+def test_the_source_looked_at_longest_ago_goes_first(home, monkeypatch):
+    """In a fixed order the large CLI sources used up the deadline and the browser sources were
+    not read for thirteen days (2026-07-26). A drained source whose newest file is old has an old
+    last_mtime for ever, so the order goes by scanned_at."""
+    now = time.time()
+    fresh = {s: {"last_mtime": now - 5, "scanned_at": now - 5} for s in INGEST_SOURCES}
+    stalest = INGEST_SOURCES[-1]
+    assert _order(monkeypatch, {**fresh, stalest: {"last_mtime": now, "scanned_at": now - 9e5}})[0] == stalest
+    assert _order(monkeypatch, {"codex": {"last_mtime": now - 9e6, "scanned_at": now - 1},
+                                "claude": {"last_mtime": now - 60, "scanned_at": now - 9e5}},
+                  ["codex", "claude"]) == ["claude", "codex"]
+    assert _order(monkeypatch, {"claude": {"last_mtime": now}}, ["claude", "codex"])[0] == "codex", "never read"
+    assert set(_order(monkeypatch, {})) == set(INGEST_SOURCES), "no list means every source"
+
+
+def test_last_full_read_is_the_stalest_source(home):
+    """The daily pass goes by this. A pass that ran out of time must not count as today's."""
+    assert last_full_read() is None
+    now = time.time()
+    _seed_cursors({s: {"last_mtime": 1.0, "scanned_at": now} for s in INGEST_SOURCES[1:]})
+    assert last_full_read() is None, "one source was never read to its end"
+    _seed_cursors({s: {"last_mtime": 1.0, "scanned_at": now - i} for i, s in enumerate(INGEST_SOURCES)})
+    assert last_full_read() == now - len(INGEST_SOURCES) + 1
+
+
+@pytest.mark.parametrize("bad", ["[1, 2]", "null", "{oops", '{"claude": 1500.0}',
+                                 '{"claude": {"last_mtime": "x", "scanned_at": [], "drained_size": "y"}}'])
+def test_a_damaged_cursor_file_means_reading_again_from_the_start(home, bad):
+    _session(home, "s1", "still read after the damage")
+    _seed_cursors(bad)
+    assert last_full_read() is None
+    assert ingest_recent(sources=["claude"]).added == 1
+
+
+def test_the_command_reads_the_named_sources_or_all_of_them(home, capsys):
+    from trinity_local.main import build_parser
+    _session(home, "s1", "typed at the terminal")
+    for argv, sources in ((["--source", "claude"], {"claude"}), ([], set(INGEST_SOURCES))):
+        args = build_parser().parse_args(["ingest-recent", *argv])
+        args.handler(args)
+        assert set(json.loads(capsys.readouterr().out)["sources"]) == sources
+    assert _texts() == ["typed at the terminal"]
+    argv = ["ingest-recent"] + [a for s in INGEST_SOURCES for a in ("--source", s)]
+    assert build_parser().parse_args(argv).sources == list(INGEST_SOURCES)

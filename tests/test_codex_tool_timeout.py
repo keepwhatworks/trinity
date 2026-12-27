@@ -21,7 +21,7 @@ def test_install_writes_a_timeout_codex_honours(tmp_path, monkeypatch):
     target = _home(monkeypatch, tmp_path)
     assert install._write_codex_toml_mcp_config(target, "/x/trinity-local", ["--mcp"])
     assert f"tool_timeout_sec = {install.CODEX_TOOL_TIMEOUT_S}" in target.read_text()
-    assert install.CODEX_TOOL_TIMEOUT_S >= setup_check.CODEX_TIMEOUT_FLOOR_S > 300
+    assert install.CODEX_TOOL_TIMEOUT_S >= install.CODEX_TIMEOUT_FLOOR_S > 300
 
 
 def test_a_registration_without_a_timeout_is_flagged_and_install_mcp_clears_it(tmp_path, monkeypatch):

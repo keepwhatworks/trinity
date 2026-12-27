@@ -50,21 +50,15 @@ jobs:
       - name: Run pytest
         run: pytest -q --tb=short
 
-  # Browser render guards (`-m browser`) — real-Chrome Playwright tests over the
-  # production HTML surfaces (launchpad / memory viewer / live council). The `test`
-  # job above runs `pytest -q` with NO `TRINITY_SLOW=1`, so conftest skips every
-  # `slow` test — and even if it didn't, `.[test]` ships no chromium, so they'd
-  # skip on `importorskip`. That left the entire browser suite UN-ENFORCED in CI:
-  # a regression that blanks the launchpad, breaks the painkiller, or reintroduces
-  # the topology XSS would pass green. This job installs chromium and runs only the
-  # `browser`-marked tests so those surfaces are actually protected on every PR.
+  # Browser tests of the public site and essays (`-m browser`). The `test` job skips them:
+  # `.[test]` ships no chromium.
   browser:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0  # portal-html + a few guards resolve repo-relative paths
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -82,14 +76,8 @@ jobs:
       - name: Run browser render guards
         run: pytest -m browser -q --tb=short
 
-  # End-to-end smoke of the REAL curl|sh front door (scripts/install.sh). The
-  # `test` job runs pytest but NEVER executes install.sh — so the #274 launch
-  # blocker (silenced `pip --user` stderr + a baked interpreter path with no
-  # fallback) was caught BY HAND, not by CI. This runs the actual script against
-  # a file-local clone in an isolated HOME, exercising the bits pytest can't:
-  # wrapper generation, the PEP-668 venv dep install, and `install-mcp` — then
-  # asserts the wrapper actually resolves python + PYTHONPATH + module and runs.
-  # ubuntu + macOS only (the two supported OSes; Windows is WSL2-scoped per #272).
+  # Runs the installer people run (docs/install.sh, served at keepwhatworks.com/install.sh) in an
+  # empty HOME, from this checkout (TRINITY_SOURCE), and checks that what it installed starts.
   install-smoke:
     if: ${{ !github.event.repository.private }}
     runs-on: ${{ matrix.os }}
@@ -107,29 +95,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install via scripts/install.sh in an isolated HOME and verify wrappers run
+      - name: Install with docs/install.sh in an empty HOME and check that it runs
         run: |
           set -euo pipefail
-          # A stable branch ref to clone from, regardless of detached-HEAD checkout.
-          git branch -f trinity-ci-src HEAD
           export HOME="$(mktemp -d)"
-          export TRINITY_REPO_URL="$GITHUB_WORKSPACE"
-          export TRINITY_BRANCH="trinity-ci-src"
-          export TRINITY_SKILL_DIR="$HOME/.trinity/code"
-          export TRINITY_BIN_DIR="$HOME/.local/bin"
           export TRINITY_AUTOSCAN_DISABLED=1
-          bash "$GITHUB_WORKSPACE/scripts/install.sh"
-
-          echo "=== asserting the install produced working wrappers ==="
-          test -x "$TRINITY_BIN_DIR/trinity-local" \
-            || { echo "FAIL: trinity-local wrapper missing or not executable"; exit 1; }
-          test -x "$TRINITY_BIN_DIR/trinity-local-capture-host" \
-            || { echo "FAIL: trinity-local-capture-host wrapper missing or not executable"; exit 1; }
-          # The wrapper must actually resolve python + PYTHONPATH + module and run
-          # (the exact #274 regression — a wrapper that writes fine but can't execute).
-          "$TRINITY_BIN_DIR/trinity-local" --help >/dev/null \
-            || { echo "FAIL: 'trinity-local --help' did not run (import/PYTHONPATH/interpreter break)"; exit 1; }
-          # status may report 'not ready' (no providers on CI) — that's a nonzero
-          # exit, not a crash. Run it for log visibility but don't gate on it.
-          "$TRINITY_BIN_DIR/trinity-local" status || true
+          TRINITY_SOURCE="$GITHUB_WORKSPACE" sh "$GITHUB_WORKSPACE/docs/install.sh"
+          BIN="$HOME/.local/bin/trinity-local"
+          test -x "$BIN" || { echo "FAIL: trinity-local is not in ~/.local/bin"; exit 1; }
+          "$BIN" --help >/dev/null || { echo "FAIL: 'trinity-local --help' did not run"; exit 1; }
+          # status exits nonzero with no provider signed in, which is so on CI: shown, not gated.
+          "$BIN" status || true
           echo "install-smoke OK"

@@ -17,6 +17,8 @@ default reasoning would inflate or deflate the scores by a real amount).
 """
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,8 +54,8 @@ class TestClaudeEffortInjection:
         provider = CLIProvider(config)
         captured = {}
 
-        def fake_run(self, command, cwd):
-            captured["command"] = command
+        def fake_run(self, command, cwd, prompt=""):
+            captured["command"], captured["prompt"] = command, prompt
             return SimpleNamespace(stdout="ok", stderr="", returncode=0, elapsed_seconds=0.0, provider="claude")
 
         monkeypatch.setattr(CLIProvider, "_run_command", fake_run)
@@ -63,11 +65,7 @@ class TestClaudeEffortInjection:
         assert "--effort" in cmd, f"--effort missing from claude command: {cmd}"
         idx = cmd.index("--effort")
         assert cmd[idx + 1] == "high", f"--effort value drifted: {cmd[idx+1]}"
-        # The -p tail must come AFTER both --model and --effort, with
-        # the prompt sitting immediately after -p. Putting --effort
-        # between -p and the prompt would break claude's parser.
-        assert cmd.index("-p") > idx, "--effort must come before the -p tail flag"
-        assert cmd[cmd.index("-p") + 1] == "test prompt", "prompt must follow -p immediately"
+        assert cmd[-1] == "-p" and captured["prompt"] == "test prompt", "the prompt goes in on stdin, not in argv"
 
     def test_no_effort_means_no_flag(self, monkeypatch):
         """When effort is None, no --effort flag is injected. This keeps
@@ -83,7 +81,7 @@ class TestClaudeEffortInjection:
         captured = {}
         monkeypatch.setattr(
             CLIProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="claude"))[1],
         )
@@ -105,7 +103,7 @@ class TestClaudeEffortInjection:
         captured = {}
         monkeypatch.setattr(
             CLIProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="claude"))[1],
         )
@@ -134,7 +132,7 @@ class TestCodexEffortInjection:
         captured = {}
         monkeypatch.setattr(
             CodexProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="codex"))[1],
         )
@@ -165,7 +163,7 @@ class TestCodexEffortInjection:
         captured = {}
         monkeypatch.setattr(
             CodexProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="codex"))[1],
         )
@@ -196,7 +194,7 @@ class TestCodexEffortInjection:
         captured = {}
         monkeypatch.setattr(
             CodexProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="codex"))[1],
         )
@@ -235,7 +233,7 @@ class TestAntigravityNoEffortFlag:
         captured = {}
         monkeypatch.setattr(
             CLIProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="antigravity"))[1],
         )
@@ -263,7 +261,7 @@ class TestAntigravityNoEffortFlag:
         captured = {}
         monkeypatch.setattr(
             CLIProvider, "_run_command",
-            lambda self, command, cwd: (captured.__setitem__("command", command),
+            lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                          SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                          elapsed_seconds=0.0, provider="antigravity"))[1],
         )
@@ -309,7 +307,7 @@ class TestAntigravityNoEffortFlag:
             captured = {}
             monkeypatch.setattr(
                 cls, "_run_command",
-                lambda self, command, cwd: (captured.__setitem__("command", command),
+                lambda self, command, cwd, prompt="": (captured.__setitem__("command", command),
                                              SimpleNamespace(stdout="ok", stderr="", returncode=0,
                                                              elapsed_seconds=0.0, provider=name))[1],
             )
@@ -443,3 +441,40 @@ class TestModelArgReconcile:
         # inline --model is gone so providers.py injects exactly one.
         assert cfg.providers["codex"].model == "gpt-5.3-codex"
         assert "--model" not in cfg.providers["codex"].args
+
+
+class TestEffortReconciledAtLoad:
+    """One mechanism for effort (Ousterhout closure): an inline
+    `-c model_reasoning_effort=X` is lifted into config.effort at load and
+    stripped from args — the 2026-07-04 stamp-bug class defined out of
+    existence at the source."""
+
+    def test_inline_effort_lifted_and_stripped(self, tmp_path):
+        cfg = {
+            "providers": {
+                "codex": {
+                    "type": "codex", "command": ["codex", "exec"],
+                    "args": ["--sandbox", "workspace-write", "-c",
+                             'model_reasoning_effort="xhigh"'],
+                    "model": "gpt-5.5", "effort": "high",
+                },
+            },
+        }
+        p = tmp_path / "config.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        from trinity_local.config import load_config
+        loaded = load_config(str(p))
+        prov = loaded.providers["codex"]
+        assert prov.effort == "xhigh", "inline args value must win (it wins at dispatch)"
+        assert not any("model_reasoning_effort" in str(a) for a in prov.args), (
+            "the inline mechanism must be stripped — one source of truth"
+        )
+
+    def test_effort_field_alone_passes_through(self, tmp_path):
+        cfg = {"providers": {"claude": {
+            "type": "cli", "command": ["claude", "-p"], "args": [],
+            "model": "claude-opus-4-8", "effort": "high"}}}
+        p = tmp_path / "config.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        from trinity_local.config import load_config
+        assert load_config(str(p)).providers["claude"].effort == "high"

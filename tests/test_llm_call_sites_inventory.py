@@ -1,8 +1,5 @@
-"""Trinity's LLM calls ride councils (AGENTS.md, architecture commitment 1, with its documented bends). Only a regex
-for two retired local-model names guarded that (internal/rule-enforcement.md, 2026-10-26). This freezes today's
-call sites: every module that builds a provider or asks the MCP client to sample. The list is an INVENTORY, not a
-sanction. Whether each site outside a council is within the commitment is an open question for the founder. A new
-site fails here until someone reviews it and lists it."""
+"""Large models are called by councils, `verify` and the lens build, and by nothing else (AGENTS.md, architectural
+commitment 1). This lists every module that builds a provider, so a new one fails here until the founder allows it."""
 from __future__ import annotations
 
 import ast
@@ -10,23 +7,16 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "trinity_local"
 _DISPATCH = {"make_provider", "CLIProvider", "CodexProvider", "create_message"}
-INVENTORY = {                                   # reviewed 2026-10-26; not a ruling on which are sanctioned
+INVENTORY = {
     "providers.py": "defines the providers",
     "council_runner.py": "council members and the chairman",
-    "build_mode.py": "build mode's patch-writing members",
     "verify.py": "verify's reader panel",
-    "distill.py": "core.md distillation",
-    "me_builder.py": "the lens build's Stage-3 namer",
-    "me/generators.py": "the lens build's Stage-3 namer",
-    "evals/runner.py": "eval dispatch",
-    "evals/scorer.py": "the eval judge",
-    "evals/judge_alignment.py": "the eval judge's alignment check",
-    "mcp_sampling.py": "MCP sampling through the user's own client",
+    "lens.py": "the lens build, through its one function _ask",
 }
 
 
 def _dispatch_refs(source: str) -> set[str]:
-    """Any reference counts, not only a direct call: build_mode binds make_provider to a local factory first."""
+    """Any reference counts, not only a direct call: a module can bind make_provider to a local name first."""
     found = set()
     for n in ast.walk(ast.parse(source)):
         if isinstance(n, ast.Name):
@@ -54,7 +44,7 @@ def test_no_new_llm_call_site():
         scanned += 1
         if _dispatch_refs(p.read_text(encoding="utf-8")):
             found.add(p.relative_to(SRC).as_posix())
-    assert scanned > 100, scanned
-    assert not found - set(INVENTORY), (f"a new LLM call site: {sorted(found - set(INVENTORY))}. LLM calls ride "
-                                        "councils (AGENTS.md); review it and list it in INVENTORY with its reason.")
+    assert scanned > 40, scanned
+    assert not found - set(INVENTORY), (f"a new LLM call site: {sorted(found - set(INVENTORY))}. Only councils, "
+                                        "verify and the lens build may call a large model (AGENTS.md, commitment 1).")
     assert set(INVENTORY) <= found, f"listed but no longer calling a model, drop them: {set(INVENTORY) - found}"

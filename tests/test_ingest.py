@@ -15,7 +15,6 @@ from trinity_local.ingest import (
     parse_codex_session,
     parse_cowork_session,
     parse_gemini_cli_session,
-    iter_gemini_cli_sessions,
 )
 
 
@@ -88,13 +87,6 @@ class TestParseGeminiCLI:
         path = tmp_path / "no-id.json"
         path.write_text(json.dumps({"messages": []}), encoding="utf-8")
         assert parse_gemini_cli_session(path) is None
-
-    def test_iter_sessions(self, gemini_session_dir: Path):
-        sessions = list(iter_gemini_cli_sessions(gemini_session_dir))
-        assert len(sessions) == 2
-        ids = {s.session_id for s in sessions}
-        assert "gemini-test-001" in ids
-        assert "gemini-test-002" in ids
 
 
 # ---------------------------------------------------------------------------

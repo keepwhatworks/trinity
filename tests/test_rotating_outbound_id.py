@@ -44,12 +44,12 @@ class TestWhatMeasurementDoesNotNeedIsGone:
 
 class TestTheWireUsesIt:
     def test_the_emitter_sends_the_rotating_id_not_the_local_one(self):
-        import inspect
+        import json
 
         from trinity_local import telemetry
 
-        src = inspect.getsource(telemetry)
-        assert '"client_id": outbound_client_id(settings.share_install_id)' in src, (
+        body = telemetry.wire_body("share_a", "council_complete", {"mode": "parallel"})
+        assert json.loads(body)["client_id"] == outbound_client_id("share_a") and b"share_a" not in body, (
             "the emitter is back to shipping the permanent install id")
 
     def test_an_absent_local_id_yields_no_identifier(self):

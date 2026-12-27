@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -34,6 +34,30 @@ class ProviderConfig:
     fallback_model: str | None = None
 
 
+def _cli_of(config: ProviderConfig) -> str:
+    """Which CLI this provider runs, for the flags that keep it from acting: by its command, or else, for a
+    wrapper script, by its name. Keyed on the name alone, a second Claude configured as `claude-work` got no read-only flags
+    and no JSON answer (release sweep, 2026-12-26)."""
+    if getattr(config, "type", None) == "codex":
+        return "codex"
+    # Past a wrapper and its arguments (`env -C /x/claude agy -p`): the last CLI named before the first flag after one.
+    ran = None
+    for part in getattr(config, "command", None) or []:
+        if ran and part.startswith("-") and part != "--":
+            break
+        if "=" not in part:
+            ran = _CLI_OF_BINARY.get(_binary(part)) or ran
+    return ran or str(getattr(config, "name", "") or "").lower()
+
+
+_CLI_OF_BINARY = {"claude": "claude", "claude-code": "claude", "codex": "codex", "agy": "antigravity"}
+
+
+def _binary(part: str) -> str:
+    """`/opt/bin/claude`, `CLAUDE.EXE` and `@anthropic-ai/claude-code@2.1` by their bare name."""
+    return Path(Path(part.lower()).name.split("@")[0]).stem
+
+
 @dataclass(frozen=True)
 class AppConfig:
     max_turns: int
@@ -52,19 +76,58 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _home_path() -> Path:
+    env = os.environ.get("TRINITY_HOME")
+    return Path(env).expanduser().resolve() if env else Path.home() / ".trinity"
+
+
+def home_is_a_link() -> bool:
+    """The state folder as it was named, before a link is followed: what a link leads to is not Trinity's to delete
+    or to close for others."""
+    return Path(os.environ.get("TRINITY_HOME") or Path.home() / ".trinity").expanduser().is_symlink()
+
+
+def chosen_config() -> Path | None:
+    """The file `--config` named, for this process. None when it was not given."""
+    return Path(_CHOSEN).expanduser().resolve() if _CHOSEN else None
+
+
+def trinity_command() -> str:
+    """How to call Trinity in advice: with the `--config` this process was given, or the advice repairs another file."""
+    import shlex
+    return "trinity-local" + (f" --config {shlex.quote(str(chosen_config()))}" if _CHOSEN else "")
+
+
 def trinity_home() -> Path:
     """Return the Trinity state directory.
 
     Defaults to ``~/.trinity/``. Override with ``TRINITY_HOME`` env var.
-    The directory is created on first access.
+    The directory is created on first access, for this account only: it holds prompts, diffs and council texts.
+    One an earlier version made readable for others is closed; a TRINITY_HOME the user set up is theirs.
+    Where it cannot be made a reader finds nothing, and `status` can say why; whoever writes there gets the error.
     """
-    env = os.environ.get("TRINITY_HOME")
-    if env:
-        path = Path(env).expanduser().resolve()
-    else:
-        path = Path.home() / ".trinity"
-    path.mkdir(parents=True, exist_ok=True)
+    path = _home_path()
+    if not os.path.isdir(path):         # `Path.is_dir` raises under a folder that may not be searched, up to Python 3.13
+        try:
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            pass
+    elif not os.environ.get("TRINITY_HOME") and os.name == "posix" and not path.is_symlink() and path.stat().st_mode & 0o077:
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
     return path
+
+
+_CHOSEN: str | None = None
+
+
+def choose_config(path: str | None) -> None:
+    """The global `--config`, for everything this process reads after it: the council's default members, the
+    checks and the MCP server had each read the user's usual config instead."""
+    global _CHOSEN
+    _CHOSEN = path
 
 
 def config_path(explicit: str | None = None) -> Path:
@@ -81,9 +144,10 @@ def config_path(explicit: str | None = None) -> Path:
     When neither exists the state-dir path is returned, so `--init` and the
     missing-config error both name somewhere the user owns.
     """
+    explicit = explicit or _CHOSEN
     if explicit:
         return Path(explicit).expanduser().resolve()
-    home_cfg = trinity_home() / "config.json"
+    home_cfg = _home_path() / "config.json"          # reading a config creates no folder
     if home_cfg.exists():
         return home_cfg
     # An explicit TRINITY_HOME is an isolation contract: tests and scratch
@@ -129,7 +193,7 @@ def _main_checkout(root: Path) -> Path | None:
 
 
 def _reconcile_effort_arg(args: list, effort):
-    """Lift an inline `-c model_reasoning_effort=X` out of args into the effort
+    """Lift an inline `-c model_reasoning_effort=X` (Codex) or `--effort X` (Claude) out of args into the effort
     field (the dispatched value wins — args override the field at dispatch, so
     load-time reconciliation makes them agree). Returns (effort, args)."""
     out = []
@@ -142,6 +206,14 @@ def _reconcile_effort_arg(args: list, effort):
             if value:
                 effort = value
             i += 2
+            continue
+        if a == "--effort" and i + 1 < len(args):
+            effort = args[i + 1]
+            i += 2
+            continue
+        if str(a).startswith("--effort="):
+            effort = str(a).partition("=")[2] or effort
+            i += 1
             continue
         out.append(a)
         i += 1
@@ -173,6 +245,9 @@ def _reconcile_model_arg(
     the recording path (which reads `config.model`) can never disagree with
     what actually ran. Returns (model, cleaned_command, cleaned_args)."""
 
+    # `-m` selects a model for codex only; in `python -m mlx_lm.generate` it names the program.
+    short = any(_binary(tok) == "codex" for tok in command)
+
     def _extract(tokens: list[str]) -> tuple[str | None, list[str]]:
         out: list[str] = []
         found: str | None = None
@@ -197,11 +272,11 @@ def _reconcile_model_arg(
             # never ran. A wrong identity stamp is worse than a failed dispatch:
             # it lands in the council record and the disagreement ledger keys on
             # model x version.
-            if tok == "-m" and i + 1 < len(tokens):
+            if short and tok == "-m" and i + 1 < len(tokens):
                 found = tokens[i + 1]
                 i += 2
                 continue
-            if tok.startswith("-m") and len(tok) > 2 and not tok.startswith("--"):
+            if short and tok.startswith("-m") and len(tok) > 2 and not tok.startswith("--"):
                 found = tok[2:]
                 i += 1
                 continue
@@ -228,7 +303,9 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
     path = config_path(explicit)
     raw_text: str | None = None
     if path.exists():
-        raw_text = path.read_text()
+        raw_text = path.read_text(encoding="utf-8")
+    elif explicit or _CHOSEN:      # a mistyped --config ran the council on the bundled defaults
+        raise FileNotFoundError(f"no config file at {path}")
     else:
         # 100-persona audit D1 fix: a fresh wheel install has no
         # `config.json` next to project_root(), so the README's first
@@ -255,7 +332,10 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
                 "`curl -LsSf https://keepwhatworks.com/install.sh | sh`."
             )
 
-    raw = json.loads(raw_text)
+    try:
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"config at {path} is not valid JSON: {exc}") from None
     if not isinstance(raw, dict):
         raise ValueError(f"config at {path} is not a JSON object")
     providers: dict[str, ProviderConfig] = {}
@@ -279,10 +359,9 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
         # both mechanisms dispatched X while surfaces read `effort` — the
         # 2026-07-04 stamp bug. Lift the inline value into config.effort and
         # strip it, so downstream sees exactly one mechanism.
-        effort, args = _reconcile_effort_arg(args, provider.get("effort"))
-        if effort is None and name in _EFFORT_FLAG_PROVIDERS:
-            effort = DEFAULT_EFFORT
-        providers[name] = ProviderConfig(
+        effort, command = _reconcile_effort_arg(command, provider.get("effort"))
+        effort, args = _reconcile_effort_arg(args, effort)
+        made = ProviderConfig(
             name=name,
             type=provider["type"],
             enabled=_switch(provider, "enabled", True),
@@ -296,6 +375,9 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
             verify_effort=(provider.get("verify_effort") or None),
             fallback_model=(provider.get("fallback_model") or None),
         )
+        if effort is None and _cli_of(made) in _EFFORT_FLAG_PROVIDERS:
+            made = replace(made, effort=DEFAULT_EFFORT)
+        providers[name] = made
 
     return AppConfig(
         max_turns=int(raw.get("max_turns", 4)),
@@ -353,8 +435,8 @@ def installed_council_providers(explicit: str | None = None) -> list[str]:
     add the other two for richer disagreement signal." Today's default
     lineup ignores binary availability, so a user with only Claude
     installed gets a 3-member council that fails 2 of 3. Pre-filter to
-    only the providers whose CLI we can actually invoke; the launchpad
-    tip card surfaces the missing ones as a free-tier upsell.
+    only the providers whose CLI we can actually invoke; `install --check`
+    names the missing ones.
 
     Fallback: if NO canonical providers have binaries on PATH, return
     the full canonical list. Caller's existing "Provider binary not
@@ -402,8 +484,9 @@ def installed_council_providers(explicit: str | None = None) -> list[str]:
     return available
 
 
-def default_primary_provider(config: "AppConfig | None" = None) -> str | None:
-    """The configured default chair, if it is usable, else None.
+def default_primary_provider(config: "AppConfig | None" = None, among=None) -> str | None:
+    """The configured default chair, if it is usable, else None. `among` is the lineup the user named: a lab they left out
+    does not get the question by way of the chair.
 
     Refuses to return a provider that is missing or disabled rather than
     handing the runner a name it cannot dispatch: a chair that does not exist
@@ -418,14 +501,14 @@ def default_primary_provider(config: "AppConfig | None" = None) -> str | None:
     if not name:
         return None
     p = config.providers.get(str(name))
-    return str(name) if (p is not None and p.enabled) else None
+    return str(name) if p is not None and p.enabled and (not among or name in among) else None
 
 
 def default_council_members(explicit: str | None = None) -> list[str]:
     """Return the canonical lineup filtered by enable+install status.
 
     Alias for ``installed_council_providers`` — kept as the public
-    name every CLI / MCP / launchpad caller already uses. The PATH
+    name every CLI and MCP caller already uses. The PATH
     filter (added 2026-05-19) makes the 1-member council case the
     natural default for users who haven't installed all three CLIs,
     rather than a 3-member council that fails 2 of 3.

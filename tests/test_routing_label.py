@@ -39,8 +39,7 @@ VALID_ROUTING_JSON = """\
     "antigravity": {"overall": 6, "planning": 7, "execution": 5, "evaluation": 6, "specificity": 6, "user_fit": 6, "risk": 3, "conciseness": 8}
   },
   "major_failure_mode": null,
-  "routing_lesson": "For code_refactor tasks, prefer claude because it executes more reliably.",
-  "eval_seed": "A future answer should pass: type hints preserved on every modified function."
+  "routing_lesson": "For code_refactor tasks, prefer claude because it executes more reliably."
 }
 ```
 """
@@ -74,7 +73,7 @@ class TestPromptContract:
         prompt = render_primary_council_prompt(bundle, members)
         assert "routing-json" in prompt
         # Required fields are surfaced in the contract
-        for field_name in ["winner", "confidence", "task_type", "routing_lesson", "eval_seed"]:
+        for field_name in ["winner", "confidence", "task_type", "routing_lesson", "first_check"]:
             assert field_name in prompt, f"missing {field_name} in prompt"
         assert "PART 1" in prompt
         assert "PART 2" in prompt
@@ -98,7 +97,6 @@ class TestParseRoutingLabel:
         assert "correctness" in label.user_likely_values
         assert label.provider_scores["claude"]["overall"] == 8.0
         assert label.routing_lesson.startswith("For code_refactor")
-        assert label.eval_seed.startswith("A future answer should pass")
 
     def test_no_synthesis_returns_error(self):
         label, error = parse_routing_label(None)
@@ -333,7 +331,6 @@ class TestSchemaSerialization:
             user_likely_values=["correctness"],
             provider_scores={"claude": {"overall": 8.0}},
             routing_lesson="For X prefer Y.",
-            eval_seed="should pass: tests stay green",
         )
         rebuilt = CouncilRoutingLabel.from_dict(original.to_dict())
         assert rebuilt.winner == original.winner
@@ -352,40 +349,6 @@ class TestSchemaSerialization:
 # ---------------------------------------------------------------------------
 
 class TestRoutingLabelInHtml:
-    def test_routing_label_renders_in_review(self, patch_trinity_home: Path, bundle, members):
-        from trinity_local.council_review import write_unified_council_page
-        from trinity_local.council_runtime import save_council_outcome
-        from trinity_local.state_paths import council_outcomes_dir
-
-        label = CouncilRoutingLabel(
-            winner="claude",
-            runner_up="antigravity",
-            confidence="high",
-            task_type="code_refactor",
-            task_domain="python",
-            routing_lesson="For code_refactor, prefer claude because it executes reliably.",
-            eval_seed="should pass: type hints preserved",
-            provider_scores={"claude": {"overall": 8.5}, "antigravity": {"overall": 6.2}},
-        )
-        outcome = create_council_outcome(
-            bundle=bundle,
-            primary_provider="claude",
-            member_results=members,
-            primary_model="claude-sonnet-4-6",
-            routing_label=label,
-            # iter #106 strict contract: synthesis_output required for save.
-            synthesis_output="[test stub]",
-        )
-        save_council_outcome(outcome)
-        write_unified_council_page(bundle, outcome)
-
-        # Routing label data lives in the JSONP wrapper that the unified
-        # page loads at runtime.
-        outcome_js = (council_outcomes_dir() / f"{outcome.council_run_id}.js").read_text(encoding="utf-8")
-        assert "code_refactor" in outcome_js
-        assert "For code_refactor" in outcome_js
-        assert "type hints preserved" in outcome_js
-        assert "8.5" in outcome_js
 
     def test_no_routing_label_hides_section(self, patch_trinity_home: Path, bundle, members):
         # iter #106 strict contract: save_council_outcome refuses outcomes

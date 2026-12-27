@@ -18,7 +18,7 @@ def _subparser_choices(parser: argparse.ArgumentParser) -> dict[str, argparse.Ar
 def test_build_parser_registers_core_commands():
     parser = main.build_parser()
     choices = _subparser_choices(parser)
-    assert "portal-html" in choices
+    assert "plan" in choices
     assert "council-launch" in choices
     assert "install-mcp" in choices
     assert "telemetry-show" in choices
@@ -38,7 +38,7 @@ def test_build_parser_skips_missing_optional_module(monkeypatch: pytest.MonkeyPa
     parser = main.build_parser()
     choices = _subparser_choices(parser)
     assert "install-mcp" not in choices
-    assert "portal-html" in choices
+    assert "plan" in choices
 
 
 def test_load_mcp_runner_errors_cleanly_when_missing(monkeypatch: pytest.MonkeyPatch):
@@ -56,36 +56,10 @@ def test_load_mcp_runner_errors_cleanly_when_missing(monkeypatch: pytest.MonkeyP
         main._load_mcp_runner()
 
 
-def test_pin_hf_offline_sets_defaults(monkeypatch: pytest.MonkeyPatch):
-    """`_pin_hf_offline` should set HF/transformers offline env vars when
-    they are unset, so the running system never makes outbound HF calls."""
-    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
-    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
-
-    main._pin_hf_offline()
-
-    import os
-    assert os.environ["HF_HUB_OFFLINE"] == "1"
-    assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
-    assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
-
-
-def test_pin_hf_offline_preserves_user_override(monkeypatch: pytest.MonkeyPatch):
-    """A user who explicitly sets HF_HUB_OFFLINE=0 (e.g. to pull a new
-    model) should not have it stomped — `setdefault` semantics."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
-
-    main._pin_hf_offline()
-
-    import os
-    assert os.environ["HF_HUB_OFFLINE"] == "0"
-
-
 class TestHandlerExitCodePropagation:
     """`main()` must propagate a handler's non-zero return as the process exit
     code. Before this, `main()` discarded `args.handler(args)`, so a handler that
-    `return 1`s on failure (e.g. eval-import on a missing file) still exited 0 —
+    `return 1`s on failure (e.g. lens-import on a missing file) still exited 0 —
     `import … && next-step` chained straight past the failure (the silent-failure
     anti-pattern: a non-zero result that the shell/CI can't see). Success paths
     (0 / None) must still return normally so callers that invoke main() directly
@@ -126,28 +100,18 @@ class TestHandlerExitCodePropagation:
     def test_none_return_exits_clean(self, monkeypatch, tmp_path):
         self._run_main(monkeypatch, tmp_path, lambda args: None)
 
-    def test_eval_import_missing_file_exits_nonzero_end_to_end(self, tmp_path):
-        """The real-world manifestation: a copy-pasted `eval-import` chip pointed at
-        a file that doesn't exist must exit non-zero so a shell `&&` chain stops."""
-        import os
+    def test_a_missing_file_fails_the_real_command(self, tmp_path):
         import subprocess
         import sys
-        from pathlib import Path
 
-        repo = Path(__file__).resolve().parents[1]
-        home = tmp_path / "trinity"
-        env = dict(
-            os.environ,
-            TRINITY_HOME=str(home),
-            TRINITY_AUTOSCAN_DISABLED="1",
-            PYTHONPATH=str(repo / "src") + os.pathsep + os.environ.get("PYTHONPATH", ""),
-        )
-        r = subprocess.run(
-            [sys.executable, "-m", "trinity_local.main",
-             "eval-import", "--provider", "claude", str(tmp_path / "does-not-exist.json")],
-            env=env, capture_output=True, text=True, timeout=60,
-        )
-        assert r.returncode != 0, (
-            f"eval-import on a missing file must exit non-zero (got {r.returncode}); "
-            f"stderr={r.stderr[-200:]}"
-        )
+        r = subprocess.run([sys.executable, "-m", "trinity_local.main", "import-export", str(tmp_path / "absent.zip")],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 1 and "path not found" in r.stdout + r.stderr, (r.returncode, r.stdout, r.stderr)
+
+
+def test_the_version_a_report_asks_for_can_be_printed(monkeypatch, capsys):
+    """SECURITY.md told a reporter to run `trinity-local --version`, which was an unknown argument."""
+    from trinity_local.telemetry import _resolve_app_version
+    monkeypatch.setattr("sys.argv", ["trinity-local", "--version"])
+    main.main()
+    assert capsys.readouterr().out == f"trinity-local {_resolve_app_version()}\n"

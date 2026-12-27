@@ -55,7 +55,7 @@ class TestResolution:
         state.mkdir(); repo.mkdir()
         (state / "config.json").write_text(json.dumps({"providers": {}}))
         (repo / "config.json").write_text(json.dumps({"providers": {}}))
-        monkeypatch.setattr(config_mod, "trinity_home", lambda: state)
+        monkeypatch.setattr(config_mod, "_home_path", lambda: state)
         monkeypatch.setattr(config_mod, "project_root", lambda: repo)
         assert config_path(None) == state / "config.json"
 
@@ -92,7 +92,7 @@ class TestResolution:
         (wt / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'wt'}\n")
         if main_cfg:
             (main / "config.json").write_text(json.dumps({"providers": {}}))
-        monkeypatch.setattr(config_mod, "trinity_home", lambda: state)
+        monkeypatch.setattr(config_mod, "_home_path", lambda: state)
         monkeypatch.setattr(config_mod, "project_root", lambda: wt)
         return main, wt, state
 
@@ -150,7 +150,7 @@ class TestResolution:
         if real_main is None or not (real_main / "config.json").exists():
             pytest.skip("not run from a linked worktree whose main checkout has a config.json")
         monkeypatch.delenv("TRINITY_HOME", raising=False)          # isolation broken, as the mutant broke it
-        monkeypatch.setattr(config_mod, "trinity_home", lambda: tmp_path)
+        monkeypatch.setattr(config_mod, "_home_path", lambda: tmp_path)
         assert config_path(None) != real_main / "config.json"
 
     def test_init_creates_in_state_dir_and_is_idempotent(self, home, capsys):
@@ -208,6 +208,7 @@ class TestRefusals:
 
     @pytest.mark.parametrize("assignment,fragment", [
         ("providers.nope.model=x", "no provider"),
+        ("default_primary_provider=nope", "no provider"),
         ("typo=1", "unknown setting"),
         ("providers.codex.command=sh", "cannot set"),
         ("providers.codex.args=--x", "cannot set"),
@@ -222,10 +223,15 @@ class TestRefusals:
         assert fragment in capsys.readouterr().out
         assert cfg.read_text() == before, "a refused set must not write"
 
-    def test_set_without_config_refuses(self, home, capsys):
-        rc = config_cmd.handle_config(_args(assignments=["default_primary_provider=codex"]))
-        assert rc == 1
-        assert "--init" in capsys.readouterr().out
+    def test_set_without_a_config_makes_one_unless_the_change_is_refused(self, home, tmp_path, capsys):
+        """`status` advises this command alone on a home without a config.json; a file the user named is theirs to make."""
+        named = tmp_path / "named.json"
+        assert config_cmd.handle_config(_args(config=str(named), assignments=["default_primary_provider=codex"])) == 1
+        assert "--init" in capsys.readouterr().out and not named.exists()
+        assert config_cmd.handle_config(_args(assignments=["default_primary_provider=nobody"])) == 1
+        assert not (home / "config.json").exists()
+        assert config_cmd.handle_config(_args(assignments=["default_primary_provider=codex"])) == 0
+        assert json.loads((home / "config.json").read_text())["default_primary_provider"] == "codex"
 
 
 class TestTheBackupNeverShips:
@@ -293,3 +299,19 @@ def test_a_written_real_config_is_healed_and_reported(tmp_path):
     created_f.write_bytes(b"new")
     assert sorted(conftest.heal_real_config(snap)) == sorted([changed_f, created_f])
     assert changed_f.read_bytes() == b"before" and not created_f.exists() and same_f.read_bytes() == b"same"
+
+
+@pytest.mark.parametrize("where, inline", [("args", ["--effort", "low"]), ("args", ["--effort=low"]), ("command", ["claude", "--effort", "low", "-p"])])
+def test_a_claude_effort_that_was_set_is_the_one_that_runs(tmp_path, monkeypatch, where, inline):
+    """The setting was saved and shown, and the `--effort low` left in args is what Claude got."""
+    from trinity_local.commands.config_cmd import _apply
+    from trinity_local.config import load_config
+    raw = {"providers": {"claude": {"type": "cli", "enabled": True, "command": ["claude", "-p"], "args": [], "effort": "xhigh", where: inline}}}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(raw))
+    member = load_config(path).providers["claude"]
+    assert member.effort == "low" and not any("effort" in a for a in [*member.command, *member.args]), "what runs is what is shown"
+    _apply(raw, "providers.claude.effort=high")
+    path.write_text(json.dumps(raw))
+    member = load_config(path).providers["claude"]
+    assert member.effort == "high" and not any("effort" in a for a in [*member.command, *member.args])
