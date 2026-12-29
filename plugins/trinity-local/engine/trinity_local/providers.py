@@ -5,6 +5,7 @@ from typing import Any, TYPE_CHECKING
 
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -766,8 +767,9 @@ class CLIProvider(BaseProvider):
         # untrusted content, and this is the same reasoning that put readers
         # under --sandbox rather than a permission bypass.
         if cli == "antigravity" and (size := len(prompt.encode("utf-8", "surrogatepass"))) > _AGY_PASSES_ON:
-            raise ProviderError(f"the prompt has {size:,} bytes, and agy passes on only the first {_AGY_PASSES_ON:,}: Gemini would judge what it did not see. "
-                                "Give it less context")
+            why = f"Linux hands agy at most {_AGY_PASSES_ON:,}: Gemini cannot be asked" if _ON_LINUX else \
+                f"agy passes on only the first {_AGY_PASSES_ON:,}: Gemini would judge what it did not see"
+            raise ProviderError(f"the prompt has {size:,} bytes, and {why}. Give it less context")
         if cli == "antigravity":
             command.append("--sandbox")      # `_without_grants` took out the config's own spelling of it
         if tail is not None:
@@ -784,8 +786,10 @@ class CLIProvider(BaseProvider):
 
 
 # Measured on 2026-12-28 with agy 1.6.4, to the byte, for a prompt given as an argument and for one on its input stream. What is
-# over it is cut, and only the model is told.
-_AGY_PASSES_ON = 191_582
+# over it is cut, and only the model is told. Linux hands a program at most 128 KiB in one argument, its closing zero counted, and
+# does not start it with more: that ended as "Argument list too long".
+_ON_LINUX = sys.platform.startswith("linux")
+_AGY_PASSES_ON = 131_071 if _ON_LINUX else 191_582
 _NO_SUCH_GEMINI = re.compile(r"model (\S+) is not recognized as a known model")
 
 

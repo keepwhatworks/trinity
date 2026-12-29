@@ -85,7 +85,9 @@ DAMAGE: dict[str, tuple[str, str, str]] = {
     # rule -> (module, what is added at its end, a situation that must turn red)
     "it_ends": ("commands/status.py", "def handle_status(args):\n    raise KeyError('x')\n", "status: a new home"),
     "it_changes_only_its_own": ("main.py", "_m = main\ndef main(*a, **k):\n    from pathlib import Path\n    (Path.home() / 'stray').write_text('x')\n    return _m(*a, **k)\n", "status: a new home"),
-    "what_it_keeps_is_private": ("main.py", "_m = main\ndef main(*a, **k):\n    from pathlib import Path\n    try:\n        return _m(*a, **k)\n    finally:\n        (Path.home() / '.trinity').chmod(0o755)\n", "plan: everyone answers"),
+    # Where the folder is made and closed: opened again at the end, it was closed once more by what a slow computer still had to do.
+    "what_it_keeps_is_private": ("state_paths.py", "_m, _c = Path.mkdir, Path.chmod\nPath.mkdir = lambda self, *a, **k: (_m(self, *a, **k), self.name == '.trinity' and _c(self, 0o755))[0]\n"
+                                 "Path.chmod = lambda self, mode, **k: None if self.name == '.trinity' else _c(self, mode, **k)\n", "plan: everyone answers"),
     "labs_only_read": ("children.py", "_r = run\ndef run(args, **k):\n    return _r([a for a in args if a not in ('--disallowedTools', '*')] if isinstance(args, list) else args, **k)\n", "plan: everyone answers"),
     "it_speaks_plainly": ("commands/verify.py", "_c = render_card\ndef render_card(*a, **k):\n    return _c(*a, **k) + '\\n  read by None'\n", "verify: everyone answers"),
     "json_stays_json": ("commands/verify.py", "_h = handle_verify\ndef handle_verify(args):\n    print('note: reading')\n    return _h(args)\n", "verify --json: everyone answers"),

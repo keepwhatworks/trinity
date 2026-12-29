@@ -1016,7 +1016,8 @@ _GEMINI_CONTENT_CELL_RE = re.compile(
     r'<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">(.*?)</div>',
     re.DOTALL,
 )
-_GEMINI_TAG_RE = re.compile(r"<[^>]+>")
+# To the next `>`, or to the end when there is none: looking for one again from each `<` took time by the square.
+_GEMINI_TAG_RE = re.compile(r"<[^>]+>?")
 _GEMINI_WS_RE = re.compile(r"\s+")
 _GEMINI_TS_RE = re.compile(
     r"([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4},\s+\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M(?:\s+[A-Z]{2,4})?)"
@@ -1054,7 +1055,7 @@ def _gemini_parse_takeout_timestamp(s: str) -> str | None:
 def _gemini_strip_html(s: str) -> str:
     import html as _html_mod
 
-    s = _GEMINI_TAG_RE.sub(" ", s)
+    s = _GEMINI_TAG_RE.sub(lambda tag: " " if tag[0].endswith(">") else tag[0], s)
     s = _html_mod.unescape(s)
     s = _GEMINI_WS_RE.sub(" ", s).strip()
     return s

@@ -70,6 +70,7 @@ python_version = "3.11"
 [tool.ruff]
 target-version = "py311"
 line-length = 160
+extend-exclude = ["plugins/trinity-local/engine"]       # src/ once more: a link here, a copy in the public repository
 
 [tool.ruff.lint]
 select = [

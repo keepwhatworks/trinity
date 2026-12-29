@@ -44,6 +44,12 @@ SHOWN = {"claude": ("claude", "anthropic"), "codex": ("codex", "gpt", "openai"),
 DEADLINE = 45.0
 
 
+def listed(columns: str) -> list[str]:
+    """What runs on this computer, a line each, to its end: without a terminal Linux cuts a line at 80 letters, and a program
+    known by a word further on was not seen."""
+    return subprocess.run(["ps", "-axww", "-o", columns], capture_output=True, text=True, check=True).stdout.splitlines()
+
+
 def patience(seconds: float) -> float:
     """How long to wait for what takes `seconds` at most: longer when the computer has more to do than it can, so that
     a busy one is not taken for a program that hangs."""
@@ -324,7 +330,7 @@ class World:
 
     def running(self, *words: str) -> list[str]:
         """What still runs of the programs this world started."""
-        listing = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout.splitlines()
+        listing = listed("pid=,ppid=,command=")
         labs = {line.split()[0] for line in listing if str(self.fakes.parent) in line}
         return [line.strip()[:120] for line in listing if (line.split()[0] in labs and "trinity_local" not in line)
                 or (line.split()[1] in labs)]
@@ -513,8 +519,7 @@ def _still_running(root: Path) -> list[str]:
     """Programs started from this world that are still there two seconds later."""
     here: list[str] = []
     for _ in range(8):
-        listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
-        here = [line.strip()[:160] for line in listing.splitlines() if str(root) in line and " ps " not in line]
+        here = [line.strip()[:160] for line in listed("pid=,command=") if str(root) in line and " ps " not in line]
         if not here:
             return []
         time.sleep(0.25)

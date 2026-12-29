@@ -15,7 +15,7 @@ from pathlib import Path
 
 from tests.every_run import CLAIM, DIFF, Q
 from tests.fake_lab import CHAIR
-from tests.world import LABS, Server, World, broken, installed, patience
+from tests.world import LABS, Server, World, broken, installed, listed, patience
 
 Check = Callable[[Path], list[str]]
 TOOLS = ("run_council", "verify", "trust", "get_council_status")
@@ -272,8 +272,7 @@ def _closed_while_it_reads(root: Path, by_a_signal: bool = False) -> list[str]:
     _long_history(w)
 
     def readers(of: int | None = None) -> list[str]:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
-        return [pid for pid, ppid, said in (row.split(None, 2) for row in out.splitlines() if len(row.split(None, 2)) == 3)
+        return [pid for pid, ppid, said in (row.split(None, 2) for row in listed("pid=,ppid=,command=") if len(row.split(None, 2)) == 3)
                 if "read_for_a_server()" in said and (of is None or ppid == str(of))]
     with w.server() as s:
         end = time.monotonic() + patience(20)

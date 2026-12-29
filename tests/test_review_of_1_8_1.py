@@ -811,9 +811,10 @@ def test_gemini_is_not_asked_what_agy_would_cut(letter, tmp_path):
         (tmp_path / name).chmod(0o755)
     labs = {n: P.make_provider(ProviderConfig(name=n, type="cli", command=[str(tmp_path / c), "-p"], args=[], enabled=True)) for n, c in (("antigravity", "agy"), ("claude", "claude"))}
     size = len(letter.encode())
-    fits = letter * (191_582 // size)
+    limit = 131_071 if sys.platform.startswith("linux") else 191_582       # what this system hands over in one argument
+    fits = letter * (limit // size)
     assert labs["antigravity"].run(fits, tmp_path).stdout.strip() == "an answer"
-    with pytest.raises(P.ProviderError, match=r"191,58[34] bytes.*191,582"):
+    with pytest.raises(P.ProviderError, match=rf"{len((fits + letter).encode()):,} bytes.*{limit:,}"):
         labs["antigravity"].run(fits + letter, tmp_path)
     assert labs["claude"].run(fits * 2, tmp_path).stdout.strip() == "an answer", "it reads from a pipe, as much as there is"
     assert ran.read_text().split() == ["agy", "claude"]
