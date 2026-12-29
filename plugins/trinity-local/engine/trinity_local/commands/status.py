@@ -9,17 +9,22 @@ single "tell me about Trinity" surface.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any, TYPE_CHECKING
 
 from ..adapters import check_all_adapters
-from ..config import trinity_command
-from ..health_checks import READY_BUT_OFF, format_one_line, home_is_readable, run_doctor
-from ..state_paths import state_dir
+from ..config import trinity_command, trinity_home
+from ..health_checks import ABSENT_BUT_READY, READY_BUT_OFF, format_one_line, has_history, home_is_readable, run_doctor
+from ..utils import counted
+
+if TYPE_CHECKING:
+    from ..health_checks import DoctorReport
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser("status", help="What is set up, what is missing, and the next command to run")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Output as JSON")
     parser.set_defaults(handler=handle_status)
@@ -30,23 +35,24 @@ def register(subparsers):
 _COLD_START_CHECKS = frozenset({"prompts_seeded", "lens_built", "core_distilled"})
 
 
-def _verify_stats() -> dict | None:
+def _verify_stats() -> dict[str, Any] | None:
     """The verify run log's summary (verify.run_stats), or None when nothing was measured yet
     (the human line and the JSON stay silent alike, verify codex). Never raises."""
     try:
         from ..verify import run_stats
         vs = run_stats()
         return vs if vs and vs["measured_tests"] else None
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
-def verify_line(vs: dict) -> str:
-    return (f"  Verify:    {vs['vacuous']} of {vs['measured_tests']} green tests across {vs['runs']} logged runs still passed with "
-            "the change reverted, so they say nothing about it (they do not use the changed code, or load an installed copy)")
+def verify_line(vs: dict[str, Any]) -> str:
+    return (f"  Verify:    {vs['vacuous']} of {counted(vs['measured_tests'], 'green test')} across {counted(vs['runs'], 'logged run')} still passed with "
+            "the change reverted" + (", so they do not show what it changed (they check what was true before it too, do not use the changed code, or "
+                                     "load an installed copy)" if vs["vacuous"] else ""))
 
 
-def _first_run_rung(health, council_count: int, total_transcripts: int) -> dict | None:
+def _first_run_rung(health: DoctorReport, council_count: int, total_transcripts: int) -> dict[str, Any] | None:
     """One next command for a fresh install, or None once the install has history.
 
     Fresh = no council has ever run AND the lens has never been built. The rung
@@ -72,6 +78,11 @@ def _first_run_rung(health, council_count: int, total_transcripts: int) -> dict 
         gone = next((c for c in health.checks if c.name.startswith("provider:") and "no longer serves" in c.detail), None)
         if gone:
             return {"detail": f"First run. {gone.detail}, so that lab answers nothing yet.", "fix": gone.fix}
+        absent = [c.name.partition(":")[2] for c in health.checks if c.detail.endswith(ABSENT_BUT_READY)]
+        if absent:
+            return {"detail": f"First run. A council needs two labs to see where they split, and config.json has no entry for {' or '.join(absent)}, "
+                              "installed and signed in here.",
+                    "fix": f"{trinity_command()} install --check   # says where such an entry is, to copy"}
         return {
             "detail": ("First run. " + ("One CLI is ready, so a council would be one voice; sign in to a second to see where"
                        " they split." if ready else "None of Claude Code, Codex and agy is signed in yet; a council needs one,"
@@ -81,8 +92,8 @@ def _first_run_rung(health, council_count: int, total_transcripts: int) -> dict 
     # One rung, and it is a council: it needs no history and is what Trinity leads with. The
     # transcripts branch used to send a first-time user to `lens --deep`, 10 to 100 chairman
     # calls, before they had seen a single council.
-    later = (f" Your {total_transcripts:,} transcripts can build your lens afterwards "
-             f"(`{trinity_command()} lens`)." if total_transcripts > 0 else
+    later = (f" Afterwards, `{trinity_command()} lens` builds your lens from the prompts in your {counted(total_transcripts, 'transcript file')}."
+             if total_transcripts > 0 and has_history() else
              f" Once you have some history, `{trinity_command()} lens` builds your lens from it.")
     return {
         "detail": "First run. Start with a council; it needs no history." + later,
@@ -96,14 +107,16 @@ def _has_skill() -> bool:
 
 
 def _lens_lines() -> list[str]:
-    from ..health_checks import has_history
     from ..incremental_ingest import last_full_read
     from ..lens import core_text, council_tensions, lens_built, rewrite_core_advice
     from ..stale_pass import pass_is_due
     from ..state_paths import lens_path
     from ..utils import autoscan_disabled
     lens, built = lens_path(), lens_built()
-    day = lambda seconds: datetime.fromtimestamp(seconds).strftime("%Y-%m-%d")  # noqa: E731
+
+    def day(seconds: float) -> str:
+        return datetime.fromtimestamp(seconds).astimezone().strftime("%Y-%m-%d")
+
     lines = [f"  Lens:      built {day(lens.stat().st_mtime)} · read it: trinity-local lens-show" if built
              else f"  Lens:      not built (`{trinity_command()} lens`)" if has_history()
              else "  Lens:      not built; there is no history to build it from yet"]
@@ -123,7 +136,7 @@ def _lens_lines() -> list[str]:
     return lines
 
 
-def handle_status(args):
+def handle_status(args: argparse.Namespace) -> None:
     # Health (absorbed from former `doctor` command).
     health = run_doctor()
     if not home_is_readable():          # nothing else can be told before that is put right
@@ -137,14 +150,14 @@ def handle_status(args):
     total_transcripts = sum(a.transcript_count for a in adapters)
 
     # State dir
-    home = state_dir()
+    home = trinity_home()
 
     # Council outcomes
     from ..council_runtime import council_count as councils_run
     council_count = councils_run() if (home / "council_outcomes").exists() else 0
 
     if args.as_json:
-        payload: dict = {
+        payload: dict[str, Any] = {
             "trinity_home": str(home),
             "health": health.to_dict(),
             "adapters": {
@@ -177,7 +190,7 @@ def handle_status(args):
     # the header is computed over the checks that stay visible, and says so.
     if first_run:
         from ..health_checks import DoctorReport
-        shown = DoctorReport(checks=[c for c in health.checks if c.name not in _COLD_START_CHECKS])
+        shown = DoctorReport(checks=[c for c in health.checks if not c.ok or c.name not in _COLD_START_CHECKS])
         print(f"  Health:    {format_one_line(shown)} · first run")
     else:
         print(f"  Health:    {format_one_line(health)}")
@@ -194,7 +207,7 @@ def handle_status(args):
         print(f"             ▶ {first_run['detail']}")
         print(f"               └─ run: {first_run['fix']}")
     for c in health.checks:
-        if first_run and c.name in _COLD_START_CHECKS:
+        if first_run and c.name in _COLD_START_CHECKS and c.ok:
             continue
         # A FAILED check is the one thing this screen exists to show, and it printed none:
         # "red, 6 checks failing" with nothing named (coherence review 2026-10-15).
@@ -219,11 +232,11 @@ def handle_status(args):
     # Cowork (Claude Desktop) is optional: listed only once it is there, so a CLI-only
     # user is not shown a red mark for an app they never meant to install.
     adapters = [a for a in adapters if a.provider != "cowork" or a.installed or a.transcript_count]
-    print(f"  Adapters:  {sum(a.installed for a in adapters)}/{len(adapters)} installed, {total_transcripts:,} transcripts total")
+    print(f"  Adapters:  {sum(a.installed for a in adapters)}/{len(adapters)} installed, {counted(total_transcripts, 'transcript')} in total")
     for a in adapters:
         icon = "❌" if not a.installed else "⚠️ " if a.error else "✅"
         ver = f" ({a.version})" if a.version else f" ({a.error})" if a.installed and a.error else ""
-        count = f" · {a.transcript_count:,} files" if a.transcript_root else ""
+        count = f" · {counted(a.transcript_count, 'file')}" if a.transcript_root else ""
         print(f"    {icon} {a.provider}{ver}{count}")
     print()
 

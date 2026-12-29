@@ -16,9 +16,11 @@ set -eu
 # An entry of PATH that does not start with / is a folder of the project the user opened: this script looks nothing up
 # there, and its first line names the shell in full (`env bash` would look there too). `~/` is the user's home, as bash
 # reads it. The server gets PATH as it was, for the project's own tests.
+# shellcheck disable=SC2123
 GIVEN_PATH="$PATH" PATH=""
 set -f; IFS=:
 for d in $GIVEN_PATH; do
+  # shellcheck disable=SC2088
   case "$d" in "~/"*) d="${HOME:-}/${d#"~/"}" ;; esac
   case "$d" in /*) PATH="${PATH:+$PATH:}$d" ;; esac
 done
@@ -29,12 +31,16 @@ PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 ENGINE="$PLUGIN_ROOT/engine"          # vendored package: $ENGINE/trinity_local/
 # Where Trinity's own Python goes: the state folder, which the server reads from TRINITY_HOME itself (`~` too), so that
 # stays as it is. One named from the current folder is in the project: a Python found there could be the project's.
+# shellcheck disable=SC2088
 case "${TRINITY_HOME:-}" in
   /*) STATE="$TRINITY_HOME" ;;
   "~/"*) STATE="$HOME/${TRINITY_HOME#"~/"}" ;;
   *) STATE="$HOME/.trinity" ;;
 esac
 VENV="$STATE/venv"
+# In a folder the user chose, a venv may be the one of their own project, and what is made below replaces it. Ours has a
+# mark in it since 1.8.1; beside one without a mark goes another.
+if [ "$STATE" != "${HOME:-}/.trinity" ] && [ -e "$VENV" ] && [ ! -e "$VENV/.trinity" ]; then VENV="$STATE/trinity-venv"; fi
 
 # 1. An existing console-script install wins.
 if INSTALLED="$(command -v trinity-local)"; then
@@ -50,18 +56,18 @@ case "$ENGINE" in /*) ;; *) ENGINE="$PROJECT/$ENGINE";; esac
 cd /
 SERVE='import sys; sys.path[:] = [sys.argv.pop(1), *(p for p in sys.path if p)]; import runpy; runpy.run_module("trinity_local", run_name="__main__", alter_sys=True)'
 
-# 2. The bundled engine needs Python 3.10+ that can import mcp 1.x.
+# 2. The bundled engine needs Python 3.11+ that can import mcp 1.x.
 # mcp is capped below 2: mcp 2.0 (2026-07-28) removed the low-level Server
 # decorators the server uses, so a 2.x install imports fine and then crashes.
 MCP_SPEC="mcp>=1.0,<2"
 _have_deps() {
-  "$1" -E -c "import sys; assert sys.version_info >= (3, 10); import mcp, importlib.metadata as m; sys.exit(m.version('mcp').split('.')[0] != '1')" >/dev/null 2>&1
+  "$1" -E -c "import sys; assert sys.version_info >= (3, 11); import mcp, importlib.metadata as m; sys.exit(m.version('mcp').split('.')[0] != '1')" >/dev/null 2>&1
 }
 # The first python3 on PATH is often too old (Apple's /usr/bin/python3 is 3.9),
 # so probe versioned names first.
 _find_python() {
-  for c in python3.13 python3.12 python3.11 python3.10 python3; do
-    if p="$(command -v "$c")" && "$p" -E -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1; then
+  for c in python3.13 python3.12 python3.11 python3.14 python3.15 python3; do
+    if p="$(command -v "$c")" && "$p" -E -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
       echo "$p"; return 0
     fi
   done
@@ -77,16 +83,19 @@ elif PY="$(_find_python)"; then
   else
     # First-boot bootstrap (ONE time): a private venv and the mcp package. Slow on the
     # very first session (a download); every later boot reuses the venv. An existing
-    # venv that got here cannot run the server (mcp 2.x, or a Python older than 3.10
+    # venv that got here cannot run the server (mcp 2.x, or a Python older than 3.11
     # from an earlier failed boot), so it is replaced.
     # Two sessions may start at once: each builds in a folder of its own, and the first
     # one ready puts it in place. (Only `venv/bin/python -m` is used, so it may be moved.)
     # pip's output goes to STDERR: stdout is the MCP protocol channel, and a failed
     # install must show its real error in the host's MCP log.
     NEW="$VENV.$$"
-    trap 'rm -rf "$NEW" "$NEW.old"' EXIT
     mkdir -p "$STATE"
-    if "$PY" -E -m venv "$NEW" >&2; then
+    # Only what is made here is cleared away: a folder called venv.312 can be the user's. The mark in it comes first, and
+    # `uninstall` leaves one without it alone.
+    MADE=""
+    if [ ! -e "$NEW.old" ] && mkdir "$NEW"; then MADE=1; trap 'rm -rf "$NEW" "$NEW.old"' EXIT; fi
+    if [ -n "$MADE" ] && : > "$NEW/.trinity" && "$PY" -E -m venv "$NEW" >&2; then
       "$NEW/bin/python" -E -m pip install --quiet --upgrade pip >&2 || true
       if "$NEW/bin/python" -E -m pip install --quiet "$MCP_SPEC" >&2 && _have_deps "$NEW/bin/python"; then
         # Look and put in place as one step: the second of two would move the first one's away, with a server running
@@ -102,7 +111,7 @@ elif PY="$(_find_python)"; then
         if _have_deps "$VENV/bin/python"; then PYBIN="$VENV/bin/python"; fi
       fi
     fi
-    rm -rf "$NEW" "$NEW.old"            # `exec` below runs no trap
+    [ -z "$MADE" ] || rm -rf "$NEW" "$NEW.old"            # `exec` below runs no trap
   fi
 fi
 
@@ -113,7 +122,7 @@ fi
 
 # 3. Couldn't resolve or bootstrap — surface an actionable hint, never a silent hang.
 if [ -z "${PY:-}" ]; then
-  echo "Trinity needs Python 3.10 or newer (found: $(python3 --version 2>&1 || echo none))." >&2
+  echo "Trinity needs Python 3.11 or newer (found: $(python3 --version 2>&1 || echo none))." >&2
   echo "Install one (macOS: brew install python@3.12), then /reload-plugins." >&2
 else
   echo "Trinity couldn't install its one dependency ($MCP_SPEC) into $VENV." >&2

@@ -49,13 +49,17 @@ class TestTheRung:
             "with nothing to mine, the honest first step is a council, which needs no history"
         )
 
-    def test_history_still_points_at_a_council_first(self):
+    def test_history_still_points_at_a_council_first(self, monkeypatch):
         """It pointed a first-time user with history at `lens --deep` (10 to 100 chairman
         calls) before any council. The council leads; the lens is the follow-up, named in the
         detail (coherence review 2026-10-15; council-first relaunch, 2026-06-16)."""
+        monkeypatch.setattr(status_cmd, "has_history", lambda: True)
         rung = status_cmd._first_run_rung(_fresh_health(), council_count=0, total_transcripts=20_000)
         assert 'trinity-local plan "' in rung["fix"]
         assert "20,000" in rung["detail"] and "trinity-local lens" in rung["detail"]
+        # Files were counted, and one with no prompt in it was history enough for a lens that could not be built.
+        monkeypatch.setattr(status_cmd, "has_history", lambda: False)
+        assert "20,000" not in status_cmd._first_run_rung(_fresh_health(), council_count=0, total_transcripts=20_000)["detail"]
 
     def test_without_two_signed_in_clis_it_points_at_the_install_check(self):
         # Found in a sandboxed install (2026-10-08): with no CLI ready, the rung told a new

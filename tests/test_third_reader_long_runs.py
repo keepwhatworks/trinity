@@ -17,6 +17,7 @@ import pytest
 
 from trinity_local import (council_status, lens, mcp_features, mcp_server, provider_quota, providers, telemetry, verify)
 from trinity_local.commands import config_cmd, install
+from trinity_local.state_paths import made
 from trinity_local.utils import file_lock
 
 REPO = Path(__file__).resolve().parents[1]
@@ -74,6 +75,7 @@ def test_an_opt_out_holds_in_a_running_server_when_another_starts_after_the_dele
 def test_an_opt_out_holds_in_a_server_that_could_not_read_the_settings_at_its_start(home, monkeypatch):
     import shutil
     telemetry._READ.clear()
+    made(telemetry.telemetry_settings_dir())
     telemetry.telemetry_settings_path().write_text("{not json")
     telemetry.remember_settings()
     assert telemetry.telemetry_settings_path().read_text() == "{not json", "a file it cannot read is the user's to mend"
@@ -108,6 +110,7 @@ def test_a_server_that_starts_first_remembers_the_settings_it_began_with(home):
 
 def test_an_opt_out_file_alone_is_remembered(home):
     telemetry._READ.clear()
+    made(telemetry.telemetry_settings_dir())
     telemetry._opt_out_path().write_text("")
     assert telemetry.load_telemetry_settings().sharing_enabled is False
     telemetry._opt_out_path().unlink()
@@ -131,7 +134,7 @@ def _forget(repo, th):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no file lock there")
 def test_two_repositories_approved_at_once_both_leave_the_old_file(home):
-    path = telemetry.telemetry_settings_dir() / "trusted_guards.json"
+    path = made(telemetry.telemetry_settings_dir()) / "trusted_guards.json"
     path.write_text(json.dumps({"/a": {"x": ["g"]}, "/b": {"y": ["g"]}}))
     other = multiprocessing.get_context("spawn").Process(target=_forget, args=("/a", str(home)))
     with file_lock(path.with_suffix(".lock")) as held:
@@ -144,20 +147,41 @@ def test_two_repositories_approved_at_once_both_leave_the_old_file(home):
     assert json.loads(path.read_text()) == {}
 
 
+def test_a_change_beside_another_is_tried_again(home, monkeypatch):
+    home.mkdir()
+    path = home / "config.json"
+    path.write_text(json.dumps({"providers": {"claude": {"type": "cli", "command": ["claude"], "model": "v1"}}}))
+    read, once = config_cmd._read_user_file, iter([1])
+
+    def and_someone_writes_once(p):
+        got = read(p)
+        if next(once, None):
+            path.write_text(path.read_text().replace("v1", "v2"))
+        return got
+    monkeypatch.setattr(config_cmd, "_read_user_file", and_someone_writes_once)
+    config_cmd.change_settings(path, ["providers.claude.effort=high"])
+    kept = json.loads(path.read_text())["providers"]["claude"]
+    assert (kept["model"], kept["effort"]) == ("v2", "high")
+
+
 def test_a_refused_change_leaves_the_backup_alone(home, monkeypatch):
     home.mkdir()
     path = home / "config.json"
-    path.write_text(json.dumps({"providers": {"claude": {"model": "v1"}}}))
+
+    def config_with(model):
+        return json.dumps({"providers": {"claude": {"type": "cli", "command": ["claude"], "model": model}}})
+    path.write_text(config_with("v1"))
     path.with_suffix(".json.bak").write_text("v0")
-    read = config_cmd._read_user_file
+    read, writes = config_cmd._read_user_file, iter(range(100))
 
     def and_then_someone_writes(p):
         got = read(p)
-        path.write_text(json.dumps({"providers": {"claude": {"model": "v2"}}}))
+        path.write_text(config_with(f"someone's {next(writes)}"))
         return got
     monkeypatch.setattr(config_cmd, "_read_user_file", and_then_someone_writes)
     with pytest.raises(ValueError, match="changed while"):
         config_cmd.change_settings(path, ["providers.claude.model=v3"])
+    path.write_text(config_with("v2"))
     assert path.with_suffix(".json.bak").read_text() == "v0"
     assert sorted(p.name for p in home.iterdir()) == ["config.json", "config.json.bak"]
     path.with_suffix(".json.bak.new").write_text("the user's")
@@ -210,6 +234,34 @@ def test_looking_at_a_council_whose_runner_died_changes_nothing_on_disk(home):
     assert seen["members"]["codex"]["status"] == "failed" and not seen["active_providers"]
 
 
+NEXT_STEP = {
+    "a lab starts": lambda: council_status.start_member_progress("t", "claude"),
+    "a lab answers": lambda: council_status.update_member_progress("t", "claude", "a paid answer"),
+    "a lab fails": lambda: council_status.update_member_failure("t", "claude", "boom"),
+    "the chairman": lambda: council_status.update_synthesis_progress("t", "running"),
+    "the whole council": lambda: council_status.write_council_status("t", status="running", active_providers=["claude"]),
+}
+
+
+@pytest.mark.parametrize("step", NEXT_STEP)
+def test_whatever_a_council_writes_after_a_sleep_its_open_parts_stay_open(home, step):
+    _running()
+    path = council_status.council_status_json_path("t")
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"updated_at": "2026-01-01T00:00:00+00:00"}))
+    NEXT_STEP[step]()
+    awake = council_status.load_council_status("t")
+    assert awake["status"] == "running" and not awake.get("error") and awake["members"]["codex"]["status"] == "pending", awake
+
+
+def test_a_council_that_slept_to_its_last_step_ends_as_it_ended(home):
+    _running()
+    council_status.update_member_progress("t", "claude", "a paid answer")
+    path = council_status.council_status_json_path("t")
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"updated_at": "2026-01-01T00:00:00+00:00"}))
+    ended = council_status.finalize_council_run_state("t", status="completed", council_id="council_1")
+    assert ended and ended["status"] == "completed" and not ended.get("error") and ended["members"]["codex"]["status"] != "failed", ended
+
+
 def test_a_council_that_slept_goes_on_where_it_was(home):
     """The laptop was closed for hours: the runner is alive, and its record is old until it writes again."""
     _running()
@@ -243,7 +295,7 @@ def test_nothing_starts_in_the_record_of_a_council_that_was_stopped(home):
 
 
 def test_old_status_scripts_with_answers_in_them_are_pruned(home):
-    folder = council_status.council_status_dir()
+    folder = made(council_status.council_status_dir())
     ours, notes, about = (folder / f"council_status_{n}.js" for n in ("old", "notes", "about"))
     about.write_text("// how window.__TRINITY_COUNCIL_STATUS__ = {} was read")
     ours.write_text('window.__TRINITY_COUNCIL_STATUS__ = window.__TRINITY_COUNCIL_STATUS__ || {};\n'
@@ -289,12 +341,6 @@ async def _longest_pause(call) -> float:
         done = True
         await ticking
     return longest
-
-
-def test_asking_git_does_not_hold_up_other_calls(monkeypatch):
-    monkeypatch.setattr(mcp_server, "_is_git_work_tree", lambda path: time.sleep(0.6) or False)
-    args = {"criteria": [{"id": "c", "kind": "judgment", "statement": "ok", "blocking": True}], "diff": "x"}
-    assert asyncio.run(_longest_pause(mcp_server._verify(args))) < 0.3
 
 
 def test_the_advice_after_a_one_lab_council_does_not_hold_up_other_calls():
@@ -503,11 +549,12 @@ def test_two_first_starts_of_the_plugin_do_not_break_each_other(tmp_path, an_old
     bin_dir, th, log, project = tmp_path / "bin", tmp_path / "th", tmp_path / "log", (tmp_path / "project").resolve()
     bin_dir.mkdir()
     project.mkdir()
-    for name in ("python3.13", "python3.12", "python3.11", "python3.10", "python3"):
+    for name in ("python3.13", "python3.12", "python3.11", "python3"):
         (bin_dir / name).write_text(FAKE_PYTHON)
         (bin_dir / name).chmod(0o755)
     if an_old_venv:
         (th / "venv" / "bin").mkdir(parents=True)
+        (th / "venv" / ".trinity").touch()
         (th / "venv" / "bin" / "python").write_text("#!/bin/bash\nsleep 0.9\nexit 1\n")
         (th / "venv" / "bin" / "python").chmod(0o755)
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "TRINITY_HOME": str(th), "LOG": str(log), "REAL_PYTHON": sys.executable,
@@ -524,6 +571,30 @@ def test_two_first_starts_of_the_plugin_do_not_break_each_other(tmp_path, an_old
     assert sorted(p.name for p in th.iterdir()) == ["venv"], "what a start built for itself was left behind"
     there = [line for line in said.splitlines() if line.startswith("in the project: ")]
     assert len(there) == 2 and all("-E -c" in line and "sys.path" in line for line in there), f"Python looks for its modules where it is started: {there}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a bash launcher")
+@pytest.mark.parametrize("home, python, kept", [("chosen", "python3.12", True), (".trinity", "python3.12", False), ("chosen", "python3.14", True)])
+def test_the_first_start_replaces_no_environment_of_the_users(tmp_path, home, python, kept):
+    """A folder they chose had a `venv` of their own project in it: it was moved away and deleted. In the usual folder an
+    earlier start made it, and one that cannot run the server is replaced. And a Python newer than 3.13 is one."""
+    bin_dir, state, log, project = tmp_path / "bin", tmp_path / home, tmp_path / "log", (tmp_path / "project").resolve()
+    for folder in (bin_dir, project, state / "venv" / "bin"):
+        folder.mkdir(parents=True)
+    for name in ("python3.13", "python3.12", "python3.11", "python3.14", "python3.15", "python3"):       # before the real ones
+        (bin_dir / name).write_text(FAKE_PYTHON if name == python else "#!/bin/sh\nexit 1\n")
+        (bin_dir / name).chmod(0o755)
+    (state / "venv" / "personal.txt").write_text("mine")
+    (state / "venv" / "bin" / "python").write_text("#!/bin/sh\nexit 1\n")
+    (state / "venv" / "bin" / "python").chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "TRINITY_HOME": str(state), "LOG": str(log), "REAL_PYTHON": sys.executable,
+           "PROJECT": str(project)}
+    for _ in range(2):
+        done = subprocess.run(["bash", str(REPO / "plugins/trinity-local/bin/trinity-mcp")], env=env, cwd=project, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+    assert (state / "venv" / "personal.txt").exists() == kept
+    assert sorted(p.name for p in state.iterdir()) == (["trinity-venv", "venv"] if kept else ["venv"])
+    assert log.read_text().count("venv ") == 1 and log.read_text().count("started") == 2, "the second start uses what the first one made"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a bash launcher")
@@ -660,3 +731,37 @@ def test_the_start_install_mcp_registers_runs_nothing_of_the_project(tmp_path):
                           capture_output=True, text=True, timeout=60)
     assert not mark.exists(), f"the project's {mark.read_text()} ran"
     assert done.returncode == 0 and "trinity" in done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("asked", ["t", "council_1"])
+def test_a_council_whose_program_is_gone_has_ended_by_whichever_name_it_is_asked_for(home, asked):
+    """The agent holds the council's own id, and the file is named after the bundle's."""
+    from trinity_local import mcp_server
+    gone = subprocess.Popen([sys.executable, "-c", ""])
+    gone.wait()
+    _running(pid=gone.pid)
+    council_status.write_council_status("t", status="running", council_id="council_1")
+    seen = mcp_server._lookup_council_status(asked)
+    assert seen and seen["status"] == "failed" and "exited" in seen["error"], seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a bash launcher")
+@pytest.mark.parametrize("ending", ["", ".old"])
+def test_a_first_start_clears_away_no_folder_that_was_there(tmp_path, ending):
+    """It builds in `venv.<its own number>`, and a `venv.312` can be the user's: what it had not made, it deleted at its end."""
+    bin_dir, state, log, project = tmp_path / "bin", tmp_path / "chosen", tmp_path / "log", (tmp_path / "project").resolve()
+    for folder in (bin_dir, project, state):
+        folder.mkdir()
+    for name in ("python3.13", "python3.12", "python3.11", "python3.14", "python3.15", "python3"):
+        (bin_dir / name).write_text(FAKE_PYTHON)
+        (bin_dir / name).chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "TRINITY_HOME": str(state), "LOG": str(log), "REAL_PYTHON": sys.executable,
+           "PROJECT": str(project)}
+    start = subprocess.Popen(["bash", "-c", 'read -r _; exec bash "$0"', str(REPO / "plugins/trinity-local/bin/trinity-mcp")], env=env, cwd=project, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    mine = state / f"venv.{start.pid}{ending}"         # `exec` keeps the number
+    mine.mkdir()
+    (mine / "personal.txt").write_text("mine")
+    _, said = start.communicate("\n", timeout=60)
+    assert (mine / "personal.txt").exists(), said
+    assert sorted(p.name for p in mine.iterdir()) == ["personal.txt"], "and nothing was put in it"

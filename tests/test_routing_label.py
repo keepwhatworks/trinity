@@ -271,9 +271,9 @@ class TestRoutingLabelRoundtrip:
         on_disk = outcome.to_dict()
         assert "routing_label" not in on_disk
 
-    def test_old_outcome_without_label_still_loads(self, patch_trinity_home: Path):
+    def test_old_outcome_without_label_still_loads(self, patch_trinity_home: Path, tmp_path, monkeypatch):
         """Forward compat: outcomes saved before §8.7 must still deserialize."""
-        from trinity_local.state_paths import council_outcomes_dir
+        from trinity_local.state_paths import council_outcomes_dir, made
         legacy_dict = {
             "council_run_id": "legacy-1",
             "bundle_id": "b1",
@@ -284,8 +284,11 @@ class TestRoutingLabelRoundtrip:
             "created_at": "2026-04-01T00:00:00Z",
             # No routing_label
         }
-        path = council_outcomes_dir() / "legacy-1.json"
+        path = made(council_outcomes_dir()) / "legacy-1.json"
         path.write_text(json.dumps(legacy_dict))
+        # A file or folder of that name where the program runs is not the council.
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "legacy-1").write_text("not a council")
         loaded = load_council_outcome("legacy-1")
         assert loaded.routing_label is None
         assert loaded.primary_provider == "claude"
@@ -447,8 +450,8 @@ class TestBareJsonBraceScan:
         assert label.confidence == "high"
 
     def test_bare_objects_scan_skips_object_without_winner(self):
-        from trinity_local.council_runtime import _bare_json_objects_with_winner
+        from trinity_local.council_runtime import _bare_verdicts
         text = '{"foo": {"bar": 1}} then {"winner": "claude", "x": {"y": 2}}'
-        objs = _bare_json_objects_with_winner(text)
+        objs = [text[i:j] for i, j in _bare_verdicts(text)[0]]
         assert len(objs) == 1
         assert '"winner"' in objs[0] and '"y": 2' in objs[0]

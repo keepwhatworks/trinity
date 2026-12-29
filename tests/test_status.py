@@ -5,6 +5,8 @@ import contextlib
 import json
 from unittest.mock import patch
 
+import pytest
+
 from trinity_local.commands.status import handle_status
 
 
@@ -23,7 +25,7 @@ class TestStatusCommand:
         # this the test took ~4s walking real state (40k+ transcripts);
         # with it the test runs in ~0.3s.
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        with patch("trinity_local.commands.status.state_dir") as mock_state:
+        with patch("trinity_local.commands.status.trinity_home") as mock_state:
             mock_state.return_value = tmp_path
             mock_state_dir = tmp_path / "test"
             mock_state_dir.mkdir()
@@ -61,7 +63,7 @@ class TestStatusCommand:
         # Same TRINITY_HOME isolation as the JSON variant — keeps the
         # test from probing real ~/.trinity/ state.
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        with patch("trinity_local.commands.status.state_dir") as mock_state:
+        with patch("trinity_local.commands.status.trinity_home") as mock_state:
             mock_state.return_value = tmp_path
             mock_state_dir = tmp_path / "test"
             mock_state_dir.mkdir()
@@ -109,7 +111,7 @@ class TestSoftDegradedSurfacing:
         from trinity_local.commands import status as status_mod
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
         with patch.object(status_mod, "run_doctor", lambda: DoctorReport(checks=checks)), \
-             patch.object(status_mod, "state_dir", lambda: tmp_path), \
+             patch.object(status_mod, "trinity_home", lambda: tmp_path), \
              patch.object(status_mod, "check_all_adapters", lambda: []):
             handle_status(Args(as_json=False))
         return capsys.readouterr().out
@@ -209,10 +211,11 @@ def test_status_says_when_the_history_was_last_read(tmp_path, monkeypatch):
 
     from trinity_local.commands.status import _lens_lines
     from trinity_local.incremental_ingest import INGEST_SOURCES
-    from trinity_local.state_paths import ingest_cursors_path
+    from trinity_local.state_paths import ingest_cursors_path, made
     monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
     monkeypatch.delenv("TRINITY_AUTOSCAN_DISABLED")
     assert not any("History:" in line for line in _lens_lines())
+    made(ingest_cursors_path().parent)
     for days, due in ((13, True), (0, False)):
         ingest_cursors_path().write_text(json.dumps(
             {s: {"last_mtime": 1.0, "scanned_at": time.time() - days * 86400} for s in INGEST_SOURCES}))
@@ -239,7 +242,7 @@ def test_core_is_renamed_in_the_home_in_use_and_never_deleted(tmp_path, monkeypa
     home.mkdir()
     (home / "core.md").write_text("You decide by cost.\n")
     text = "\n".join(_lens_lines())
-    assert f"mv '{home}/core.md' '{home}/core.md.old'" in text and "delete" not in text and "~/.trinity" not in text
+    assert f"mv -n '{home}/core.md' '{home}/core.md.old'" in text and "delete" not in text and "~/.trinity" not in text
     (home / "core.md").write_text("")
     assert "core.md" not in "\n".join(_lens_lines()), "an empty one is not what the chairman reads"
 
@@ -369,10 +372,68 @@ def test_a_folder_of_the_users_own_is_never_offered_for_deletion(tmp_path, monke
     from trinity_local.health_checks import _check_retired_dirs_reclaimable
     monkeypatch.setenv("HOME", str(tmp_path / "user"))
     monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "shared"))
-    for name in ("models/personal.dat", "cache/embeddings.jsonl", "cache/mine.txt", "task_sync/a.json", "evals/eval_1.json"):
+    for name in ("models/personal.dat", "cache/embeddings.jsonl", "cache/mine.txt", "task_sync/task_a.json", "evals/eval_1.json"):
         path = tmp_path / "shared" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("x")
     row = _check_retired_dirs_reclaimable()
     assert row.fix == f"rm -rf {tmp_path}/shared/task_sync"
     assert all(f"{n}/ " in row.detail for n in ("models", "cache", "evals")), "what is there is still named"
+
+
+# ── the sweep of 1.8.1 (2026-12-28) ─────────────────────────────────────────
+
+@pytest.mark.parametrize("vacuous, said", [(0, False), (2, True)])
+def test_the_verify_line_explains_only_tests_it_counts(vacuous, said):
+    from trinity_local.commands.status import verify_line
+    line = verify_line({"vacuous": vacuous, "measured_tests": 3, "runs": 1})
+    assert f"{vacuous} of 3 green tests" in line and ("do not show what it changed" in line) == said and ("true before it too" in line) == said
+
+
+def test_the_first_run_does_not_hide_a_store_that_cannot_be_read(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from trinity_local.commands.status import handle_status
+    home, _ = _labs(tmp_path, monkeypatch, {"claude": _member("claude"), "codex": _member("codex")})
+    (home / ".trinity" / "prompts" / "prompt_nodes.jsonl").mkdir(parents=True)
+    handle_status(SimpleNamespace(as_json=False))
+    out = capsys.readouterr().out
+    assert "First run" in out and "the store of your prompts cannot be read" in out and "1 gap" in out or "failing" in out
+
+
+def test_the_first_run_names_labs_that_only_the_settings_leave_out(tmp_path, monkeypatch, capsys):
+    """"Sign in to a second", to people signed in to all of them."""
+    _labs(tmp_path, monkeypatch, {"claude": _member("claude")})
+    rung = _json(capsys)["first_run"]
+    assert "no entry for codex" in rung["detail"] and "sign in" not in rung["detail"] and rung["fix"].startswith("trinity-local install --check")
+    from pathlib import Path
+
+    from trinity_local import setup_check
+    monkeypatch.setattr(setup_check, "agy_listed_models", lambda: [])
+    note, = [n for m in setup_check.run_check()["members"] if m["provider"] == "codex" for n in m["notes"] if "names no codex member" in n]
+    assert Path(note.split("; ")[1].removesuffix(" has an entry to copy")).is_file(), "and there it says where one is"
+    (tmp_path / "two").mkdir()
+    _labs(tmp_path / "two", monkeypatch, {"claude": _member("claude")}, ("claude",))
+    assert "sign in to a second" in _json(capsys)["first_run"]["detail"]
+
+
+@pytest.mark.parametrize("said, ok", [("0\n", True), ("warning: repository moved\n0\n", True), ("3\n", False), ("oops\n", True), ("", True)])
+def test_what_git_adds_to_its_count_is_no_crash(tmp_path, monkeypatch, said, ok):
+    from types import SimpleNamespace
+
+    from trinity_local import config, health_checks as H, runtime_env
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(config, "project_root", lambda: tmp_path)
+    monkeypatch.setattr(runtime_env, "run_with_runtime_env", lambda *a, **k: SimpleNamespace(returncode=0, stdout=said))
+    row = H._check_running_checkout()
+    assert row.ok is ok and (ok or "3 commits behind" in row.detail)
+
+
+def test_the_advice_reads_the_transcripts_first_where_nothing_reads_them_by_itself(tmp_path, monkeypatch):
+    from trinity_local import health_checks as H
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+    monkeypatch.setattr(H, "has_history", lambda: True)
+    monkeypatch.setenv("TRINITY_AUTOSCAN_DISABLED", "1")
+    assert H._check_prompts_seeded().fix.startswith("trinity-local ingest-recent && trinity-local lens ")
+    monkeypatch.setenv("TRINITY_AUTOSCAN_DISABLED", "0")
+    assert H._check_prompts_seeded().fix.startswith("trinity-local lens ")

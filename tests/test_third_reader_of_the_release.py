@@ -87,7 +87,7 @@ def test_a_brace_and_a_quotation_in_the_prose_do_not_hide_the_verdict():
 
 def test_an_approval_in_a_fence_with_windows_line_ends_counts():
     text = f'{F}json\r\n{{"votes": {{"c": "PASS"}}, "where": {{}}, "why": ""}}\r\n{F}'
-    assert verify._parse_votes(text, ["c"])[0] == {"c": True}
+    assert verify._parse_read(text, ["c"])[0] == {"c": True}
 
 
 def test_a_reading_given_as_a_json_list_loses_no_row():

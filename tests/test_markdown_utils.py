@@ -11,6 +11,11 @@ pipes (GFM semantics).
 """
 from __future__ import annotations
 
+import itertools
+import re
+
+import pytest
+
 from trinity_local.markdown_utils import (
     _is_table_row,
     _split_table_cells,
@@ -68,6 +73,17 @@ def test_plain_two_column_table_renders():
 
 
 # ---- General parser sanity (it had no coverage at all) ----
+
+
+@pytest.mark.parametrize("edges", ["| {} |", "{} |", "| {}"])
+def test_a_cell_stands_under_its_own_heading(edges):
+    """Whichever cells of a row are empty, and with or without the outer pipes: three columns stay three."""
+    for filled in itertools.product((True, False), repeat=3):
+        if not any(filled) or not edges.startswith("|") and not filled[0] or not edges.endswith("|") and not filled[2]:
+            continue        # an empty cell with no pipe on its other side cannot be seen
+        cells = [f"c{i}" if on else "" for i, on in enumerate(filled)]
+        table = "\n".join((edges.format("A | B | C"), "|---|---|---|", edges.format(" | ".join(cells))))
+        assert re.findall(r"<td>(.*?)</td>", render_markdown(table)) == cells, table
 
 
 def test_headings_and_paragraphs():

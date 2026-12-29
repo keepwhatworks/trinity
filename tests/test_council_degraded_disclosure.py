@@ -70,6 +70,26 @@ def test_a_healthy_council_says_so(patch_trinity_home, monkeypatch):
     assert o["degraded"] is False and "failed_members" not in o
 
 
+def test_plan_says_what_the_tool_says_about_who_answered(patch_trinity_home, monkeypatch, capsys):
+    """`plan` printed a normal decision over a council that had lost a lab; only the tool's answer said so."""
+    from types import SimpleNamespace
+
+    from trinity_local.commands import council as C
+    r = _council(patch_trinity_home, monkeypatch, claude_out="You're out of usage credits.")
+    told = _status(r.outcome.council_run_id)
+    monkeypatch.setattr(C, "run_council", lambda **k: r)
+    capsys.readouterr()
+    C.handle_council_launch(SimpleNamespace(task="pick one", task_positional=None, goal="", instructions="", context_file=None,
+                                            project_hint="", members=["claude", "codex"], primary_provider=None, cwd=".",
+                                            config=None, open_browser=False))
+    printed = json.loads(capsys.readouterr().out)
+    for key in ("member_count", "degraded", "failed_members", "degraded_notice"):
+        assert printed[key] == told[key], key
+    assert "claude" in told["degraded_notice"] and told["degraded_notice"] in C.format_verdict(r.outcome)
+    r.outcome.metadata = {}
+    assert "Only one lab answered (codex)" in C.format_verdict(r.outcome), "asked alone, it is still one voice"
+
+
 def _council_seq(home, monkeypatch, gemini_seq):
     """antigravity returns successive (stdout, stderr) pairs; counts dispatches."""
     from trinity_local.config import load_config

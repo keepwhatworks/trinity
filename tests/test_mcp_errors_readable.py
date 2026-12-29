@@ -31,7 +31,7 @@ def _body(result: types.CallToolResult) -> dict:
 
 
 def test_a_refusal_carries_its_message(patch_trinity_home):
-    body = _body(_call("verify", {"criteria": [], "diff": "x"}))
+    body = _body(_call("verify", {"criteria": [], "diff": "x", "cwd": "/"}))
     assert body["ok"] is False and "criteria" in body["error"] and body["code"] == 400
 
 

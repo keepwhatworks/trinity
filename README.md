@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/keepwhatworks/trinity/actions/workflows/test.yml/badge.svg)](https://github.com/keepwhatworks/trinity/actions/workflows/test.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![security](https://img.shields.io/badge/security-policy-green.svg)](SECURITY.md)
 [![stars](https://img.shields.io/github/stars/keepwhatworks/trinity?style=flat&logo=github&color=3f777c&label=stars)](https://github.com/keepwhatworks/trinity/stargazers)
 [![site](https://img.shields.io/badge/site-keepwhatworks.com-3f777c)](https://keepwhatworks.com)
@@ -39,12 +39,12 @@ You need at least one of `claude`, `codex` or `agy` signed in. Two give you a re
 
 | | |
 |---|---|
-| **STOP** | a relevant test is red. The test wins over any consensus. |
+| **STOP** | a relevant test is red. The test wins over any consensus. (One you marked `"blocking": false` is reported, and stops nothing.) |
 | **READ** | everything else, including a green test with unanimous approval. A person still reads it. |
 
 Trinity's MCP server tells your agent when each moment comes up. From a terminal: `trinity-local plan "..."` and `trinity-local verify --diff change.patch --criteria acceptance.json`.
 
-`acceptance.json` is a list of `{id, kind, statement, command?}`. A `test` criterion runs its command, the one your project already runs, and exit 0 is green. Each green test then reruns in a scratch copy with the change's source reverted: a test that stays green without the change never tested it, so it does not count, and the card says which ones. A `judgment` criterion goes to the readers, who cannot see each other or the test result. With `TRINITY_VERIFY_QUALITY=1` they also answer three advisory questions from the diff alone (does it re-implement something, does it fix the cause at the right depth, does it leave dead code), which never change the answer.
+`acceptance.json` is a list of `{id, kind, statement, command?}`. A `test` criterion runs its command, the one your project already runs, and exit 0 is green. When the diff is in git's format and changes more than tests, each green test then reruns in a scratch copy with the change's source reverted: a test that stays green without the change does not show that the change works, so it does not count, and the card says which ones. A `judgment` criterion goes to the readers, who cannot see each other or the test result. With `TRINITY_VERIFY_QUALITY=1` they also answer three advisory questions from the diff alone (does it re-implement something, does it fix the cause at the right depth, does it leave dead code), which never change the answer.
 
 ## What the numbers say, and what they don't
 
@@ -67,7 +67,7 @@ Everything lives under `~/.trinity/` as Markdown and JSON you can read, copy and
   machine. What a model reads, it reads through the CLIs *you* already signed in to, the same path
   as typing it there yourself, and only when you or your agent ask: a council sends your question, and to the
   lab that chairs it also the answers and, once you have a lens, its one-paragraph portrait of you and up to six
-  of its trade-offs; `verify` sends your diff, what you say it should do and any context given with it;
+  of its trade-offs (and to the next lab, when that one gives no verdict that can be read); `verify` sends your diff, what you say it should do and any context given with it;
   `trinity-local lens` sends a sample of what you typed, 80 prompts
   (`--sample-size` changes that) and up to 200 replies, each reply with the start of the model answer
   before it. A lens call goes to one of your labs, and to the next one when that lab gives no answer.
@@ -90,9 +90,9 @@ Everything lives under `~/.trinity/` as Markdown and JSON you can read, copy and
 
 **Is anything running in the background?** Only while one of your CLIs is open. The MCP server starts with it and exits when it closes, and about once a day it copies the prompts in your new transcripts, with the answers around them, into `~/.trinity/`; a read that was cut short, as the first one of a long history can be, goes on when you next use Trinity, half an hour later or more, or open a new session. There is no listening port.
 
-**A new model lands.** A new install starts its Gemini member on the newest model agy serves. An existing install keeps its model, and `install --check` names a newer Gemini, or the model Codex gives as the successor of yours. Switch with `trinity-local config --set providers.antigravity.model=<id>`.
+**A new model lands.** A new install starts its Gemini member on the newest model agy serves. An existing install keeps its model for as long as agy serves it (when it is gone, `install`, which every update runs, puts the newest in its place and says so), and `install --check` names a newer Gemini, or the model Codex gives as the successor of yours. Switch with `trinity-local config --set providers.antigravity.model=<id>`.
 
-**Verify is using up my plan.** Verify runs far more often than councils. Give a lab its own reader with `trinity-local config --set providers.<lab>.verify_model=<id>` (and `verify_effort=<level>`; for Gemini, only a model whose name ends in a level has one to change); councils keep the member's model. With `providers.<lab>.fallback_model=<id>`, a read that hits a usage limit retries once on that model, if it is another model and not another level of the same one, which shares the limit. The result names the model that answered. A reader that fails, or whose CLI answers with another model than the one asked for, counts as no read.
+**Verify is using up my plan.** Verify runs far more often than councils. Give a lab its own reader with `trinity-local config --set providers.<lab>.verify_model=<id>` (and `verify_effort=<level>`; for Gemini, only a model whose name ends in a level has one to change); councils keep the member's model. With `providers.<lab>.fallback_model=<id>`, a read that hits a usage limit retries once on that model, if it is another model and not another level of the same one, which shares the limit. The result names the model that answered, or the one that was asked when the CLI does not say. A reader that fails, or whose CLI answers with another model than the one asked for, counts as no read.
 
 **Won't a lab just build this?** Anthropic can't recommend ChatGPT. OpenAI can't recommend Claude. Google can't recommend either. The constraint is commercial, not technical, so this layer has to come from outside the labs.
 
@@ -140,7 +140,7 @@ For **Claude Code** (`~/.claude.json`), **Cursor** (`~/.cursor/mcp.json`), **Ant
 }
 ```
 
-For **Codex CLI**, append to `~/.codex/config.toml`:
+For **Codex CLI**, append to `~/.codex/config.toml` (or `config.toml` in the folder you set as `CODEX_HOME`):
 
 ```toml
 [mcp_servers.trinity-local]
@@ -151,6 +151,8 @@ tool_timeout_sec = 1800
 
 Without `tool_timeout_sec` Codex cuts a council off after 300 seconds.
 
+If you keep Trinity's files in a folder of your own (`TRINITY_HOME`), the entry has to say so, as `install-mcp` does: an agent does not always pass on what your terminal set. In JSON that is `"env": {"TRINITY_HOME": "/your/folder"}`, and for Codex `env = { TRINITY_HOME = "/your/folder" }`.
+
 Local models are not auto-discovered. An Ollama or MLX model can be configured as a provider in `~/.trinity/config.json`; it does not join the default council.
 
 ## More
@@ -160,4 +162,4 @@ Local models are not auto-discovered. An Ollama or MLX model can be configured a
 - [What it sends, and how to turn it off](docs/telemetry-spec.md)
 - [Contributing](CONTRIBUTING.md) and [security](SECURITY.md)
 
-This is `v<!-- canonical:version -->1.8.0<!-- /canonical -->`. MIT licensed: see [`LICENSE`](LICENSE).
+This is `v<!-- canonical:version -->1.8.1<!-- /canonical -->`. MIT licensed: see [`LICENSE`](LICENSE).

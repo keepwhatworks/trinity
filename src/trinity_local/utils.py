@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import threading
 import re
+import shutil
 import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 # Standing constraint #43102d25 — error strings that reach a user-facing surface
@@ -28,7 +31,12 @@ _PY_EXC_RX = re.compile(
 )
 
 
-_TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[\]PX^_].*?(?:\x1b\\|\x07)|\x1b[=>]|[\x00-\x08\x0b-\x1f\x7f-\x9f]", re.DOTALL)
+_TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[\]PX^_][^\x07\x1b]*(?:\x1b\\|\x07)|\x1b[=>]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def counted(n: int, one: str, many: str = "") -> str:
+    """"1 claim", "3 claims"; `many` for a word that takes more than an s."""
+    return f"{n:,} {one if n == 1 else many or one + 's'}"
 
 
 def for_terminal(text: str) -> str:
@@ -65,31 +73,66 @@ def safe_error_message(raw: object, *, fallback: str = "the command failed") -> 
     return text or fallback
 
 
+def in_words(exc: BaseException) -> str:
+    """An error for a person: what the system says and the file, without Python's number for it."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror + (f": {exc.filename}" if exc.filename else "")
+    return str(exc) or type(exc).__name__
+
+
 def now_iso() -> str:
     """The current UTC time as an ISO 8601 string with second precision."""
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def parsed_json(text: str) -> Any:
+    """What the text holds, or None when it is no JSON. A number of thousands of digits and a value nested a thousand deep are
+    JSON, and Python refuses both with errors of their own: one such line cost a whole transcript, and one such file the
+    start of the server."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _open_private(path: Path, flags: int) -> int:
+    """Open a file of Trinity's, made for this account only whatever the folder and the umask allow. One that an earlier
+    version left readable for others is closed too."""
+    fd = os.open(path, flags | os.O_CREAT, 0o600)
+    if os.fstat(fd).st_mode & 0o077:
+        with contextlib.suppress(OSError):      # a drive that keeps no modes says so by refusing
+            os.chmod(path, 0o600)
+    return fd
+
+
 @contextlib.contextmanager
 def file_lock(path: Path, wait_s: float = 0.0) -> Iterator[bool]:
-    """Yields whether this process holds the lock. The system lets go of it when the process ends, however it ends."""
+    """Yields whether this process holds the lock: on a file of its own, or on a folder, where it leaves nothing behind.
+    The system lets go of it when the process ends, however it ends."""
+    from .state_paths import made
+    made(path.parent)           # with a lock or without: the caller writes there next
     try:
         import fcntl
     except ImportError:         # native Windows: no lock, so nobody is turned away
         yield True
         return
     until = time.monotonic() + wait_s
-    with path.open("a") as fh:
+    fd = os.open(path, os.O_RDONLY) if path.is_dir() else _open_private(path, os.O_WRONLY | os.O_APPEND)
+    try:
         while True:
             try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError:
+            except BlockingIOError:
                 if time.monotonic() >= until:
                     yield False
                     return
                 time.sleep(0.05)
+            except OSError:     # a drive that has no locks: as on Windows, "somebody else has it" would be said forever
+                break
         yield True
+    finally:
+        os.close(fd)
 
 
 def autoscan_disabled() -> bool:
@@ -100,19 +143,23 @@ def autoscan_disabled() -> bool:
 
 def stable_id(prefix: str, *parts: str) -> str:
     """Derive a deterministic short ID from a prefix and variable-length key parts."""
-    digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha1("|".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
     return f"{prefix}_{digest}"
 
 
 def append_private_line(path: Path, line: str) -> None:
-    """Append one line to a file only this account can read, whatever the folder allows. A file an
-    earlier version left readable is closed too."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        if os.fstat(f.fileno()).st_mode & 0o077:
-            os.chmod(path, 0o600)
-        f.write(line + "\n")
+    """Append one line to a file only this account can read. When a crash cut the last line short, the new one does not
+    join it: both were lost."""
+    from .state_paths import made
+    made(path.parent)
+    with os.fdopen(_open_private(path, os.O_RDWR | os.O_APPEND), "ab+") as f:
+        f.write((after_a_cut_line(f) + line + "\n").encode("utf-8"))
+
+
+def after_a_cut_line(f: Any) -> str:
+    """A line end when the file, open to read and append in bytes, does not end with one."""
+    size = f.seek(0, os.SEEK_END)
+    return "\n" if size and (f.seek(size - 1), f.read(1))[1] != b"\n" else ""
 
 
 def codex_home() -> Path:
@@ -132,11 +179,20 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
     The tmp name carries the process and the thread, so two concurrent
     writers never share a tmp file. Last-rename
     wins on the target path, but each writer's bytes were complete.
+
+    Only this account may read what is made: a council's texts lay open to others in a state folder that was there
+    before with a wider mode. A file outside that folder is not Trinity's, and keeps the mode it has.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    from .config import trinity_home
+    from .state_paths import made
+    made(path.parent)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
     try:
-        tmp.write_text(content, encoding=encoding)
+        tmp.unlink(missing_ok=True)
+        with os.fdopen(_open_private(tmp, os.O_WRONLY | os.O_EXCL), "w", encoding=encoding) as f:       # never through a link that lies there
+            if trinity_home() not in path.parents and path.exists():
+                shutil.copymode(path, tmp)
+            f.write(content)
         tmp.replace(path)
     finally:
         # If the rename failed, clean up the leftover tmp so the dir
@@ -146,3 +202,28 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
                 tmp.unlink()
             except OSError:
                 pass
+
+
+def write_new(path: Path, content: str) -> bool:
+    """Make a file whole, for this account only; False when there is one already, and that one stays. Opened first and
+    then written, it lay empty for a moment: another command read it as broken, and one that was stopped left it so."""
+    from .state_paths import made
+    made(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.unlink(missing_ok=True)
+        with os.fdopen(_open_private(tmp, os.O_WRONLY | os.O_EXCL), "w", encoding="utf-8") as f:       # never through a link that lies there
+            f.write(content)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError:             # a drive that has no links
+            try:
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                    f.write(content)
+            except FileExistsError:
+                return False
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)

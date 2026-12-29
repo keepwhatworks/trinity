@@ -107,7 +107,7 @@ class Smoke:
 
     def run(self, argv: list[str], *, expect: int = 0, timeout: int = 180, stdin: str = ""):
         r = subprocess.run(argv, cwd=self.home, env=self.env, capture_output=True, text=True,
-                           timeout=timeout, input=stdin)
+                           timeout=timeout, input=stdin, check=False)
         return r, r.returncode == expect and "Traceback (most recent call last)" not in r.stderr
 
     def check(self, label: str, ok: bool, detail: str = "") -> None:
@@ -167,7 +167,7 @@ class Smoke:
             before = self._files_outside_trinity_home()
             try:
                 r = subprocess.run(argv, cwd=self.home, env=self.env, capture_output=True, text=True,
-                                   timeout=SWEEP_TIMEOUT, stdin=subprocess.DEVNULL)
+                                   timeout=SWEEP_TIMEOUT, stdin=subprocess.DEVNULL, check=False)
                 ok = "Traceback (most recent call last)" not in r.stderr
                 detail = "" if ok else r.stderr.strip()[-300:]
             except subprocess.TimeoutExpired:
@@ -187,12 +187,12 @@ class Smoke:
             argv = [SANDBOX_EXEC, "-p", NO_NETWORK, *argv]
         proc = subprocess.Popen(argv, cwd=self.home,
                                 env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True)
+                                stderr=subprocess.DEVNULL, bufsize=0)      # select() sees no line a buffer holds
         assert proc.stdin is not None and proc.stdout is not None
         stdin, stdout = proc.stdin, proc.stdout
 
         def call(msg, timeout=60):
-            stdin.write(json.dumps(msg) + "\n")
+            stdin.write((json.dumps(msg) + "\n").encode())
             stdin.flush()
             end = time.monotonic() + timeout
             while True:
@@ -213,7 +213,7 @@ class Smoke:
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "wheel-smoke", "version": "1"}}})
             self.check("mcp: initialize", bool(init and "result" in init))
-            stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            stdin.write(b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n')
             stdin.flush()
             tools = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             names = sorted(t["name"] for t in (tools or {}).get("result", {}).get("tools", []))

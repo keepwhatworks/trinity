@@ -15,7 +15,7 @@ import pytest
 from trinity_local import incremental_ingest as II
 from trinity_local import watch_runtime
 from trinity_local.incremental_ingest import ingest_recent, last_full_read
-from trinity_local.prompt_store import read_prompts
+from trinity_local.prompt_store import Stored, read_prompts, stored_prompts
 from trinity_local.registry import INGEST_SOURCES
 from trinity_local.state_paths import ingest_cursors_path
 
@@ -208,7 +208,7 @@ def test_giving_up_on_unreadable_files_is_said(home, monkeypatch, capsys):
     monkeypatch.setattr(II, "_MAX_UNREAD", 2)
     ingest_recent(sources=["claude"])
     said = capsys.readouterr().err
-    assert len(_entry("claude")["unread"]) == 2 and "1 claude transcripts could not be read" in said and str(paths[0]) in said
+    assert len(_entry("claude")["unread"]) == 2 and "1 claude transcript could not be read" in said and str(paths[0]) in said
 
 
 def test_a_file_that_changes_during_the_pass_does_not_carry_the_cursor_past_the_rest(home, monkeypatch):
@@ -243,7 +243,7 @@ def test_a_large_batch_with_one_time_is_read_a_part_at_a_time(home, monkeypatch)
 def test_loading_the_store_does_not_use_up_the_deadline(home, monkeypatch):
     _session(home, "s1", "read all the same")
     clock = [0.0]
-    monkeypatch.setattr(II, "stored_prompts", lambda: clock.__setitem__(0, 99.0) or {})
+    monkeypatch.setattr(II, "stored_prompts", lambda: clock.__setitem__(0, 99.0) or Stored())
     monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
     assert ingest_recent(sources=["claude"], deadline_s=5).added == 1
 
@@ -335,8 +335,9 @@ def test_last_full_read_is_the_stalest_source(home):
     assert last_full_read() == now - len(INGEST_SOURCES) + 1
 
 
-@pytest.mark.parametrize("bad", ["[1, 2]", "null", "{oops", '{"claude": 1500.0}',
-                                 '{"claude": {"last_mtime": "x", "scanned_at": [], "drained_size": "y"}}'])
+@pytest.mark.parametrize("bad", ["[1, 2]", "null", "{oops", '{"claude": 1500.0}', "[" * 200_000, '{"claude": {"last_mtime": 1' + "0" * 5000 + "}}",
+                                 '{"claude": {"last_mtime": "x", "scanned_at": [], "drained_size": "y"}}'],
+                         ids=["a list", "null", "broken", "a number for a source", "deep nesting", "long number", "wrong types"])
 def test_a_damaged_cursor_file_means_reading_again_from_the_start(home, bad):
     _session(home, "s1", "still read after the damage")
     _seed_cursors(bad)
@@ -354,3 +355,117 @@ def test_the_command_reads_the_named_sources_or_all_of_them(home, capsys):
     assert _texts() == ["typed at the terminal"]
     argv = ["ingest-recent"] + [a for s in INGEST_SOURCES for a in ("--source", s)]
     assert build_parser().parse_args(argv).sources == list(INGEST_SOURCES)
+
+
+# ---- a pass that is stopped, and a store from before an update (release sweep of 1.8.1, 2026-12-28) ----
+
+class _Stopped(BaseException):
+    """As a signal would: nothing after it runs."""
+
+
+def _stop_at(monkeypatch, n: int, seconds_each: float) -> list[str]:
+    """Each file takes that long to read, and the pass is stopped at the n-th. Returns what is read, as it is read."""
+    real, clock, read = watch_runtime._parse_source_path, [0.0], []
+
+    def slow(source, path):
+        if len(read) == n:
+            raise _Stopped
+        read.append(path.stem)
+        clock[0] += seconds_each
+        return real(source, path)
+    monkeypatch.setattr(watch_runtime, "_parse_source_path", slow)
+    monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
+    return read
+
+
+def test_a_pass_that_is_stopped_goes_on_where_it_was(home, monkeypatch):
+    """The place was written down only at the end of all sources: a `plan` that ended first began again at the oldest file."""
+    for i in range(6):
+        _session(home, f"s{i}", f"prompt number {i} of the backlog", mtime=1000.0 + i)
+    first = _stop_at(monkeypatch, 4, seconds_each=3.0)
+    with pytest.raises(_Stopped):
+        ingest_recent(sources=["claude"], deadline_s=300)
+    assert first == ["s0", "s1", "s2", "s3"] and "scanned_at" not in _entry("claude")
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TRINITY_HOME", str(home / ".trinity"))
+    again = ingest_recent(sources=["claude"])
+    assert (again.added, again.skipped_existing) == (2, 0) and len(_texts()) == 6
+
+
+def test_a_source_that_is_done_stays_done_when_the_next_one_is_stopped(home, monkeypatch):
+    _session(home, "s1", "read in a moment")
+    codex = home / ".codex" / "sessions" / "rollout-a.jsonl"
+    codex.parent.mkdir(parents=True)
+    codex.write_text("{}")
+    _stop_at(monkeypatch, 1, seconds_each=0.0)
+    with pytest.raises(_Stopped):
+        ingest_recent(sources=["claude", "codex"], deadline_s=300)
+    assert "scanned_at" in _entry("claude")
+
+
+def test_a_source_that_is_slow_to_list_is_read_one_file_at_a_time(home, monkeypatch):
+    for i in range(3):
+        _session(home, f"s{i}", f"number {i} of a long list", mtime=1000.0 + i)
+    real, clock = watch_runtime.recent_files, [0.0]
+
+    def slow(*args):
+        clock[0] += 10.0
+        return real(*args)
+    monkeypatch.setattr(watch_runtime, "recent_files", slow)
+    monkeypatch.setattr(II.time, "monotonic", lambda: clock[0])
+    assert [ingest_recent(sources=["claude"], deadline_s=5).added for _ in range(4)] == [1, 1, 1, 0]
+
+
+def test_an_unread_file_with_the_time_of_a_read_one_is_seen(home):
+    """`status` said there was no history beside a transcript that the next pass read."""
+    assert not II.anything_unread()
+    path = _session(home, "a", mtime=1000.0)
+    ingest_recent(sources=["claude"])
+    assert not II.anything_unread()
+    _session(home, "b", "its sibling, same mtime", mtime=1000.0)
+    assert II.anything_unread()
+    ingest_recent(sources=["claude"])
+    assert not II.anything_unread()
+    path.write_text(_line("user", "typed in the same second", "a", 0))
+    os.utime(path, (1000.0, 1000.0))
+    assert II.anything_unread() and ingest_recent(sources=["claude"]).added == 1
+
+
+@pytest.mark.parametrize("at", ["-1e99", "NaN", "1e99"])
+def test_a_time_that_is_none_is_no_time_of_a_reading(home, at):
+    _seed_cursors("{" + ", ".join(f'"{s}": {{"scanned_at": {at}}}' for s in INGEST_SOURCES) + "}")
+    assert last_full_read() is None
+
+
+@pytest.mark.parametrize("last", ["Working on it. Done: the walls stay.", "Done."])
+def test_the_last_answer_is_stored_and_an_earlier_one_does_not_come_back(home, last):
+    """A pass that came while the model was at work kept its first words for good, also when the answer was a shorter one."""
+    now = time.time()
+    for n, answer in enumerate(("Working on it", last, "Working on it")):
+        path = home / ".claude" / "projects" / "proj" / "s1.jsonl"
+        path.write_text(_line("user", "keep the walls", "s1", 0) + _line("assistant", answer, "s1", 1))
+        os.utime(path, (now + n, now + n))
+        assert ingest_recent(sources=["claude"]).added == (n < 2)
+    assert [node.following_assistant_text for node in read_prompts()] == [last]
+
+
+def test_a_prompt_that_gets_another_number_is_not_stored_again(home, monkeypatch):
+    """An id holds the number of the prompt. A message before it that counted as no prompt then (a council's question, which
+    is remembered for a week), and does now, gave every later prompt of the conversation a second row."""
+    from trinity_local import ingest
+    real, dropped = ingest._is_user_facing_prompt, ["the question a council was asked"]
+    monkeypatch.setattr(ingest, "_is_user_facing_prompt", lambda m, **k: m.text not in dropped and real(m, **k))
+    prompts = ("the question a council was asked", "keep the walls", "yes", "drop the walls", "yes")
+    now = time.time()
+    _session(home, "s1", *prompts, mtime=now - 9)
+    assert ingest_recent(sources=["claude"]).added == 4
+    before = {n.id: n.text for n in read_prompts()}
+    dropped.clear()
+    _session(home, "s1", *prompts, mtime=now - 5)
+    assert ingest_recent(sources=["claude"]).added == 1
+    after = {n.id: n.text for n in read_prompts()}
+    assert before.items() <= after.items() and sorted(after.values()) == sorted(prompts)
+    _session(home, "s1", *prompts, "yes", mtime=now)
+    assert ingest_recent(sources=["claude"]).added == 1, "typed once more, it is one more prompt"
+    assert len(stored_prompts().versions) == 6

@@ -1,11 +1,13 @@
 """Handlers for telemetry settings and inspection."""
 from __future__ import annotations
 
+import argparse
 import json
 
 from ..telemetry import (
     disable_telemetry,
     enable_telemetry,
+    TelemetrySettings,
     load_telemetry_settings,
     reset_share_install_id,
     sends_events,
@@ -13,7 +15,7 @@ from ..telemetry import (
 )
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     show = subparsers.add_parser("telemetry-show", help="Show telemetry settings and where events go")
     show.add_argument("--wire", action="store_true",
                       help="Show the exact bytes of each event, with example values, and what stays local")
@@ -30,14 +32,15 @@ def register(subparsers):
     reset.set_defaults(handler=handle_telemetry_reset_id)
 
 
-def handle_telemetry_show(args):
+def handle_telemetry_show(args: argparse.Namespace) -> None:
     settings = load_telemetry_settings()
     if getattr(args, "wire", False):
-        return _print_wire(settings)
+        _print_wire(settings)
+        return
     print(json.dumps({"settings": settings.to_dict(), "destination": telemetry_destination()}, indent=2))
 
 
-def _print_wire(settings) -> None:
+def _print_wire(settings: TelemetrySettings) -> None:
     """The literal outbound payload, beside the things that never leave.
 
     A privacy guarantee nobody can inspect is a promise, not a property. This
@@ -77,16 +80,16 @@ def _print_wire(settings) -> None:
           "telemetry-reset-id starts a new anonymous id)")
 
 
-def handle_telemetry_enable(args):
+def handle_telemetry_enable(args: argparse.Namespace) -> None:
     settings = enable_telemetry(share_usage_events=not args.without_usage_events)
     print(json.dumps({"settings": settings.to_dict()}, indent=2))
 
 
-def handle_telemetry_disable(args):
+def handle_telemetry_disable(_args: argparse.Namespace) -> None:
     settings = disable_telemetry()
     print(json.dumps({"settings": settings.to_dict()}, indent=2))
 
 
-def handle_telemetry_reset_id(args):
+def handle_telemetry_reset_id(_args: argparse.Namespace) -> None:
     settings = reset_share_install_id()
     print(json.dumps({"settings": settings.to_dict()}, indent=2))

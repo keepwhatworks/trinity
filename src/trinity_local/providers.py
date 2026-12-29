@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any, TYPE_CHECKING
 
 import re
 import subprocess
@@ -9,10 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .children import Stopped
-from .config import _CLI_OF_BINARY, ProviderConfig, _binary, _cli_of
+from .config import ProviderConfig, _binary, _cli_of, knows_program, trinity_command
 from .provider_quota import exhausted, limit_lifted, usage_wall
 from .runtime_env import run_with_runtime_env, which_on_runtime_path
 from .utils import for_terminal
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable
+    from .config import AppConfig
 
 
 # Defense-in-depth ceiling for any single provider invocation. The real bug
@@ -62,17 +67,21 @@ class ProviderResult:
     # token breakdown under `--output-format json`; codex states a token total
     # on stderr; agy states nothing. None means "the CLI did not say", never
     # zero -- a zero here would read as free (2026-09-03, plan item 1B).
-    usage: dict | None = None
+    usage: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        # Here, where every run of a lab's program ends: its words go to a terminal, a page, a record and other labs.
+        self.stdout, self.stderr = for_terminal(self.stdout or ""), for_terminal(self.stderr or "")
 
 
 class ProviderError(RuntimeError):
     pass
 
 
-_MODEL_ECHO = re.compile(r"(?im)^\s*model:\s*([A-Za-z0-9][\w.\-]*)\s*$")
+_MODEL_ECHO = re.compile(r"(?im)^[ \t]*model:[ \t]*([A-Za-z0-9][\w.\-]*)[ \t]*$")
 
 
-def _claude_envelope(s: str) -> dict | None:
+def _claude_envelope(s: str) -> dict[str, Any] | None:
     """The result object Claude Code printed: the whole output, or a line of its own among notices before or after
     it. On a line of its own it must say it is one (`"type": "result"`): an answer in plain text may end with a
     JSON example, and unwrapping that turned "I vote FAIL" into the PASS it quoted. An answer may be JSON too, so
@@ -81,17 +90,17 @@ def _claude_envelope(s: str) -> dict | None:
     for i, text in enumerate([s, *map(str.strip, reversed(s.splitlines()))]):
         try:
             d = _json.loads(text) if text.startswith(("{", "[")) else None
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(d, list):
             d = d[-1] if d else None
         if isinstance(d, dict) and (d.get("type") == "result" or i == 0 and (
-                "result" in d or "is_error" in d and isinstance(d.get("errors"), list))):
+                "result" in d or "is_error" in d and (isinstance(d.get("errors"), list) or isinstance(d.get("error"), str)))):
             return d
     return None
 
 
-def parse_claude_json(stdout: str | None) -> dict | None:
+def parse_claude_json(stdout: str | None) -> dict[str, Any] | None:
     """Unwrap `claude -p --output-format json`, or None if this is not that.
 
     Returns `{text, usage, model}`. `text` is the `result` field, which is where
@@ -113,11 +122,13 @@ def parse_claude_json(stdout: str | None) -> dict | None:
             or str(d.get("subtype")).startswith("error")
         text = d.get("result")
         if failed:
-            errors = d.get("errors") if isinstance(d.get("errors"), list) else []
+            listed = d.get("errors")
+            errors = listed if isinstance(listed, list) else [d["error"]] if isinstance(d.get("error"), str) else []
             # Marked as errors: what stopped the run is read from them, not from a partial answer about limits.
             text = "\n".join([str(text), *(f"ERROR: {e}" for e in errors if e)]) if text else \
                 "; ".join(str(e) for e in errors if e) or str(d.get("subtype") or "failed, no reason given")
-        u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+        stated = d.get("usage")
+        u = stated if isinstance(stated, dict) else {}
         usage = {
             "cost_usd": d.get("total_cost_usd"),
             "input_tokens": u.get("input_tokens"),
@@ -144,7 +155,7 @@ def parse_claude_json(stdout: str | None) -> dict | None:
         model = None
         mu = d.get("modelUsage")
         if isinstance(mu, dict) and mu:
-            def _out_tokens(v):
+            def _out_tokens(v: object) -> float:
                 n = v.get("outputTokens") if isinstance(v, dict) else 0
                 return n if isinstance(n, (int, float)) else 0      # a count this cannot read must not hide `failed`
             # AND "MOST TOKENS" IS ALSO A GUESS. Replacing first-in-dict with
@@ -171,10 +182,10 @@ def parse_claude_json(stdout: str | None) -> dict | None:
         return None
 
 
-_CODEX_TOKENS = re.compile(r"tokens\s+used\s*[\r\n]+\s*(\d[\d,]*)", re.I)
+_CODEX_TOKENS = re.compile(r"tokens\s+used\s*[\r\n]+\s*(\d[\d,]{0,30})(?![\d,])", re.I)
 
 
-def parse_codex_usage(blob: str | None) -> dict | None:
+def parse_codex_usage(blob: str | None) -> dict[str, Any] | None:
     """codex prints `tokens used` then a comma-grouped total. No cost figure.
 
     Returns cost_usd=None rather than multiplying tokens by a price nobody
@@ -206,6 +217,8 @@ def parse_model_echo(stderr: str | None) -> str | None:
 class BaseProvider:
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
+
+    clean_completion: bool = False
 
     def run(self, prompt: str, cwd: Path) -> ProviderResult:
         raise NotImplementedError
@@ -249,10 +262,8 @@ class BaseProvider:
             # The partial output arrives as BYTES even in text mode, and was discarded. It is
             # kept in the failure detail, not used as the answer: a reply cut off mid-thought
             # must not reach the chairman as if it were complete.
-            partial = exc.stdout or b""
-            if isinstance(partial, bytes):
-                partial = partial.decode("utf-8", "replace")
-            partial = partial.strip()
+            raw: bytes | str = exc.stdout or b""
+            partial = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw).strip()
             detail = f"Timed out after {elapsed:.1f}s"
             if partial:
                 detail += f"; partial output: {partial[:300]}"
@@ -268,14 +279,15 @@ class BaseProvider:
         # codex prints the prompt back on stderr, where the failure readers look: a diff that mentions a rate
         # limit then parked the lab, and a prompt that says `model: x` named the model.
         for part in (*command, prompt):
-            if len(part) >= 40:
-                err = err.replace(part.strip(), "(the prompt)")
+            printed = part.replace("\r\n", "\n").replace("\r", "\n").strip()       # as it is read back: with plain line ends, and nothing else changed
+            if len(printed) >= 40:
+                err = err.replace(printed, "(the prompt)")
         usage = None
         model_echo = parse_model_echo(err) if _cli_of(self.config) == "codex" else None      # no other CLI says it there
         # claude answers in JSON when asked to; unwrap it back to prose so every
         # existing consumer of stdout is unaffected, and keep the cost and the
         # model it reports. A parse miss keeps raw stdout untouched.
-        parsed = parse_claude_json(out) if _cli_of(self.config) == "claude" else None
+        parsed = parse_claude_json(for_terminal(out)) if _cli_of(self.config) == "claude" else None      # colours around it hide it
         rc = completed.returncode
         if parsed is not None:
             # The envelope parsed, so its `result` IS the answer, empty or not; the
@@ -418,86 +430,13 @@ def settings_model(config: ProviderConfig) -> str | None:
     return None
 
 
-def _effective_effort(config: ProviderConfig) -> str | None:
-    """Return the configured reasoning/thinking effort level.
+def run_effort(config: ProviderConfig) -> str | None:
+    """The reasoning effort a run of this provider gets, for its command line and for the record.
 
-    Per-provider valid values (we pass through verbatim — the CLI itself
-    validates):
-      - claude:       low / medium / high / xhigh / max (CLI flag --effort)
-      - codex:        none / low / medium / high / xhigh
-                      (-c model_reasoning_effort=<level>; xhigh added with
-                      GPT-5.5 in Codex CLI 0.124+; "minimal" deprecated in
-                      favor of "none"/"low" depending on the CLI version)
-      - antigravity:  NONE at CLI invocation time — agy CLI exposes no flag.
-                      The user picks via agy's `/model` slash command, which
-                      persists to ~/.gemini/antigravity-cli/settings.json and
-                      sticks across sessions. Trinity reads that file to
-                      display the active model+effort, but can't set it
-                      programmatically per-council (no CLI flag).
-
-    Trinity stores this on ProviderConfig.effort. agy users set it via
-    `/model` inside agy; the live council card reads back the persisted
-    selection so the chip shows the actual model+effort, not a guess.
-
-    An explicit `-c model_reasoning_effort=<level>` in config.args WINS over
-    config.effort at dispatch time (CodexProvider skips its own append when
-    args already carry the override), so it must win here too — otherwise
-    every surface that stamps identity (eval results' target_effort, the
-    #239 triple) records an effort the CLI never ran. Found 2026-07-03: a
-    config with args `-c model_reasoning_effort="xhigh"` + effort "high"
-    dispatched xhigh but stamped high, corrupting cross-run comparability.
+    agy takes no flag: the level is the end of the model's name. Claude and Codex are started with `config.effort`;
+    the loader lifts one written in their args into it (config._reconcile_effort_arg). None: the program's own default.
     """
-    args = config.args or []
-    for i, a in enumerate(args):
-        if a == "-c" and i + 1 < len(args) and "model_reasoning_effort" in str(args[i + 1]):
-            _, _, value = str(args[i + 1]).partition("=")
-            value = value.strip().strip('"').strip("'")
-            if value:
-                return value
-    return config.effort
-
-
-def effort_provenance(config: ProviderConfig) -> str:
-    """How trustworthy is the effort string this run will record?
-
-    The model got this ladder first (`model_provenance`) after a window of
-    Flash councils filed under 3.1 Pro. Effort had the same defect and no
-    ladder: the founder's feedback doc (v3, 2026-08-24) reports a council that
-    recorded "high" and ran xhigh, and the 2026-07-03 note on
-    `_effective_effort` documents the same shape from the args-override side.
-
-      pinned      argv enforces it. claude gets --effort injected; codex gets
-                  -c model_reasoning_effort appended (or carries it in args,
-                  which _effective_effort already treats as authoritative).
-      configured  Trinity's config string, with NO enforcement at dispatch.
-                  antigravity: agy exposes no effort flag — the user's /model
-                  selection inside agy decides, and config.effort is a label
-                  that can drift from it silently.
-      unknown     no effort recorded at all.
-
-    ANTIGRAVITY MOVED 2026-09-11, and this ladder had gone stale the same way
-    `injects_model_flag` had for codex. agy still exposes no effort FLAG, but
-    Trinity now injects `--model`, and agy's level lives INSIDE the SKU
-    (`gemini-3.8-flash-high`). So the level is enforced at dispatch after all --
-    by the model string rather than by a flag -- and reading `configured` there
-    understated a row that argv actually pins.
-
-    It is pinned only when the SKU really carries a level AND the config's
-    effort field AGREES with it. A field saying `low` beside a `-high` SKU is
-    not a weaker guarantee, it is a MISLABEL: the row would record `low` for a
-    dispatch that runs high. Nothing guarded that before; it reads `mismatch`
-    now, which is louder than `configured` and is meant to be.
-    """
-    if config is None or not _effective_effort(config):
-        return "unknown"
-    cli = _cli_of(config)
-    if cli in ("claude", "codex"):
-        return "pinned"
-    if cli == "antigravity" and injects_model_flag(config):
-        sku_level = sku_effort(getattr(config, "model", None))
-        if sku_level:
-            return "pinned" if sku_level == str(_effective_effort(config)).lower() else "mismatch"
-    return "configured"
+    return sku_effort(config.model) if _cli_of(config) == "antigravity" else config.effort
 
 
 # The effort levels agy encodes in a model SKU. Conservative on purpose: an
@@ -529,24 +468,24 @@ def is_model_substitution(requested: str | None, echoed: str | None) -> bool:
     council looks complete: three answers, one of them from a model nobody
     chose, and the ledger cell keyed to whatever answered.
 
-    A longer, more specific echo (a dated build, a level) or a shorter, coarser one (a
-    family name) is the SAME model identified differently, and must not trip
+    A longer, more specific echo (a dated build, a level) is the SAME model identified differently, and must not trip
     this -- a guard that fires on aliasing would fail every healthy council. So the names are compared
-    part by part: the version has to be the same number (`gpt-5.1` is not `gpt-5.10`, nor `gpt-5`), a word in the
-    echo that was not asked for is another model (`gpt-5` answered by `gpt-5-mini`), and so is a size that is
-    missing from it. An alias without a number (`opus`) names a family, so any model of that family answers it.
+    part by part: the version has to be the same number (`gpt-5.1` is not `gpt-5.10`, nor `gpt-5`), and a word that is
+    in one and not in the other is another model (`gpt-5` answered by `gpt-5-mini`, `gpt-6.2-sol` by `gpt-6.2`). A name
+    without a number (`opus`), asked for or echoed, names a family, so any model of that family is it.
     """
     asked, answered = _model_parts(requested), _model_parts(echoed)
-    if not any(asked) or not any(answered) or asked == (frozenset({"default"}), ()):
+    if not any(asked) or not any(answered) or not asked[1] and asked[0] <= _CLAUDE_CODE_PICKS:
         return False          # nothing to compare is not evidence of a swap
     (words, version), (echo_words, echo_version) = asked, answered
     if not version and (alias := next((f for f in _CLAUDE_FAMILIES if any(f in w for w in words)), None)):
         return alias not in echo_words
     if version and echo_version and version != echo_version:
         return True
-    return bool(echo_words - words or (words - echo_words) & _SIZES)
+    return bool(echo_words - words or words - echo_words and (echo_version or (words - echo_words) & _SIZES))
 
 
+_CLAUDE_CODE_PICKS = frozenset({"default", "best", "opusplan"})       # names for which Claude Code chooses the model itself
 _CLAUDE_FAMILIES = ("opus", "sonnet", "haiku", "fable")
 _SIZES = frozenset({"mini", "nano", "micro", "lite", "pro", "max", "turbo"})
 # What a CLI may leave out or add without meaning another model: the maker, a build, a context size, a level.
@@ -554,7 +493,7 @@ _MODEL_NOISE = re.compile(r"\[?\d+[mk]\]?\b|\bv\d+\b|\b20\d\d-\d\d-\d\d\b|(?<=pr
                           r"|\b(?:latest|preview|xhigh|high|medium|low|minimal|claude|gpt|gemini|models)\b")
 
 
-def _model_parts(name: str | None) -> tuple[frozenset, tuple]:
+def _model_parts(name: str | None) -> tuple[frozenset[str], tuple[int, ...]]:
     """(the words that name the model, its version): `claude-opus-5-5-20260101` is ({opus}, (5, 5))."""
     text = _MODEL_NOISE.sub(" ", str(name or "").lower().replace("_", "-"))
     version = [int(n) for n in re.findall(r"\d+", text)]
@@ -730,7 +669,7 @@ _DEFUSED_NOTE = ("\n\n(Trinity put an invisible U+200B after each at-sign above 
 
 def without_read_only_flags(config: ProviderConfig) -> bool:
     """A program Trinity does not know, so it runs exactly as the user configured it."""
-    return config.type == "cli" and _cli_of(config) not in _CLI_OF_BINARY.values()
+    return not knows_program(config)
 
 
 class CLIProvider(BaseProvider):
@@ -762,7 +701,7 @@ class CLIProvider(BaseProvider):
         # so the prompt sits immediately after -p. Putting --model between -p
         # and the prompt makes Gemini fail with "Not enough arguments following: p".
         model = _effective_model(self.config)
-        effort = _effective_effort(self.config)
+        effort = run_effort(self.config)
         # Inject claude's --effort flag too (low/medium/high/xhigh/max).
         # Only Claude's CLI supports this — agy CLI has no equivalent
         # (Antigravity bakes the level into the model SKU and only
@@ -797,7 +736,7 @@ class CLIProvider(BaseProvider):
         # would be two mechanisms for one value, the 2026-07-04 stamp bug.
         if model and injects_model_flag(self.config):
             command.extend(["--model", model])
-        if inject_effort:
+        if inject_effort and effort:
             command.extend(["--effort", effort])
         # #270: clean-completion mode (eval dispatch) — strip MCP + tools so the
         # item is answered, not executed agentically. Flags land before the
@@ -826,6 +765,9 @@ class CLIProvider(BaseProvider):
         # Restrictions only, never a grant: the prompt a member reads is
         # untrusted content, and this is the same reasoning that put readers
         # under --sandbox rather than a permission bypass.
+        if cli == "antigravity" and (size := len(prompt.encode("utf-8", "surrogatepass"))) > _AGY_PASSES_ON:
+            raise ProviderError(f"the prompt has {size:,} bytes, and agy passes on only the first {_AGY_PASSES_ON:,}: Gemini would judge what it did not see. "
+                                "Give it less context")
         if cli == "antigravity":
             command.append("--sandbox")      # `_without_grants` took out the config's own spelling of it
         if tail is not None:
@@ -837,10 +779,13 @@ class CLIProvider(BaseProvider):
         result = self._run_command(command, cwd, prompt=prompt if on_stdin else "")
         if cli == "antigravity" and result and result.returncode and (gone := _NO_SUCH_GEMINI.search(result.stderr or "")):
             # agy lists every model it has after this, and the end of that list was all a card or a council kept of it.
-            result.stderr = f"agy does not serve {gone[1]}. Run `trinity-local install --check`: it names one to set"
+            result.stderr = f"agy does not serve {gone[1]}. Run `{trinity_command()} install --check`: it names one to set"
         return result
 
 
+# Measured on 2026-12-28 with agy 1.6.4, to the byte, for a prompt given as an argument and for one on its input stream. What is
+# over it is cut, and only the model is told.
+_AGY_PASSES_ON = 191_582
 _NO_SUCH_GEMINI = re.compile(r"model (\S+) is not recognized as a known model")
 
 
@@ -858,7 +803,7 @@ def _has_model_flag(args: list[str]) -> bool:
     alias, joined `--model=X`, and clustered `-mX`. The first fix caught only the
     two separated forms.
     """
-    for before, a in zip(["", *args], args):
+    for before, a in zip(["", *args], args, strict=False):
         if a == "-m" and _binary(before).startswith("python"):
             continue                    # `python3 -m my_wrapper` names a module
         if a in ("--model", "-m") or a.startswith("--model="):
@@ -1016,7 +961,7 @@ class CodexProvider(BaseProvider):
         # intelligence" per OpenAI's release notes). Skip if the user
         # already passed -c model_reasoning_effort=... explicitly in
         # args; we don't want to layer two overrides.
-        effort = _effective_effort(self.config)
+        effort = run_effort(self.config)
         if effort:
             already_set = any(
                 a == "-c" and i + 1 < len(args)
@@ -1054,8 +999,9 @@ class MLXProvider(BaseProvider):
 # the chairman's context. `--hidethinking`/`--think false` would suppress it at
 # the source but return EMPTY on Qwen3.6-class models (whose whole reply lives
 # in the thinking stream), so we strip in post instead.
-_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_DONE_THINKING = "done thinking."
+_THINK_TAG_RE = re.compile(r"^[ \t]*<think>.*?</think>", re.DOTALL | re.IGNORECASE | re.MULTILINE)      # on a line of its own: a notice can stand before it
+_THINKING_ENDS_RE = re.compile(r"\.\.\.done thinking\.[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_DONE_THINKING_RE = re.compile(r"^[^\w\n]*done thinking\.[ \t]*$", re.MULTILINE | re.IGNORECASE)
 
 
 def clean_ollama_output(text: str) -> str:
@@ -1065,11 +1011,13 @@ def clean_ollama_output(text: str) -> str:
         return text
     text = for_terminal(text)
     text = _THINK_TAG_RE.sub("", text)
-    # Reasoning models close their thinking with "...done thinking." right
-    # before the answer. Keep only what follows the LAST such sentinel.
-    idx = text.lower().rfind(_DONE_THINKING)
-    if idx != -1:
-        text = text[idx + len(_DONE_THINKING):]
+    # Ollama opens the thinking with "Thinking..." and closes it with "...done thinking.", mostly on a line of its own, before
+    # the answer. The mark counts after that opening, or where nothing stands before it. In the middle of an answer it is a
+    # quotation: cut there, "I vote FAIL, here is the example:" was gone and the PASS it quoted was the vote.
+    opened = text.lstrip().startswith("Thinking...")
+    mark = _DONE_THINKING_RE.search(text) or (_THINKING_ENDS_RE.search(text) if opened else None)
+    if mark and (opened or not text[:mark.start()].strip()):
+        text = text[mark.end():]
     return text.strip()
 
 
@@ -1097,20 +1045,22 @@ def describe_provider_failure(
     Recognizes usage/rate-limit and auth failures across claude / codex / agy
     (all three print a 'usage limit'/'rate limit'/login phrase); otherwise returns
     the most informative non-banner line, else 'exited with code N'."""
-    from .dispatch_errors import last_lines
+    from .dispatch_errors import DispatchErrorKind, classify_dispatch_failure, crashed, last_lines
     label = f"{provider} " if provider else ""
+    if returncode is not None and crashed(returncode, stderr):
+        panic = re.search(r"^thread '.*panicked.*", stderr or "", re.MULTILINE)
+        return f"{label}{panic[0][:200] if panic else f'was ended by signal {-returncode}' if returncode < 0 else f'exited with code {returncode}, as a program does that signal {returncode - 128} ended'}"
     if (stderr or "").startswith("Timed out after"):     # Trinity's own words; what follows is a cut-off answer
         return f"{label}{(stderr or '').split(';')[0]}".strip()[:200]
     text = f"{stdout or ''}\n{stderr or ''}".strip()       # stderr last: that is where most say what stopped them
     low = last_lines(text).lower()       # where a CLI says what stopped it; above that is its session
 
-    if "usage limit" in low or "rate limit" in low or "quota" in low or "out of credits" in low:
-        m = re.search(r"try again (?:at|on|after)\s+([^.\n]+)", text, re.IGNORECASE)
-        # agy states a duration, not a clock time (captured 2026-11-11): "Individual quota
-        # reached. ... Resets in 45h2m39s."
-        m = m or re.search(r"resets? (in\s+\d+h(?:\d+m)?(?:\d+s)?|in\s+\d+m(?:\d+s)?|in\s+\d+s)",
+    if classify_dispatch_failure(provider=provider or "", stderr=text).kind in (DispatchErrorKind.RATE_LIMITED, DispatchErrorKind.BILLING_EXCEEDED):
+        # The last one said: what it read before it stopped can quote an older notice. agy states a duration, not a clock
+        # time (captured 2026-11-11): "Individual quota reached. ... Resets in 45h2m39s."
+        times = re.findall(r"try again (?:at|on|after)\s+([^.\n]+)|resets? (in\s+\d+h(?:\d+m)?(?:\d+s)?|in\s+\d+m(?:\d+s)?|in\s+\d+s)",
                            text, re.IGNORECASE)
-        when = f" — resets {m.group(1).strip()}" if m else ""
+        when = f" — resets {''.join(times[-1]).strip()}" if times else ""
         return f"{label}usage limit reached{when}".strip()
     if any(k in low for k in ("not logged in", "unauthorized", "not authenticated",
                               "please log in", "please login", "run `claude login",
@@ -1184,14 +1134,14 @@ _CHAIR_TYPES = {"cli", "codex"}
 CHAIR_PREFERENCE = ("claude", "codex")
 
 
-def chair_order(names) -> list[str]:
+def chair_order(names: Iterable[str]) -> list[str]:
     """`names` with the preferred chairs first, in CHAIR_PREFERENCE order, then
     the rest in the order given."""
     names = list(dict.fromkeys(names))
     return [n for n in CHAIR_PREFERENCE if n in names] + [n for n in names if n not in CHAIR_PREFERENCE]
 
 
-def chairman_fallback_order(config, primary_provider: str, among=None) -> list[str]:
+def chairman_fallback_order(config: AppConfig, primary_provider: str, among: Collection[str] | None = None) -> list[str]:
     """Ranked chair providers for a synthesis: the requested primary first, then
     the other enabled chair-capable providers in `chair_order`. Config insertion
     order used to decide the rest, which put Gemini second in the shipped config.
@@ -1217,15 +1167,16 @@ def chairman_fallback_order(config, primary_provider: str, among=None) -> list[s
 def not_an_answer(text: str | None) -> tuple[str, str] | None:
     """Why a text handed in as a lab's answer is none, by its words alone: empty, a usage-limit notice, or the
     record of a run that failed."""
-    if not (text or "").strip():
+    if text is None or not text.strip():
         return "empty_answer", "the supplied answer was empty"
     from .dispatch_errors import quota_banner_kind
     if quota_banner_kind(text) is not None:
         return "quota_banner", text.strip()
-    run = parse_claude_json(text) if text.lstrip()[0] in "{[" else None       # not a line quoted in an answer
+    whole = text.lstrip()[0] in "{["
+    run = parse_claude_json(text if whole else text.strip().splitlines()[-1])        # Claude Code prints it last, after its notices
     if run is not None and run["is_error"]:
         return "failed_run", run["text"].strip()[:500]
-    return None
+    return not_an_answer(run["text"]) if run is not None and whole else None      # what it holds is the answer, or none; else a line quoted in one
 
 
 def no_answer(res: "ProviderResult", config: ProviderConfig | None = None) -> tuple[str, str] | None:
@@ -1236,7 +1187,8 @@ def no_answer(res: "ProviderResult", config: ProviderConfig | None = None) -> tu
 
       quota_banner       claude prints its credit notice as the answer and exits 0. On 2026-08-24 forty-seven were
                          taken for syntheses, one reaching core.md as the user's identity; 34 stored councils
-                         counted one as a member.
+                         counted one as a member. Its limit on stderr beside an answer is a page it read, or a wait it
+                         came back from: a rule that dropped short answers for one dropped right ones (2026-12-28).
       nonzero_exit       the CLI says it failed. Of 2,507 stored member results 38 did, and the 12 looked at held an
                          error text, not an answer (2026-12-26). What it printed is a fragment at best.
       headless_tool_denied, empty_answer
@@ -1260,6 +1212,8 @@ def no_answer(res: "ProviderResult", config: ProviderConfig | None = None) -> tu
         return None
     if _cli_of(config) == "antigravity" and print_timeout(err):
         return "timeout", "agy ran out of time and printed what it had"
+    if _cli_of(config) == "antigravity" and re.search(r"(?m)^AGY_ERROR:", out):
+        return "failed_run", "agy printed an error of its own"
     asked, echo = getattr(config, "model", None), getattr(res, "model_echo", None)
     if injects_model_flag(config) and is_model_substitution(asked, echo):
         return "model_substitution", f"asked for {asked}, answered by {echo}"
@@ -1268,14 +1222,14 @@ def no_answer(res: "ProviderResult", config: ProviderConfig | None = None) -> tu
 
 def run_with_chairman_fallback(
     prompt: str,
-    config,
+    config: AppConfig,
     primary_provider: str,
-    cwd,
+    cwd: Path,
     *,
-    on_fallback=None,
-    provider_factory=None,
-    among=None,
-    unreadable=None,
+    on_fallback: Callable[[str, str], object] | None = None,
+    provider_factory: Callable[[ProviderConfig], BaseProvider] | None = None,
+    among: Collection[str] | None = None,
+    unreadable: Callable[[str], str | None] | None = None,
 ) -> tuple["ProviderResult | None", str | None, str | None]:
     """Run `prompt` through the chairman, falling back through the other enabled
     providers when the primary raises OR gives no answer (`no_answer`)
@@ -1302,7 +1256,7 @@ def run_with_chairman_fallback(
             res = factory(cfg).run(prompt, cwd)
         except Stopped:             # Ctrl-C or a cancelled call: no further chair is paid
             raise
-        except Exception as exc:  # noqa: BLE001 — any failure → try next chair
+        except Exception as exc:      # any failure → try next chair
             last_error = f"{name}: {type(exc).__name__}: {exc}"
             if on_fallback:
                 on_fallback(name, last_error)
@@ -1322,7 +1276,7 @@ def run_with_chairman_fallback(
         last_error = f"{name}: {bad[1]}"
         if bad[0] == "nonzero_exit":
             last_error += f": {describe_provider_failure(res.stdout, res.stderr, res.returncode)}"
-        wall = None if bad[0] in ("timeout", "model_substitution") else usage_wall(name, res.stdout, res.stderr)
+        wall = None if bad[0] in ("timeout", "model_substitution") else usage_wall(name, res.stdout, res.stderr, res.returncode)
         if wall is not None:        # so the next council in this process does not begin with the same chair
             last_error = f"{name}: {wall.describe()}"
         if on_fallback:

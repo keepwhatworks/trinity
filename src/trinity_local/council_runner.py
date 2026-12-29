@@ -3,14 +3,16 @@ from __future__ import annotations
 import os
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .children import Stopped, raise_if_stopped
-from .config import CANONICAL_COUNCIL_PROVIDERS, AppConfig, _cli_of
-from .utils import now_iso
+from .config import AppConfig, ProviderConfig, _cli_of
+from .utils import in_words, now_iso
+from .verify import _lab
 from .council_status import (
     finalize_council_run_state,
     init_council_run_state,
@@ -35,18 +37,21 @@ from .council_runtime import (
 from .council_schema import (
     CouncilMemberResult,
     CouncilOutcome,
+    CouncilRoutingLabel,
     PromptBundle,
+    failure_detail,
     normalize_provider_slug,
 )
 from .providers import (
     ProviderError,
+    ProviderResult,
     describe_provider_failure,
     make_provider,
     no_answer,
 )
 
 
-def _emit_council_telemetry(outcome) -> None:
+def _emit_council_telemetry(outcome: CouncilOutcome) -> None:
     """Fire a GA4 categorical event for the council completion.
 
     NEVER includes prompt text, lens text, member output bodies, or any
@@ -91,7 +96,7 @@ class CouncilRunResult:
     review_path: Path | None   # None: the page could not be written
 
 
-def _provider_model(config, override: str | None) -> str | None:
+def _provider_model(config: ProviderConfig | None, override: str | None) -> str | None:
     """The model this council will ACTUALLY dispatch, not the config label.
 
     This used to be `return override or config.model`, and that was the founder's
@@ -118,7 +123,7 @@ def _provider_model(config, override: str | None) -> str | None:
     return dispatched_model(config) or config.model
 
 
-def _model_provenance(config, override: str | None) -> str:
+def _model_provenance(config: ProviderConfig | None, override: str | None) -> str:
     """How trustworthy is the model string this run will record?
 
     Trinity recorded `providers.<name>.model` as "the model that answered" and
@@ -140,7 +145,7 @@ def _model_provenance(config, override: str | None) -> str:
         return "assumed"
 
 
-def stamp_member_model(config, override: str | None,
+def stamp_member_model(config: ProviderConfig | None, override: str | None,
                        echo: str | None) -> tuple[str | None, str, str | None]:
     """(recorded_model, source, label) for one member.
 
@@ -172,7 +177,7 @@ def stamp_member_model(config, override: str | None,
     return (echo or recorded), model_provenance(config, echo), label
 
 
-def _warn_model_drift(provider_name: str, config, result) -> None:
+def _warn_model_drift(provider_name: str, config: ProviderConfig | None, result: ProviderResult) -> None:
     """Say so at dispatch time whenever the label disagrees with what will run.
 
     TWO sources can outrank the label, and this used to watch only the first:
@@ -236,13 +241,13 @@ def _warn_model_drift(provider_name: str, config, result) -> None:
               "what runs, and this label does not.", flush=True, file=_sys.stderr)
 
 
-def read_verdict(text: str | None, answered: list[str], asked: Iterable[str] = ()):
+def read_verdict(text: str | None, answered: list[str]) -> tuple[CouncilRoutingLabel | None, str | None, str | None]:
     """(label, winner, why there is none) in what a chairman wrote. Only labs that answered are left in the label. One
     that names nobody else, and decides and claims nothing, is no verdict."""
     label, error = parse_routing_label(text)
     if label is None:
         return None, None, error
-    winner = _resolve_winner(routing_label=label, sequence=answered, asked=asked)
+    winner = _resolve_winner(label, answered)
     only_who_answered(label, answered)
     label.winner = winner or ""         # what every reader of the label sees is who really won
     if not (winner or label.decision or label.agreed_claims or label.disagreed_claims):
@@ -250,17 +255,18 @@ def read_verdict(text: str | None, answered: list[str], asked: Iterable[str] = (
     return label, winner, None
 
 
-def unreadable_verdict(answered: list[str], asked: Iterable[str] = ()):
+def unreadable_verdict(answered: list[str]) -> Callable[[str | None], str | None]:
     """For the chairs' fallback: why no verdict can be read in an answer, or None when one can."""
     def why(text: str | None) -> str | None:
-        label, _, error = read_verdict(text, answered, asked)
+        label, _, error = read_verdict(text, answered)
         return None if label is not None else f"no verdict could be read in its answer ({error})"
     return why
 
 
 def _synthesize_with_fallback(
-    prompt, config, primary_provider, primary_model, cwd, state_token, among=None, answered=()
-):
+    prompt: str, config: AppConfig, primary_provider: str, primary_model: str | None, cwd: Path,
+    state_token: str, among: Collection[str] | None = None, answered: Iterable[str] = ()
+) -> tuple[str, dict[str, str], str | None, str, str | None]:
     """Run the chairman synthesis with provider fallback — when the primary
     chair (default Claude) raises, gives no answer (tokens exhausted, rate-limited) or one
     without a readable verdict, fall through to the others of this council (`among`) so
@@ -280,7 +286,7 @@ def _synthesize_with_fallback(
     # dispatch path) flow through the fallback unchanged.
     res, used, ferr = run_with_chairman_fallback(
         prompt, config, primary_provider, cwd, provider_factory=make_provider, among=among,
-        unreadable=unreadable_verdict(list(answered), [*(among or ()), *config.providers]),
+        unreadable=unreadable_verdict(list(answered)),
     )
     try:
         if res is not None:
@@ -298,40 +304,18 @@ def _synthesize_with_fallback(
     return output, sections, error, chair, model
 
 
-def _resolve_winner(*, routing_label, sequence: list[str], asked: Iterable[str] = ()) -> str | None:
-    """Resolve the winning provider from the chairman's Routing JSON. `sequence` answered; `asked` were asked.
-
-    Trusts `routing_label.winner` only. The prior implementation had two
-    additional fallbacks (first line of the "Winner" prose section, A/B/C
-    label mapping) that existed for chairmen which used to write prose. With
-    parse-success ≥85% on Routing JSON, those fallbacks now silently mask
-    parse failures rather than fix them, so a missing or unmatched winner is
-    `None`: an honest absence, never a guess from the prose.
-    """
-    if routing_label is None:
-        return None
-    candidate = str(getattr(routing_label, "winner", "") or "").strip().lower()
-    candidate = normalize_provider_slug(candidate)       # "gemini" is antigravity
-    if not candidate:
-        return None
-    sequence_lower = {p.lower(): p for p in sequence}
-    if candidate in sequence_lower:
-        return sequence_lower[candidate]
-    # A whole word, for a chairman that wrote "claude-opus" instead of "claude", and only when it names one lab, one
-    # that answered: "codex over claude" names two, also when codex gave no answer. The longest name goes first and is
-    # taken out, for `claude-work-opus` is not `claude`.
-    known, named = {*sequence_lower, *CANONICAL_COUNCIL_PROVIDERS, *(str(n).lower() for n in asked)} - {""}, set()
-    for name in sorted(known, key=len, reverse=True):
-        candidate, found = re.subn(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", " ", candidate)
-        named |= {name} if found else set()
-    named |= {normalize_provider_slug(word) for word in re.findall(r"[a-z0-9_]+", candidate)} & known      # "gpt-6 over claude"
-    return sequence_lower.get(named.pop()) if len(named) == 1 else None
+def _resolve_winner(routing_label: CouncilRoutingLabel | None, answered: Iterable[str]) -> str | None:
+    """The lab whose name stands in the verdict's `winner`, when it answered. The name alone, as it was asked for and as all
+    2,005 councils on file have it: what "not codex" or "codex over claude" means was guessed at, and guessed wrong."""
+    said = getattr(routing_label, "winner", None)
+    name = normalize_provider_slug(said.strip()).lower() if isinstance(said, str) else ""
+    return next((p for p in answered if name and p.lower() == name), None)
 
 
 @dataclass
 class MemberExecutionResult:
     provider_name: str
-    provider_config: object | None = None
+    provider_config: ProviderConfig | None = None
     output_text: str = ""
     returncode: int | None = None
     stderr: str = ""
@@ -346,14 +330,14 @@ class MemberExecutionResult:
     # model_echo: the member record is where the ledger reads, and a council
     # that recorded no cost can never gain it later. None means the CLI said
     # nothing, never zero (plan item 1B, 2026-09-03).
-    usage: dict | None = None
+    usage: dict[str, Any] | None = None
     # Set when this member's FIRST attempt failed transiently and it was run
     # once more; the value is the first attempt's failure reason.
     retried_after: str | None = None
     # One entry per attempt, failed ones included: {started_at, seconds, ended}.
     # 32% of councils lost a lab and those took 322 s vs 199 s at the median
     # (2026-09-28), but nothing recorded where the time went (amd_0267).
-    timings: list = field(default_factory=list)
+    timings: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ONE bounded retry, for failures that are plausibly transient. A usage wall, a
@@ -364,12 +348,6 @@ class MemberExecutionResult:
 # Exceptions are NOT retried: the one this runner sees in practice is
 # "Provider binary not found", which is permanent.
 _RETRYABLE_MEMBER_FAILURES = frozenset({"nonzero_exit", "empty_answer", "headless_tool_denied"})
-
-
-def _failure_detail(failure: dict) -> str:
-    """The human-readable reason a member failed, short enough for one line."""
-    text = str(failure.get("detail") or failure.get("error") or failure.get("reason") or "failed")
-    return text.strip().splitlines()[0][:160] if text.strip() else "failed"
 
 
 _NO_TOOLS_PREAMBLE = (
@@ -435,7 +413,7 @@ def run_council(
         raise ProviderError(f"Unknown or disabled provider: {primary_provider} (asked to chair this council)")
     member_prompt = render_member_prompt(bundle)
 
-    def _note_quota_wall(provider_name: str, stderr_text: str, why: str, stdout: str = "") -> tuple[str, bool]:
+    def _note_quota_wall(provider_name: str, stderr_text: str, why: str, stdout: str = "", returncode: int | None = None) -> tuple[str, bool]:
         """Classify a member failure and remember a usage wall for this process.
 
         The classifier had the wrong string until 2026-09-02: it carried
@@ -449,7 +427,7 @@ def run_council(
         whether this was a wall.
         """
         from .provider_quota import usage_wall
-        wall = usage_wall(provider_name, stdout, stderr_text)
+        wall = usage_wall(provider_name, stdout, stderr_text, returncode)
         return (wall.describe(), True) if wall else (why, False)
 
     def _run_member_once(provider_name: str) -> MemberExecutionResult:
@@ -502,7 +480,7 @@ def run_council(
         except Stopped:                 # not a failure of this member: the run was stopped
             raise
         except Exception as exc:
-            error_text = str(exc)
+            error_text = in_words(exc)
             error_text, _quota = _note_quota_wall(provider_name, error_text, error_text)
             update_member_failure(state_token, provider_name, error_text)
             return MemberExecutionResult(
@@ -531,7 +509,7 @@ def run_council(
             elif reason == "timeout" and result.returncode == -1:
                 why = describe_provider_failure("", stderr, -1, provider=provider_name)
             if reason in ("quota_banner", "nonzero_exit", "empty_answer"):
-                why, quota = _note_quota_wall(provider_name, stderr, why, stdout=stdout)
+                why, quota = _note_quota_wall(provider_name, stderr, why, stdout=stdout, returncode=result.returncode)
             update_member_failure(state_token, provider_name, why)
             # What it printed is kept here and nowhere the chairman reads. It was paid for, and 21 councils once
             # lost a healthy member to a wrong model name with nothing left to repair them from (2026-09-16).
@@ -560,7 +538,7 @@ def run_council(
             usage=getattr(result, "usage", None),
         )
 
-    def _timed_attempt(provider_name: str) -> tuple[MemberExecutionResult, dict]:
+    def _timed_attempt(provider_name: str) -> tuple[MemberExecutionResult, dict[str, Any]]:
         started, t0 = now_iso(), time.monotonic()
         result = _run_member_once(provider_name)
         return result, {"started_at": started, "seconds": round(time.monotonic() - t0, 1),
@@ -604,7 +582,6 @@ def run_council(
             executions[provider_name] = future.result()
     # Stop here: result processing below is not part of the member phase.
     members_seconds = round(time.monotonic() - members_t0, 1)
-    raise_if_stopped()      # members killed on a stop are not failures, and no chairman is paid
 
     for provider_name in member_providers:
         execution = executions[provider_name]
@@ -617,8 +594,7 @@ def run_council(
         # 2026-07-14): the disagreement ledger joins claims to member models,
         # and effort was the missing leg — every unstamped council is
         # behavioral data that can never gain effort fidelity later.
-        from .providers import _effective_effort
-        from .providers import effort_provenance as _effort_source
+        from .providers import run_effort
         _model, _source, _label = stamp_member_model(
             execution.provider_config,
             member_model_overrides.get(provider_name),
@@ -633,8 +609,7 @@ def run_council(
                 "returncode": execution.returncode,
                 "stderr": execution.stderr,
                 "stdout": execution.stdout,
-                "effort": _effective_effort(execution.provider_config),
-                "effort_source": _effort_source(execution.provider_config),
+                "effort": run_effort(execution.provider_config),
                 "model_source": _source,
                 "model_label": _label,
                 # Absent when the CLI reported nothing. to_dict() drops None,
@@ -652,7 +627,7 @@ def run_council(
         # Each member's own reason ("codex usage limit reached, resets 4:12 AM"), not just its
         # name: the agent relaying this can then tell the user what actually happened.
         reasons = "; ".join(
-            f"{f.get('provider')}: {_failure_detail(f)}" for f in member_failures if isinstance(f, dict))
+            f"{f.get('provider')}: {failure_detail(f)}" for f in member_failures if isinstance(f, dict))
         raise ProviderError(
             f"All council members failed ({reasons or ', '.join(failed_members)}). "
             "Cannot proceed with zero successful responses."
@@ -676,7 +651,6 @@ def run_council(
         )
     )
     chairman_seconds = round(time.monotonic() - chairman_t0, 1)
-    raise_if_stopped()
     if synthesis_error:
         synthesis_failure = {
             "provider": primary_provider,
@@ -700,15 +674,14 @@ def run_council(
 
     # Only the structured winner counts, and only a lab that answered can be it. Scanning the prose matched labs
     # mentioned in passing.
-    routing_label, winner_provider, routing_label_error = read_verdict(
-        synthesis_output, [m.provider for m in member_results], [*member_providers, *config.providers])
+    routing_label, winner_provider, routing_label_error = read_verdict(synthesis_output, [m.provider for m in member_results])
     if routing_label is not None:
         try:
             update_synthesis_progress(state_token, "done", output_text=synthesis_output, routing_label=routing_label.to_dict())
         except Exception:
             pass
 
-    final_metadata: dict = {
+    final_metadata: dict[str, Any] = {
         "cwd": str(cwd),
         "failed_members": failed_members,
         "member_failures": member_failures,
@@ -723,6 +696,8 @@ def run_council(
         # on each member's metadata.timings and each failure's timings.
         "timings": {"members_seconds": members_seconds, "chairman_seconds": chairman_seconds},
         "chairman_format": chairman_format(),
+        # Two seats can be of one lab, and only the settings of this moment know it.
+        "labs": {name: _lab(name, config) for name in member_providers},
     }
     if synthesis_error:
         final_metadata["synthesis_error"] = synthesis_error
@@ -730,13 +705,13 @@ def run_council(
     else:
         # The winning chair (possibly a fallback) returned usable output.
         final_metadata["primary_returncode"] = 0
-        final_metadata["primary_stderr"] = ""
         final_metadata["parsed_sections"] = sections
         # Record who ACTUALLY chaired (reassigned on fallback) for honesty.
         final_metadata["chairman_provider"] = primary_provider
     if routing_label_error:
         final_metadata["routing_label_error"] = routing_label_error
 
+    raise_if_stopped()      # after the chairman and before the record: a council the caller has given up is none
     final_outcome = create_council_outcome(
         bundle=bundle,
         primary_provider=primary_provider,
@@ -760,6 +735,7 @@ def run_council(
         status="completed",
         council_id=final_outcome.council_run_id,
         review_path=str(review_path) if review_path else None,
+        metadata={"chairman_provider": primary_provider, "chairman_model": primary_model},      # who gave it, not who was asked first
     )
     # After the record: a run stopped while this sends was filed as canceled, with no link to its saved verdict.
     # The only council_complete / activation("council") emit. Its last callers went with the

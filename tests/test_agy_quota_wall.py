@@ -33,7 +33,7 @@ def test_the_reason_names_the_wall_and_when_it_lifts():
 def test_the_wall_classifies_without_the_json_line():
     """agy's first line alone is a usage wall. Before 2026-11-11 only the `"error_code":429,` inside
     the JSON line matched. MUTATION: remove "quota reached" from the patterns and this reds."""
-    failure = classify_dispatch_failure(provider="antigravity", returncode=3, stderr=AGY_QUOTA)
+    failure = classify_dispatch_failure(provider="antigravity", stderr=AGY_QUOTA)
     assert failure.kind is DispatchErrorKind.RATE_LIMITED
     assert failure.retry_with_other_provider is True
 

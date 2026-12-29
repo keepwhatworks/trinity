@@ -23,6 +23,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 
 class DispatchErrorKind(str, Enum):
@@ -57,7 +58,7 @@ class DispatchFailure:
     # say "gpt-6-astra is not on your plan yet" instead of echoing raw stderr.
     unavailable_model: str | None = None
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         out = {
             "kind": self.kind.value,
             "provider": self.provider,
@@ -74,6 +75,9 @@ class DispatchFailure:
 # Pattern markers — case-insensitive substring matches. Ordered by recovery
 # strategy specificity so multi-cause stderr (rare) classifies to the most
 # actionable kind.
+# The notice a CLI prints at its limit is known by its sentence, in one place for both streams (`quota_banner_kind`). Here
+# stands only what such a line does not begin with: each new wording was missed here first (2026-09-02, 2026-09-18,
+# 2026-11-11, 2026-12-28).
 _PATTERNS_RATE_LIMITED = (
     "rate limit",
     "rate-limit",
@@ -83,39 +87,15 @@ _PATTERNS_RATE_LIMITED = (
     "429,",
     "request limit",
     "throttle",
-    # CAPTURED, not imagined. Until 2026-09-02 this tuple held only
-    # "usage limit reached" -- a phrasing no CLI emits. The string codex
-    # actually prints, observed twice on 2026-08-30 and 2026-08-31, is
-    # "You've hit your usage limit. Upgrade to Pro (...) or try again at
-    # 4:12 AM." It matched NOTHING here, so a real quota wall classified as
-    # UNKNOWN with retry_with_other_provider=False -- the one classification
-    # that tells the caller not to try anyone else. "usage limit" subsumes
-    # both phrasings; the marker stays narrow because this function only
-    # ever sees text from a FAILED dispatch.
     "usage limit",
     "purchase more credits",
-    # Claude Code's wall: "You've hit your session limit · resets 2:10pm".
-    # Captured 2026-09-18. Without it a session-limit banner was marked failed
-    # but never tripped the breaker, so the next council paid for it again.
-    "hit your session limit",
-    # agy's wall, captured 2026-11-11: "error: Individual quota reached. Please upgrade your
-    # subscription to increase your limits. Resets in 45h2m39s." It matched only through the
-    # `"error_code":429,` inside the AGY_ERROR JSON line that follows it, so a reworded JSON
-    # line would have dropped it to UNKNOWN.
-    "quota reached",
 )
 
 _PATTERNS_BILLING = (
     "billing",
     "out of credits",
-    # CAPTURED 2026-09-25 from 34 banked councils: claude prints "You're out of
-    # usage credits. Switch to another model, or manage usage credits at ...".
-    # "out of credits" does not match it -- "usage" sits between the words -- so
-    # a claude credit wall classified as UNKNOWN even on the stderr path.
-    "out of usage credits",
     "credit balance",
     "insufficient_quota",
-    "quota exceeded",
     "payment required",
     "402 ",
     "402,",
@@ -200,24 +180,22 @@ def parse_retry_after(stderr: str | None) -> str | None:
     """
     if not stderr:
         return None
-    m = _RETRY_AT.search(last_lines(stderr))
-    return m.group(1).strip() if m else None
+    said = _RETRY_AT.findall(last_lines(stderr))        # the last one: what it read before it stopped can quote an older notice
+    return said[-1].strip() if said else None
 
 
 def classify_dispatch_failure(
     *,
     provider: str,
-    returncode: int,
     stderr: str,
     timed_out: bool = False,
 ) -> DispatchFailure:
     """Classify a provider dispatch failure. Returns DispatchFailure even on
     success-returncode-but-non-empty-stderr — caller decides what to do with
-    UNKNOWN if returncode is 0.
+    UNKNOWN then.
 
     Args:
         provider: name from config (claude / codex / antigravity / ollama / mlx)
-        returncode: subprocess exit code
         stderr: captured stderr text from the CLI
         timed_out: True if the caller hit our wall-clock timeout (we don't
             see CLI stderr in that case)
@@ -237,7 +215,10 @@ def classify_dispatch_failure(
             retry_with_other_provider=True,
         )
 
-    if _matches_any(last, _PATTERNS_RATE_LIMITED):
+    # A line that is itself a notice, by the rule for one printed as an answer: the fragments below knew "session limit" and not
+    # "weekly limit", and Claude's notice arrives here when its run says that it failed.
+    notice = next(filter(None, map(quota_banner_kind, last.splitlines())), None)
+    if notice is DispatchErrorKind.RATE_LIMITED or _matches_any(last, _PATTERNS_RATE_LIMITED):
         return DispatchFailure(
             kind=DispatchErrorKind.RATE_LIMITED,
             provider=provider,
@@ -246,7 +227,7 @@ def classify_dispatch_failure(
             retry_after=parse_retry_after(stderr),
         )
 
-    if _matches_any(last, _PATTERNS_BILLING):
+    if notice is DispatchErrorKind.BILLING_EXCEEDED or _matches_any(last, _PATTERNS_BILLING):
         return DispatchFailure(
             kind=DispatchErrorKind.BILLING_EXCEEDED,
             provider=provider,
@@ -304,6 +285,13 @@ _LAST_LINES = 12
 _ERROR_LINE = re.compile(r"\W{0,3}(?:api |fatal )?error\b|fatal\b", re.I)
 
 
+def crashed(returncode: int | None, stderr: str | None = "") -> bool:
+    """It was killed (a shell says 128 and the signal's number), or it panicked (101 and a line that says so: Codex's language
+    does both). Then what it printed last is what it was reading, and not why it stopped. -1 is Trinity's own word for a
+    timeout."""
+    return returncode is not None and (returncode < -1 or 128 < returncode < 160 or returncode == 101 and " panicked at " in (stderr or ""))
+
+
 def last_lines(text: str | None) -> str:
     """What a CLI said stopped it, from the end of what it printed.
 
@@ -346,7 +334,9 @@ _SAID_TO_YOU = (
     # claude, 34 captured
     (r"you(?:'re| are) out of (?:usage |extra )?credits", DispatchErrorKind.BILLING_EXCEEDED),
     # codex 2026-08-30; claude code 2026-09-18
-    (r"you(?:'ve| have) (?:hit|reached) your (?:\w+ )?(?:usage|session|weekly|rate|message) limit", DispatchErrorKind.RATE_LIMITED),
+    (r"you(?:'ve| have) (?:hit|reached) your (?:[\w-]+ )?(?:usage|session|weekly|monthly|daily|rate|message) limit", DispatchErrorKind.RATE_LIMITED),
+    # "Your limit", "your Claude Code limit": with when it lifts or what to do, or it is the recursion limit of an answer.
+    (r"you(?:'ve| have) (?:hit|reached) your (?:[\w.-]+ ){0,3}limit(?=\W+(?:resets?\b|run /|upgrade\b|try again at\b))", DispatchErrorKind.RATE_LIMITED),
 )
 # These are also topics ("Rate limit exceeded is the right error here"), so the sentence has to end with them.
 _SAID_AS_A_FACT = (

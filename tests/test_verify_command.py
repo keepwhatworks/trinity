@@ -7,11 +7,13 @@ exits with, and that the kernel actually ran the command in --cwd.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import inspect
 import json
 
 import pytest
 
+from trinity_local import mcp_server
 from trinity_local import verify as V
 from trinity_local.commands import verify as cmd
 
@@ -49,6 +51,23 @@ class TestRefusals:
     def test_a_criterion_without_an_id_is_refused_not_a_traceback(self, tmp_path, capsys, item):
         assert cmd.handle_verify(_ns(tmp_path, [item])) == 1
         assert "needs an 'id'" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("held", [{"text": "Adds one."}, {}, {"statement": " "}, {"statement": 5}])
+    def test_a_judgment_without_its_claim_is_refused_before_a_lab_is_asked(self, tmp_path, capsys, monkeypatch, held):
+        """The labs were sent an empty claim, and passed it."""
+        monkeypatch.setattr(V, "read_panel", lambda *a, **k: pytest.fail("a lab was asked"))
+        monkeypatch.setattr(V, "run_kernel", lambda *a, **k: pytest.fail("a test was run"))
+        criteria = [{"id": "adds-one", "kind": "judgment", **held}]
+        assert cmd.handle_verify(_ns(tmp_path, criteria, no_panel=False)) == 1
+        told = capsys.readouterr().err
+        asked = asyncio.run(mcp_server._verify({"criteria": criteria, "diff": "--- a\n+++ b\n", "cwd": str(tmp_path)}))[0]
+        for said in (told, asked.message):
+            assert "'adds-one'" in said and "'statement'" in said and ("'text'" in said) == ("text" in held), said
+        assert asked.code == 400
+
+    def test_a_test_needs_no_claim(self, tmp_path, capsys):
+        assert cmd.handle_verify(_ns(tmp_path, [{"id": "t", "kind": "test", "command": "true", "statement": None}])) == 0
+        assert json.loads(capsys.readouterr().out)["criteria"][0]["statement"] == ""
 
     def test_acceptance_object_form_accepted(self, tmp_path, capsys):
         rc = cmd.handle_verify(_ns(tmp_path, {"acceptance": [
@@ -100,7 +119,7 @@ class TestVoteParsing:
         ('no json here', None),
     ])
     def test_parse(self, text, expect):
-        assert (V._parse_votes(text, ["a", "b"]) or (None, ""))[0] == expect
+        assert (V._parse_read(text, ["a", "b"]) or (None, ""))[0] == expect
 
 
 class TestUsageAccounting:

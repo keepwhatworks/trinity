@@ -17,8 +17,8 @@ from trinity_local.config import ProviderConfig
 
 
 def _cfg(name, model, effort):
-    return ProviderConfig(name=name, type="cli", enabled=True, label=name,
-                          command=[{"antigravity": "agy"}.get(name, name), "-p"], args=[], task_types=set(), model=model, effort=effort)
+    return ProviderConfig(name=name, type="cli", enabled=True,
+                          command=[{"antigravity": "agy"}.get(name, name), "-p"], args=[], model=model, effort=effort)
 
 
 CONFIG = SimpleNamespace(providers={

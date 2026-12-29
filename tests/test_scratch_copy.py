@@ -305,6 +305,20 @@ def test_verify_from_a_git_hook_leaves_the_users_index_alone(project, monkeypatc
     assert index.read_bytes() == before and (copy / ".git" / "index").is_file()
 
 
+def test_a_test_that_uses_git_uses_the_copys(project, tmp_path, monkeypatch):
+    """`verify` in a hook of a linked worktree: git's variables name a folder outside the project. A test that calls git, run
+    again in the copy, then wrote there. MUTATION: give the copy's tests the caller's environment."""
+    root, diff, _ = project
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    got = differential.measure([("t", "git config world.was here")], diff, root)
+    assert got["ran"], got
+    assert "was" not in (other / ".git" / "config").read_text()
+
+
 def test_without_git_the_copy_is_still_made(tmp_path, monkeypatch):
     (tmp_path / "p").mkdir()
     (tmp_path / "p" / "a.py").write_text("x = 1\n")
@@ -340,3 +354,43 @@ def test_going_back_never_touches_a_folder_the_copy_was_pointed_at(tmp_path):
     copy.restore()
     assert (other / "mine.txt").read_text() == "keep\n" and [p.name for p in other.iterdir()] == ["mine.txt"]
     assert (copy.work / "a.txt").read_text() == "a\n"
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_an_environment_git_does_not_ignore_is_linked_and_never_part_of_the_change(tmp_path, linked):
+    """`.venv/` in .gitignore does not cover a link of that name, which is what a worktree has; and a project may not list
+    its `venv` at all: then all of it was copied, and tests asking what is tracked were red in the copy alone."""
+    repo, place = tmp_path / "repo", tmp_path / "elsewhere" if linked else tmp_path / "repo" / "venv"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "a.py").write_text("x = 1\n")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "kept.js").write_text("tracked by this project\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "one")
+    (repo / "node_modules" / "new.js").write_text("not added yet, and a test needs it\n")
+    (place / "lib").mkdir(parents=True)
+    (place / "lib" / "big.py").write_text("y = 2\n")
+    (place / "pyvenv.cfg").write_text("")
+    if linked:
+        (repo / "venv").symlink_to(place)
+    copy = ut.Copy(repo, tmp_path / "copy")
+    assert ut.git(["ls-files"], copy.work).stdout.split() == ["a.py", "node_modules/kept.js", "node_modules/new.js"]
+    assert (copy.work / "venv").is_symlink() and (copy.work / "venv" / "lib" / "big.py").read_text() == "y = 2\n"
+    copy.restore()
+    assert (copy.work / "venv" / "lib" / "big.py").exists() and (place / "lib" / "big.py").exists()
+
+
+@pytest.mark.parametrize("rc, out, outcome", [
+    (2, "3 runs, 3 assertions, 1 failures, 0 errors, 0 skips\nmake: *** [test] Error 1", "failed"), (2, "src/a.ts(3,1): error TS2304\nFound 1 error in src/a.ts:3", "failed"),
+    (2, "make: *** [test] Error 1", "failed"), (2, "=== 1 failed, 1 error in 0.12s ===", "failed"),
+    (2, "ERROR tests/test_m.py\n=== 1 error in 0.05s ===", "invalid"), (2, "2 errors in 61.20s (0:01:01)", "invalid"), (5, "3 deselected in 0.01s", "invalid"),
+    (5, "1 warning, 3 deselected in 0.01s", "invalid"), (4, "ERROR: usage: pytest [options]", "invalid"), (5, "no tests ran in 0.00s", "invalid")])
+def test_only_pytests_own_summary_says_that_no_test_ran(rc, out, outcome):
+    """`make test` over another runner's "1 failures, 0 errors" was said not to load without the change, though a test ran and failed."""
+    assert ut.classify(rc, out) == outcome
+
+
+def test_a_quiet_pytest_that_could_not_start_ran_nothing():
+    assert ut.classify(4, "ERROR: file or directory not found: gone.py\n\n", "pytest -qq gone.py") == "invalid"
+    assert ut.classify(4, "ERROR t.py - boom\n1 failed in 0.1s") == "failed"

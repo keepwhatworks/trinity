@@ -3,14 +3,19 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .ingest import (
+    antigravity_brain_root,
     parse_claude_code_session,
     parse_codex_session,
     parse_cowork_session,
     parse_gemini_cli_session,
 )
 from .utils import codex_home
+
+if TYPE_CHECKING:
+    from .session_schema import SessionRecord
 
 
 def _source_root(source: str) -> Path:
@@ -22,9 +27,7 @@ def _source_root(source: str) -> Path:
     if source == "gemini":
         return home / ".gemini" / "tmp"
     if source == "antigravity":
-        # agy CLI writes per-conversation transcripts under
-        # brain/<conv_id>/.system_generated/logs/transcript.jsonl
-        return home / ".gemini" / "antigravity-cli" / "brain"
+        return antigravity_brain_root()
     if source == "cowork":
         return home / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
     if source == "browser_claude":
@@ -117,14 +120,13 @@ def _transcripts(source: str) -> Iterable[Path]:
     return paths
 
 
-def _parse_source_path(source: str, path: Path):
+def _parse_source_path(source: str, path: Path) -> SessionRecord | None:
     if source == "claude":
         return parse_claude_code_session(path)
     if source == "codex":
         return parse_codex_session(path)
     if source == "gemini":
-        project_name = path.parent.parent.name if path.parent.name == "chats" else None
-        return parse_gemini_cli_session(path, project_name=project_name)
+        return parse_gemini_cli_session(path)
     if source == "antigravity":
         from .ingest import parse_antigravity_session
         return parse_antigravity_session(path)
@@ -142,7 +144,7 @@ def _parse_source_path(source: str, path: Path):
     raise ValueError(f"Unknown source: {source}")
 
 
-def _parse_source_path_classified(source: str, path: Path):
+def _parse_source_path_classified(source: str, path: Path) -> tuple[SessionRecord | None, str]:
     """``_parse_source_path`` + WHY nothing came back — ``(session, reason)``
     with reason in ``ingest.PARSE_OK`` / ``PARSE_EMPTY`` / ``PARSE_UNREADABLE``.
 

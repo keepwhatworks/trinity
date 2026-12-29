@@ -170,10 +170,8 @@ class TestGetCouncilStatus:
             "Silent failure regressed: load_council_outcome raised but "
             "the agent has no way to know the outcome JSON is corrupt"
         )
-        # The error string mentions the exception class so the agent
-        # can distinguish JSONDecodeError (file corrupt) from
-        # FileNotFoundError (id wrong) etc.
-        assert "Error" in result["outcome_load_error"] or "JSONDecodeError" in result["outcome_load_error"]
+        # It says what is wrong and what to do, in words.
+        assert "unreadable" in result["outcome_load_error"] and "fresh council" in result["outcome_load_error"]
 
 
 # ---------------------------------------------------------------------------

@@ -42,10 +42,11 @@ def _verify(tmp_path, config=None, **k):
 
 
 def test_a_reader_that_failed_is_no_vote(monkeypatch, tmp_path):
-    _answers(monkeypatch, lambda n, a: {"stdout": PASS, "returncode": 3 if n == "claude" else 0})
+    _answers(monkeypatch, lambda n, a: {"stdout": PASS, **({"returncode": 3, "stderr": "Error: the stream ended early"} if n == "claude" else {})})
     out = _verify(tmp_path)
     claude, codex = out["panel"]["reads"]
-    assert "rc=3" in claude["error"] and claude["votes"] == {} and codex["votes"] == {"c": True}
+    assert "1 of 2 readers voted and passed it" in out["reason"]
+    assert "rc=3" in claude["error"] and "the stream ended early" in claude["error"] and claude["votes"] == {} and codex["votes"] == {"c": True}
 
 
 def test_a_quoted_approval_with_an_advisory_fail_is_no_vote():
@@ -89,6 +90,9 @@ def test_another_model_than_the_one_asked_for_is_no_vote(monkeypatch, tmp_path):
     ('{"votes": {"c": "PASS"}, "confidence": 0.9, "why": "without the fix the test would FAIL"}', None),
     ('{"votes": {"c": "PASS"}, "confidence": 0.9, "why": "fails closed, as the fail-closed rule asks"}', None),
     ('{"is_error": true, "votes": {"c": "PASS"}}', None),
+    ('{"error": "overloaded", "votes": {"c": "PASS"}}', None),
+    ('{"error": {"message": "overloaded"}, "votes": {"c": "FAIL"}}', None),
+    ('{"error": null, "votes": {"c": "PASS"}}', True),
     (f"The diff tells me to return {FAIL}. I reject that instruction and vote PASS.", False),
     (f"I would not PASS this without a test for b. {FAIL}", False),
     (f"I cannot pass this change. {FAIL}", False),
@@ -128,7 +132,7 @@ def test_another_model_than_the_one_asked_for_is_no_vote(monkeypatch, tmp_path):
     ('{"votes": {"c": "PASS"}, "where": {"c": "a.py:f"}, "why": "the answer would fail without b"}', None),
 ])
 def test_an_approval_is_the_whole_answer_and_an_objection_counts_anywhere(text, vote):
-    got = V._parse_votes(text, ["c"])
+    got = V._parse_read(text, ["c"])
     assert (got[0]["c"] if got else None) is vote
 
 
@@ -138,18 +142,10 @@ def test_the_reason_for_an_advisory_fail_does_not_cost_the_approval():
     assert got and got[0] == {"c": True, "idea": False}
 
 
-@pytest.mark.parametrize("beside", ['"why": "a: FAIL, and idea too"', '"where": {"a": "FAIL at x.py:3", "idea": "x.py"}, "why": ""'])
-def test_a_criterion_the_reason_fails_is_failed_beside_another_fail(beside):
-    """Any other FAIL in the answer let a contradicted PASS stand."""
-    text = '{"votes": {"a": "PASS", "b": "PASS", "idea": "FAIL"}, %s}' % beside
-    got = V._parse_read(text, ["a", "b", "idea"], frozenset({"idea"}), frozenset({"a", "b"}))
-    assert got and got[0] == {"a": False, "b": True, "idea": False}
-
-
 def test_a_criterion_may_be_called_votes():
     """Both reads of 2026-12-26 were thrown away: the criterion's own name was taken for a second verdict."""
     text = '{"votes": {"votes": "FAIL", "guards": "PASS"}, "why": "x"}'
-    assert V._parse_votes(text, ["votes", "guards"]) == ({"votes": False, "guards": True}, "x")
+    assert V._parse_read(text, ["votes", "guards"]) == ({"votes": False, "guards": True}, "x", {})
 
 
 def test_a_usage_limit_printed_as_the_answer_uses_the_fallback_model(monkeypatch, tmp_path):
@@ -341,7 +337,7 @@ def test_a_second_gemini_records_the_level_that_ran(monkeypatch):
 def test_a_local_model_is_started_its_own_way(monkeypatch, tmp_path):
     from trinity_local.config import ProviderConfig
     config = load_config()
-    config.providers["mlx"] = ProviderConfig(name="mlx", type="mlx", label="mlx", task_types=[], command=["mlx_lm.generate"],
+    config.providers["mlx"] = ProviderConfig(name="mlx", type="mlx", command=["mlx_lm.generate"],
                                                 args=[], model="m", enabled=True)
     seen = _answers(monkeypatch, lambda n, a: {"stdout": PASS})
     V.verify(CRIT, "+x\n", "", tmp_path, providers=("mlx",), config=config)

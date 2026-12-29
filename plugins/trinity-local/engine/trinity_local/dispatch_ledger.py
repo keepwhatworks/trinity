@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 from .state_paths import prompts_dir
-from .utils import now_iso
+from .utils import append_private_line, now_iso
 
 _LEDGER_TTL_DAYS = 7.0
 _MIN_RECORD_CHARS = 40
@@ -57,12 +57,9 @@ def record_dispatched_prompt(text: str) -> bool:
     try:
         if not text or len(text.strip()) < _MIN_RECORD_CHARS:
             return False
-        path = ledger_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"h": _norm_hash(text), "ts": now_iso()}) + "\n")
+        append_private_line(ledger_path(), json.dumps({"h": _norm_hash(text), "ts": now_iso()}))
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 

@@ -33,7 +33,7 @@ def test_over_the_cap_a_deleted_file_reaches_readers_as_one_line():
     diff = _file("gone.py", 5000, deleted=True) + _file("kept.py", 3)
     shown, partial = V.reader_diff(diff, cap=2000)
     assert "1 deleted file held is not shown" in partial      # the readers did not see what went
-    assert "deleted file (5000 lines removed; contents not shown)" in shown
+    assert "deleted file (5,000 lines removed; contents not shown)" in shown
     assert "+new line 2" in shown and "-old line 1" not in shown
 
 

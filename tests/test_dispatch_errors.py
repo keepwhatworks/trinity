@@ -32,7 +32,7 @@ class TestRateLimitDetection:
     ])
     def test_recognizes_rate_limit_phrasings(self, stderr):
         failure = classify_dispatch_failure(
-            provider="claude", returncode=1, stderr=stderr,
+            provider="claude", stderr=stderr,
         )
         assert failure.kind == DispatchErrorKind.RATE_LIMITED
         assert failure.retry_with_other_provider is True
@@ -40,7 +40,7 @@ class TestRateLimitDetection:
 
     def test_case_insensitive(self):
         failure = classify_dispatch_failure(
-            provider="codex", returncode=1, stderr="RATE LIMIT REACHED",
+            provider="codex", stderr="RATE LIMIT REACHED",
         )
         assert failure.kind == DispatchErrorKind.RATE_LIMITED
 
@@ -48,7 +48,7 @@ class TestRateLimitDetection:
         """A literal 4290 in some error message shouldn't trigger rate-limit.
         The pattern is `429 ` or `429,` (with delimiter)."""
         failure = classify_dispatch_failure(
-            provider="claude", returncode=1, stderr="object_4290_not_found",
+            provider="claude", stderr="object_4290_not_found",
         )
         assert failure.kind != DispatchErrorKind.RATE_LIMITED
 
@@ -57,9 +57,9 @@ class TestRateLimitDetection:
         """Codex prints its session on stderr. A crash after reading code about rate limits parked the lab for 45
         minutes. MUTATION: search the whole text again and this is RATE_LIMITED."""
         session = "if hit_rate_limit(resp): backoff()  # rate limit, billing\n" + "reading a file\n" * 40
-        assert classify_dispatch_failure(provider="codex", returncode=1, stderr=session + "panic: index out of bounds").kind \
+        assert classify_dispatch_failure(provider="codex", stderr=session + "panic: index out of bounds").kind \
             == DispatchErrorKind.UNKNOWN
-        assert classify_dispatch_failure(provider="codex", returncode=1, stderr=session + "You've hit your usage limit.\n\n").kind \
+        assert classify_dispatch_failure(provider="codex", stderr=session + "You've hit your usage limit.\n\n").kind \
             == DispatchErrorKind.RATE_LIMITED
 
 
@@ -73,7 +73,7 @@ class TestBillingDetection:
     ])
     def test_recognizes_billing_phrasings(self, stderr):
         failure = classify_dispatch_failure(
-            provider="codex", returncode=1, stderr=stderr,
+            provider="codex", stderr=stderr,
         )
         assert failure.kind == DispatchErrorKind.BILLING_EXCEEDED
         assert failure.retry_with_other_provider is True
@@ -89,7 +89,7 @@ class TestAuthDetection:
     ])
     def test_recognizes_auth_phrasings(self, stderr):
         failure = classify_dispatch_failure(
-            provider="antigravity", returncode=1, stderr=stderr,
+            provider="antigravity", stderr=stderr,
         )
         assert failure.kind == DispatchErrorKind.AUTH_FAILED
         assert failure.retry_with_other_provider is True
@@ -105,7 +105,7 @@ class TestModelNotFoundDetection:
     ])
     def test_recognizes_model_phrasings(self, stderr):
         failure = classify_dispatch_failure(
-            provider="claude", returncode=1, stderr=stderr,
+            provider="claude", stderr=stderr,
         )
         assert failure.kind == DispatchErrorKind.MODEL_NOT_FOUND
         # NOT retry-with-other-provider — this is a config bug, not transient.
@@ -117,15 +117,14 @@ class TestTimeout:
         # Even if stderr is empty / unrelated, the timed_out flag takes
         # precedence — caller saw the wall-clock timeout fire.
         failure = classify_dispatch_failure(
-            provider="claude", returncode=-1, stderr="", timed_out=True,
+            provider="claude", stderr="", timed_out=True,
         )
         assert failure.kind == DispatchErrorKind.TIMEOUT
         assert failure.retry_with_other_provider is True
 
     def test_stderr_timeout_phrasings(self):
         failure = classify_dispatch_failure(
-            provider="codex", returncode=1,
-            stderr="Request canceled: deadline exceeded after 120s",
+            provider="codex", stderr="Request canceled: deadline exceeded after 120s",
         )
         assert failure.kind == DispatchErrorKind.TIMEOUT
 
@@ -133,8 +132,7 @@ class TestTimeout:
 class TestUnknownFailure:
     def test_unrecognized_stderr_classifies_as_unknown(self):
         failure = classify_dispatch_failure(
-            provider="antigravity", returncode=2,
-            stderr="some weird CLI panic that doesn't fit any bucket",
+            provider="antigravity", stderr="some weird CLI panic that doesn't fit any bucket",
         )
         assert failure.kind == DispatchErrorKind.UNKNOWN
         # Don't auto-retry on unknown — could be content policy, deterministic
@@ -143,7 +141,7 @@ class TestUnknownFailure:
 
     def test_empty_stderr_classifies_as_unknown(self):
         failure = classify_dispatch_failure(
-            provider="claude", returncode=1, stderr="",
+            provider="claude", stderr="",
         )
         assert failure.kind == DispatchErrorKind.UNKNOWN
 
@@ -152,7 +150,7 @@ class TestSerialization:
     def test_to_dict_is_compact_and_truncates(self):
         long_stderr = "x" * 1000
         failure = classify_dispatch_failure(
-            provider="claude", returncode=1, stderr=long_stderr,
+            provider="claude", stderr=long_stderr,
         )
         payload = failure.to_dict()
         assert payload["kind"] == "unknown"
@@ -171,14 +169,12 @@ class TestPriorityOrdering:
         # similar — rate-limit is the more actionable signal (auto-retry
         # with another provider works; auth-fix on the original doesn't).
         failure = classify_dispatch_failure(
-            provider="claude", returncode=1,
-            stderr="429 rate limit reached, unauthorized retry attempt",
+            provider="claude", stderr="429 rate limit reached, unauthorized retry attempt",
         )
         assert failure.kind == DispatchErrorKind.RATE_LIMITED
 
     def test_billing_beats_auth(self):
         failure = classify_dispatch_failure(
-            provider="codex", returncode=1,
-            stderr="402 payment required (also: unauthorized)",
+            provider="codex", stderr="402 payment required (also: unauthorized)",
         )
         assert failure.kind == DispatchErrorKind.BILLING_EXCEEDED

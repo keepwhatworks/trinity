@@ -18,9 +18,10 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict, TypeVar
 
 from mcp.server import Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
@@ -30,11 +31,17 @@ from mcp.types import ErrorData, Resource, Tool
 from pydantic import AnyUrl
 
 from . import mcp_features      # now, not at the first call: an update may have taken it away by then
-from .config import load_config
+from .config import load_config, trinity_command
+from .council_schema import labs_that_answered, who_took_part
 from .providers import chair_order
 from .stale_pass import maybe_kick_stale_pass
 from .telemetry import APP_VERSION, remember_settings
-from .utils import file_lock
+from .utils import file_lock, in_words
+
+if TYPE_CHECKING:
+    from .council_schema import CouncilMemberResult
+
+_R = TypeVar("_R")
 
 # Pass Trinity's OWN version to the MCP Server. Without `version=`, the mcp SDK
 # defaults serverInfo.version to the mcp *library's* version (e.g. 1.27.1), so a
@@ -54,7 +61,7 @@ SERVER_INSTRUCTIONS = (
     "run_council with the goal, the plan, the evidence and one alternative. Report its decision, "
     "what would change it, and where the labs split; when it names a first_check, look at that "
     "before you act (run its `command` if it has one) and say what you found.\n"
-    "2. REVIEW: before saying a code change is done, call verify with the diff and an acceptance "
+    "2. REVIEW: before saying a code change is done, call verify with the diff, `cwd` (the project's absolute path) and an acceptance "
     "block: kind='test' items that run the project's own tests, plus at least one kind='judgment' "
     "item stating what the change claims (the other labs read only judgment items); set exclude_lab "
     "to your own lab. "
@@ -80,7 +87,7 @@ server = Server("trinity-local", version=APP_VERSION, instructions=SERVER_INSTRU
 _LOOKUPS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="trinity-lookup")
 
 
-async def _off_loop(fn, *args, pool: ThreadPoolExecutor | None = None, **kwargs):
+async def _off_loop(fn: Callable[..., _R], *args: Any, pool: ThreadPoolExecutor | None = None, **kwargs: Any) -> _R:
     """Run a call that starts labs' CLIs or tests, or reads many files, on a worker thread, with a group of its
     own: when the host cancels the call, the thread cannot be stopped, but every program it started can."""
     import asyncio
@@ -97,7 +104,7 @@ async def _off_loop(fn, *args, pool: ThreadPoolExecutor | None = None, **kwargs)
         CURRENT.reset(token)
 
 
-def members_from_responses(responses: list) -> list:
+def members_from_responses(responses: list[Any]) -> list[CouncilMemberResult]:
     """Caller-supplied `responses` -> CouncilMemberResult list.
 
     MODULE-LEVEL ON PURPOSE. This was inline in the run_council handler, which meant
@@ -116,23 +123,25 @@ def members_from_responses(responses: list) -> list:
     for r in responses or []:
         if not isinstance(r, dict):
             continue
-        meta: dict = {"source": "mcp_synthesis"}
+        meta: dict[str, Any] = {"source": "mcp_synthesis"}
         effort = r.get("effort")
         if isinstance(effort, str) and effort.strip():
             meta["effort"] = effort.strip()
         model = r.get("model")
+        # Its own words that it failed are no answer, whatever it had printed by then.
+        failed = bool(r.get("is_error") or r.get("timed_out")) or r.get("returncode") not in (None, 0)
         out.append(
             CouncilMemberResult(
                 provider=normalize_provider_slug(str(r.get("provider", "unknown"))),
                 model=model if isinstance(model, str) and model.strip() else None,
-                output_text=str(r.get("content") or ""),
+                output_text="" if failed else str(r.get("content") or ""),
                 metadata=meta,
             )
         )
     return out
 
 
-@server.list_tools()
+@server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
 async def handle_list_tools() -> list[Tool]:
     return [
         Tool(
@@ -158,11 +167,12 @@ async def handle_list_tools() -> list[Tool]:
                 "(median ~4 min, p90 ~9 min, measured 2026-09). A host may move a long call to "
                 "the background (Claude Code does at ~120 s); the result that arrives then "
                 "carries the same `outcome`. The council's id is in the first progress message, for "
-                "get_council_status.\n\n"
+                "get_council_status (not with `responses`: that is one call to the chairman).\n\n"
                 "WHAT YOU GET BACK, machine-readable (the reason to prefer this over asking one "
                 "model twice):\n"
                 "- decision: the chairman's answer to your question in your terms, or "
-                "UNDETERMINED plus the missing evidence; flip_condition: what would change it.\n"
+                "UNDETERMINED plus the missing evidence; flip_condition: what would change it. Either is empty when "
+                "the chairman left it out.\n"
                 "- first_check {look_at, command?, go_on_if, otherwise}: the cheapest look that tests "
                 "flip_condition, or null. Make it before you act on the decision and say what "
                 "you found. `command`, when there is one, is a model's suggestion that Trinity kept because its "
@@ -281,12 +291,13 @@ async def handle_list_tools() -> list[Tool]:
                 "tells it, and no lab when not; `excluded_lab` in the result says which. It also runs "
                 "the repository's own guard tests (.trinity/guards.json) on every call, "
                 "whatever you pass, once the user has trusted that file (`trinity-local verify "
-                "--allow-guards`; other content needs a new yes): a red guard STOPs, and a green one never "
+                "--allow-guards`; other content needs a new yes) and unless they switched them off "
+                "(TRINITY_VERIFY_GUARDS=0; the result says so): a red guard STOPs, and a green one never "
                 "vouches for the change. One output per artifact:\n"
-                "  STOP  a relevant test is red. The kernel wins over any consensus.\n"
+                "  STOP  a relevant test that blocks is red. The kernel wins over any consensus.\n"
                 "  READ  everything else -- a human still has to read it. Trinity blocks nothing itself.\n\n"
-                "THERE IS NO SKIP. A green test PLUS unanimous approval still returns "
-                "READ, carrying `would_skip`. The number that would license skipping is "
+                "THERE IS NO SKIP. A green test PLUS the approval of three labs still returns "
+                "READ, and its `reason` begins with `would_skip`. The number that would license skipping is "
                 "the defect rate under exactly those conditions, and it has never been "
                 "measured (two councils, six models, unanimous). What IS measured, on "
                 "this repository: three labs unanimously approved an AGENT-WRITTEN fix "
@@ -318,7 +329,7 @@ async def handle_list_tools() -> list[Tool]:
                                  "description": "[{id, kind: test|judgment, statement, command?, blocking}]"},
                     "diff": {"type": "string", "description": "unified diff of the change"},
                     "context": {"type": "string", "description": "the symptom or task the change addresses"},
-                    "cwd": {"type": "string", "description": "the project root where test commands run; required unless this server already runs in the project's git work tree"},
+                    "cwd": {"type": "string", "description": "absolute path of the project (or worktree) the change is in; the test commands run there"},
                     "members": {"type": "array", "items": {"type": "string"},
                                 "description": "panel; omitted or empty: claude, codex, antigravity"},
                     "exclude_lab": {"type": "string", "description": "never read from this lab (the change's author)"},
@@ -327,7 +338,7 @@ async def handle_list_tools() -> list[Tool]:
                     "run_tests": {"type": "boolean", "default": True,
                                   "description": "false leaves out the criteria's tests; the repository's trusted guard tests still run"},
                 },
-                "required": ["criteria", "diff"],
+                "required": ["criteria", "diff", "cwd"],
             },
         ),
         Tool(
@@ -375,8 +386,8 @@ async def handle_list_tools() -> list[Tool]:
     ]
 
 
-@server.call_tool()
-async def _call_tool_marked(name: str, arguments: dict | None) -> types.CallToolResult:
+@server.call_tool()  # type: ignore[untyped-decorator]
+async def _call_tool_marked(name: str, arguments: dict[str, Any] | None) -> types.CallToolResult:
     """The MCP boundary: handle_call_tool's content, wrapped with UNTRUSTED_META on success and on
     error. (Input-schema failures are answered by the SDK before this runs; their text is the
     caller's own arguments, not model output.)"""
@@ -388,7 +399,7 @@ async def _call_tool_marked(name: str, arguments: dict | None) -> types.CallTool
     return types.CallToolResult(content=list(content), isError=_is_refusal(content), **{"_meta": UNTRUSTED_META})
 
 
-def _is_refusal(content: list) -> bool:
+def _is_refusal(content: list[Any]) -> bool:
     """`"ok": false` in the payload is an error to the host as well. Not when it carries the members' answers:
     they were paid for, and a host shows only the start of an error."""
     try:
@@ -398,7 +409,7 @@ def _is_refusal(content: list) -> bool:
     return isinstance(said, dict) and said.get("ok") is False and "member_answers" not in said
 
 
-async def handle_call_tool(name: str, arguments: dict | None) -> list[Any]:
+async def handle_call_tool(name: str, arguments: dict[str, Any] | None) -> list[Any]:
     arguments = arguments or {}
     # Worker threads (councils run off this loop) reach the client's session through this.
     try:
@@ -416,20 +427,22 @@ async def handle_call_tool(name: str, arguments: dict | None) -> list[Any]:
 
     maybe_kick_stale_pass()
 
+    stale = None
     try:
         result = await _dispatch_tool(name, arguments)
     except Exception as exc:
         stale = _stale_server_message(exc)
-        result = [ErrorData(code=503 if stale else 500,
-                            message=stale or f"{type(exc).__name__}: {exc}")]
+        # The failed import can be wrapped: "All council members failed (claude: No module named ...)".
+        _stale_cache[0] = 0.0
+        result = [ErrorData(code=503 if stale else 500, message=stale or f"{type(exc).__name__}: {exc}")]
     finally:
         mcp_features.clear_active_session()
         mcp_features.clear_request_context()
-    errors = [r for r in result if isinstance(r, ErrorData)]
-    if errors:
-        raise ToolError(errors[0])
+    notice = None if stale else _running_stale_notice()
+    for error in result:
+        if isinstance(error, ErrorData):        # a refusal too can be the old code's
+            raise ToolError(ErrorData(code=error.code, message=" ".join(filter(None, (error.message, notice)))))
     # A second text block, after the result: the first (which callers parse) is never touched.
-    notice = _running_stale_notice()
     return [*result, {"type": "text", "text": notice}] if notice else result
 
 
@@ -448,7 +461,7 @@ def _module_names() -> frozenset[str]:
 _STARTUP_MODULES = _module_names()
 _TRINITY_MODULE = re.compile(r"trinity_local(\.\w+)+")
 _STALE_EVERY_S = 30.0
-_stale_cache: list = [0.0, None]          # [checked at, notice]
+_stale_cache: list[Any] = [0.0, None]          # [checked at, notice]
 
 
 def _running_stale_notice() -> str | None:
@@ -462,7 +475,8 @@ def _running_stale_notice() -> str | None:
     """
     now = time.time()
     if now - _stale_cache[0] < _STALE_EVERY_S:
-        return _stale_cache[1]
+        cached: str | None = _stale_cache[1]
+        return cached
     notice = None
     try:
         newest = max((f.stat().st_mtime for f in _PKG_DIR.rglob("*.py")), default=0.0)
@@ -483,7 +497,7 @@ def _installed_version() -> str | None:
     from .telemetry import _resolve_app_version
     try:
         return _resolve_app_version()
-    except Exception:  # noqa: BLE001 — a notice must not fail on top of the failure
+    except Exception:      # a notice must not fail on top of the failure
         return None
 
 
@@ -491,8 +505,10 @@ def _changed_since_start(module: str) -> bool:
     """True when `module` was deleted or rewritten after this server started."""
     base = _PKG_DIR.joinpath(*module.split(".")[1:])
     for f in (base.with_suffix(".py"), base / "__init__.py"):
-        if f.is_file():
+        try:
             return f.stat().st_mtime > _STARTED_AT
+        except OSError:         # not there, or an update takes it away at this moment
+            continue
     return module in _STARTUP_MODULES
 
 
@@ -531,7 +547,7 @@ def _stale_server_message(exc: BaseException) -> str | None:
             "and reconnect trinity-local; in other agents, restart them.")
 
 
-async def _dispatch_tool(name: str, arguments: dict) -> list[Any]:
+async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
     if name == "trust":
         return await _trust(arguments)
     if name == "run_council":
@@ -541,16 +557,6 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[Any]:
     if name == "get_council_status":
         return await _get_council_status(arguments)
     return [ErrorData(code=404, message=f"Tool not found: {name}")]
-
-
-def _is_git_work_tree(path) -> bool:
-    import subprocess
-    try:
-        r = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=path,
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0 and r.stdout.strip() == "true"
 
 
 class ToolError(Exception):
@@ -582,14 +588,14 @@ def _resource_catalog() -> list[tuple[str, str, str, Path]]:
     ]
 
 
-@server.list_resources()
+@server.list_resources()  # type: ignore[no-untyped-call, untyped-decorator]
 async def handle_list_resources() -> list[Resource]:
     """Listed even before their files exist: reading one then says how to make it."""
     return [Resource(uri=AnyUrl(uri), name=name, description=description, mimeType="text/markdown")
             for uri, name, description, _ in _resource_catalog()]
 
 
-def _canonicalize_member_slugs(seq: list, *, dedupe: bool = True) -> list:
+def _canonicalize_member_slugs(seq: list[Any], *, dedupe: bool = True) -> list[Any]:
     """Canonicalize agent-supplied provider slugs at the council-LAUNCH boundary.
 
     An agent can reach `run_council` with a web-era brand slug, for example
@@ -609,9 +615,9 @@ def _canonicalize_member_slugs(seq: list, *, dedupe: bool = True) -> list:
     without collapsing repeats (order- and multiplicity-preserving)."""
     from .council_schema import normalize_provider_slug
 
-    out: list = []
+    out: list[Any] = []
     for s in seq:
-        c = normalize_provider_slug(s) if isinstance(s, str) else s
+        c = normalize_provider_slug(s.strip()) if isinstance(s, str) else s
         if not c:
             continue
         if dedupe and c in out:
@@ -620,7 +626,7 @@ def _canonicalize_member_slugs(seq: list, *, dedupe: bool = True) -> list:
     return out
 
 
-@server.read_resource()
+@server.read_resource()  # type: ignore[no-untyped-call, untyped-decorator]
 async def handle_read_resource(uri: AnyUrl) -> list[ReadResourceContents]:
     """The file, or, when there is none yet, a note on how to build it."""
     found = next((entry for entry in _resource_catalog() if entry[0] == str(uri)), None)
@@ -628,10 +634,12 @@ async def handle_read_resource(uri: AnyUrl) -> list[ReadResourceContents]:
         raise ValueError(f"Unknown Trinity resource: {uri}")
     _, name, _, path = found
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")   # damaged bytes are shown, not an error
-    except OSError:
-        text = (f"# {name}\n\nThis file does not exist yet. `trinity-local lens` reads the user's prompts and "
+        text = await _off_loop(functools.partial(path.read_text, encoding="utf-8", errors="replace"), pool=_LOOKUPS)   # damaged bytes are shown, not an error
+    except FileNotFoundError:
+        text = (f"# {name}\n\nThis file does not exist yet. `{trinity_command()} lens` reads the user's prompts and "
                 f"writes it.\n\nPath: `{path}`\n")
+    except OSError as exc:
+        text = f"# {name}\n\nThis file is there and could not be read ({in_words(exc)}).\n\nPath: `{path}`\n"
     return [ReadResourceContents(content=text, mime_type="text/markdown")]
 
 
@@ -647,7 +655,17 @@ async def handle_read_resource(uri: AnyUrl) -> list[ReadResourceContents]:
 # `/ask` and `/lens` pointed at `ask` and `get_persona`, both off the tool list since
 # 2026-09-08, and `/ask` advertised per-context routing, removed 2026-08-11; `/verify`, the
 # most-used tool, had no prompt (coherence review 2026-10-15).
-_PROMPT_CATALOG = [
+
+
+class _PromptSpec(TypedDict):
+    name: str
+    description: str
+    arg: tuple[str, str, bool]
+    tool: str
+    render: Callable[[str], str]
+
+
+_PROMPT_CATALOG: list[_PromptSpec] = [
     {
         "name": "council",
         "description": "Put a hard question or plan to Claude, Codex and Gemini and get "
@@ -668,7 +686,7 @@ _PROMPT_CATALOG = [
         "tool": "verify",
         "render": lambda change: (
             f"Verify the current change before calling it done. It claims: {change}\n\n"
-            f"Call Trinity's `verify` tool with the diff, kind='test' items "
+            f"Call Trinity's `verify` tool with the diff, `cwd` (this project's absolute path), kind='test' items "
             f"that run this project's own tests, and one kind='judgment' item stating the "
             f"claim above; set exclude_lab to your own lab. Report STOP or READ and name "
             f"what is unverified."
@@ -677,8 +695,8 @@ _PROMPT_CATALOG = [
 ]
 
 
-@server.list_prompts()
-async def handle_list_prompts() -> list[Any]:
+@server.list_prompts()  # type: ignore[no-untyped-call, untyped-decorator]
+async def handle_list_prompts() -> list[types.Prompt]:
     """Advertise Trinity's verbs as MCP prompts (slash-menu entries)."""
     from mcp.types import Prompt, PromptArgument
 
@@ -699,8 +717,8 @@ async def handle_list_prompts() -> list[Any]:
     return prompts
 
 
-@server.get_prompt()
-async def handle_get_prompt(name: str, arguments: dict | None) -> Any:
+@server.get_prompt()  # type: ignore[no-untyped-call, untyped-decorator]
+async def handle_get_prompt(name: str, arguments: dict[str, Any] | None) -> types.GetPromptResult:
     """Expand a Trinity prompt into a user-role message that routes the agent
     to the matching Trinity tool."""
     from mcp.types import GetPromptResult, PromptMessage, TextContent
@@ -719,7 +737,7 @@ async def handle_get_prompt(name: str, arguments: dict | None) -> Any:
     )
 
 
-@server.set_logging_level()
+@server.set_logging_level()  # type: ignore[no-untyped-call, untyped-decorator]
 async def handle_set_logging_level(level: Any) -> None:
     """Honor the client's logging/setLevel request — filters mcp_log emissions
     to the requested minimum level for the rest of the connection."""
@@ -741,12 +759,12 @@ def _synthesis_for_agent(text: str | None, label: Any) -> str:
     text = text or ""
     if label is None:
         return text
-    from .council_status import _strip_routing_fence
+    from .council_runtime import without_verdict
 
-    return _strip_routing_fence(text)
+    return without_verdict(text)
 
 
-def _outcome_summary(outcome: Any) -> dict:
+def _outcome_summary(outcome: Any) -> dict[str, Any]:
     """THE council verdict an MCP caller receives, built in one place.
 
     get_council_status, run_council's return and the synthesis-only path all
@@ -755,8 +773,11 @@ def _outcome_summary(outcome: Any) -> dict:
     fenced routing-json, and none carried the degraded disclosure consistently.
     """
     label = outcome.routing_label
-    lab = (lambda k, d=None: getattr(label, k, d) if label else d)
-    summary: dict = {
+
+    def lab(k: str, d: object = None) -> Any:
+        return getattr(label, k, d) if label else d
+
+    summary: dict[str, Any] = {
         "decision": lab("decision", "") or "",
         "flip_condition": lab("flip_condition", "") or "",
         "first_check": lab("first_check") or None,
@@ -769,46 +790,18 @@ def _outcome_summary(outcome: Any) -> dict:
         "user_likely_values": list(lab("user_likely_values", []) or []),
         "primary_provider": outcome.primary_provider,
         "primary_model": outcome.primary_model,
-        "member_count": len(outcome.member_results),
         "synthesis_output": _synthesis_for_agent(outcome.synthesis_output, label),
+        **who_took_part(outcome),
     }
     md = getattr(outcome, "metadata", None) or {}
     if md.get("chairman_format"):
         summary["chairman_format"] = md["chairman_format"]
     if md.get("routing_label_error"):
         summary["routing_label_error"] = md["routing_label_error"]
-    # SAY WHEN A LAB WAS LOST. This payload used to carry member_count alone, so
-    # a council that lost Claude returned member_count: 2 with nothing
-    # distinguishing it from a two-member council someone asked for. Measured
-    # 2026-09-28: 70% of the last 30 days' councils were degraded, and the
-    # calling agent was told about none of them.
-    from .council_runner import _failure_detail
-    # `detail` carries the human reason ("codex usage limit reached, resets 4:12 AM"); the
-    # notice used to keep only the reason code, so an agent could not tell the user why.
-    lost = [{"provider": f.get("provider"), "reason": f.get("reason"), "detail": _failure_detail(f)}
-            for f in (md.get("member_failures") or []) if isinstance(f, dict)]
-    # An older record names the lost lab without saying why.
-    said = {x["provider"] for x in lost}
-    lost += [{"provider": p, "reason": "not recorded", "detail": "no reason recorded"}
-             for p in (md.get("failed_members") or []) if p not in said]
-    summary["degraded"] = bool(lost)
-    if lost:
-        answered = _labs_that_answered(outcome)
-        summary["failed_members"] = lost
-        summary["degraded_notice"] = (
-            f"DEGRADED: {len(answered)} of {len(answered | {x['provider'] for x in lost})} labs answered; lost "
-            + ", ".join(f"{x['provider']} ({x['detail']})" for x in lost)
-            + ". Read agreement as agreement among the labs that answered, "
-            "not as three-lab consensus.")
     return summary
 
 
-def _labs_that_answered(outcome: Any) -> set[str]:
-    """A caller may supply two answers of one lab; that is still one lab."""
-    return {m.provider for m in outcome.member_results if (m.output_text or "").strip()}
-
-
-def _text(payload: dict | str) -> dict:
+def _text(payload: dict[str, Any] | str) -> dict[str, str]:
     """An MCP text block: the payload as JSON, or a string as it is."""
     body = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
     return {"type": "text", "text": body}
@@ -831,12 +824,13 @@ def host_lab(client_name: str | None) -> str | None:
 
 def _client_name() -> str | None:
     try:
-        return server.request_context.session.client_params.clientInfo.name
+        params = server.request_context.session.client_params
+        return params.clientInfo.name if params else None
     except Exception:  # outside a request, or an SDK without client_params
         return None
 
 
-async def _verify(args: dict) -> list[Any]:
+async def _verify(args: dict[str, Any]) -> list[Any]:
     """Handle mcp__trinity-local__verify -- the pre-deploy gate. The kernel and
     the blinded reads run concurrently, then the rule; no chairman. Engine:
     trinity_local.verify."""
@@ -852,14 +846,12 @@ async def _verify(args: dict) -> list[Any]:
     diff = args.get("diff")
     if not isinstance(diff, str) or not diff.strip():
         return [ErrorData(code=400, message="verify: `diff` must be a non-empty unified diff")]
-    cwd = _Path(args.get("cwd") or ".")
-    if not args.get("cwd") and not await _off_loop(_is_git_work_tree, cwd):
-        # Without `cwd` the tests ran in the SERVER's directory: they failed there (a false
-        # STOP), or a command that cd'd into the project went green and the differential then
-        # copied the server's directory, the user's home when the host started there.
-        return [ErrorData(code=400, message=(
-            "verify: pass `cwd`, the project root where the tests run. This server's directory "
-            f"({cwd.resolve()}) is not a git work tree, so it is not your project."))]
+    cwd = _Path(str(args.get("cwd") or ""))
+    if not cwd.is_absolute():
+        # This server's own folder is where the host started it: another project, the main checkout of a worktree, the
+        # user's home. Tests that ran there were red for nothing, or green and about nothing. Whether it is the right one
+        # was read off the diff in three ways, and each refused right diffs and took wrong folders (2026-12-28).
+        return [ErrorData(code=400, message="verify: `cwd` must be the absolute path of the project the change is in. Its tests run there.")]
     members = args.get("members") or DEFAULT_PANEL      # verify canonicalizes (panel_members)
     exclude_lab, basis = args.get("exclude_lab"), "argument"
     if not exclude_lab:
@@ -877,7 +869,7 @@ async def _verify(args: dict) -> list[Any]:
     return [_text(out)]
 
 
-async def _trust(args: dict) -> list[Any]:
+async def _trust(args: dict[str, Any]) -> list[Any]:
     """Handle mcp__trinity-local__trust: past disagreements on a topic, or their count."""
     from .disagreement_ledger import find_disagreements, load_disagreements
 
@@ -888,19 +880,24 @@ async def _trust(args: dict) -> list[Any]:
         top_k = int(args.get("top_k", 5))
     except (TypeError, ValueError):
         return [ErrorData(code=400, message="`top_k` must be numeric")]
+    if top_k < 1:
+        return [ErrorData(code=400, message="`top_k` is how many to return, at least 1")]
     if query and query.strip():
         return [_text({"disagreements": await _off_loop(find_disagreements, query, top_k=top_k, pool=_LOOKUPS)})]
     return [_text({"cross_provider_disagreements": len(await _off_loop(load_disagreements, pool=_LOOKUPS))})]
 
 
 def _no_verdict(exc: Any) -> list[Any]:
-    """The members answered and were paid for: without a chairman, what they said is the result."""
-    return [_text({"ok": False, "status": "no_verdict", "council_run_id": exc.outcome.council_run_id, "error": str(exc),
+    """The members answered and were paid for: without a chairman, what they said is the result. One whose verdict could not
+    be saved has one, and it is told."""
+    unsaved = exc.unwritten is not None and exc.outcome.routing_label is not None
+    return [_text({"ok": False, "status": "not_saved" if unsaved else "no_verdict",
+                   **({"outcome": _outcome_summary(exc.outcome)} if unsaved else {}), "council_run_id": exc.outcome.council_run_id, "error": str(exc),
                    "member_answers": [{"provider": m.provider, "answer": m.output_text} for m in exc.outcome.member_results],
                    "chairman_said": exc.outcome.synthesis_output or ""})]
 
 
-async def _synthesize_responses(args: dict, responses: list[dict]) -> list[Any]:
+async def _synthesize_responses(args: dict[str, Any], responses: list[dict[str, Any]]) -> list[Any]:
     """Chairman-only synthesis over pre-supplied member responses.
 
     Equivalent to running a council where members already executed; we skip
@@ -927,9 +924,9 @@ async def _synthesize_responses(args: dict, responses: list[dict]) -> list[Any]:
     supplied = members_from_responses(responses)
     from .providers import not_an_answer
     why_not = [not_an_answer(m.output_text) for m in supplied]
-    members = [m for m, bad in zip(supplied, why_not) if bad is None]
+    members = [m for m, bad in zip(supplied, why_not, strict=True) if bad is None]
     empty = [{"provider": m.provider, "stage": "member", "reason": bad[0], "detail": bad[1]}
-             for m, bad in zip(supplied, why_not) if bad is not None]
+             for m, bad in zip(supplied, why_not, strict=True) if bad is not None]
     if not members:
         return [_text({"ok": False, "error": "every supplied response is empty, a usage-limit notice or a failed run"})]
 
@@ -979,18 +976,20 @@ async def _synthesize_responses(args: dict, responses: list[dict]) -> list[Any]:
     answered = [m.provider for m in members]
     result, used, chair_error = await _off_loop(
         lambda: run_with_chairman_fallback(synthesis_prompt, config, chairman, Path.cwd(), among=on,
-                                           unreadable=unreadable_verdict(answered, config.providers)))
+                                           unreadable=unreadable_verdict(answered)))
     if result is None:
         return [_text({"ok": False, "error": f"No chairman could synthesize: {chair_error}"})]
     if used and used != chairman:
         chairman, chairman_config = used, config.providers[used]
     synthesis_output = result.stdout
 
-    routing_label, winner_from_label, parse_error = read_verdict(synthesis_output, answered, config.providers)
+    routing_label, winner_from_label, parse_error = read_verdict(synthesis_output, answered)
     from .council_runtime import chairman_format
     from .council_schema import RESPONSES_FROM_CALLER
-    outcome_metadata: dict = {"mode": "synthesis_only", "chairman_format": chairman_format(),
-                              "responses_from": RESPONSES_FROM_CALLER}   # not a legacy virtual council
+    from .verify import _lab
+    outcome_metadata: dict[str, Any] = {"mode": "synthesis_only", "chairman_format": chairman_format(),
+                              "responses_from": RESPONSES_FROM_CALLER,   # not a legacy virtual council
+                              "labs": {m.provider: _lab(m.provider, config) for m in members}}
     if empty:
         outcome_metadata |= {"failed_members": [f["provider"] for f in empty], "member_failures": empty}
     if parse_error:
@@ -1014,7 +1013,7 @@ async def _synthesize_responses(args: dict, responses: list[dict]) -> list[Any]:
     page = write_council_page(bundle, outcome)
     await _off_loop(_emit_council_telemetry, outcome)       # it may wait seconds for the network
 
-    payload: dict = {
+    payload: dict[str, Any] = {
         "ok": True,
         "council_run_id": outcome.council_run_id,
         "mode": "synthesis_only",
@@ -1027,7 +1026,7 @@ async def _synthesize_responses(args: dict, responses: list[dict]) -> list[Any]:
     return [_text(payload)]
 
 
-def _attach_council_guidance(response: dict) -> dict:
+def _attach_council_guidance(response: dict[str, Any]) -> dict[str, Any]:
     """Onboarding surface (#25): a council needs ≥2 authenticated providers to
     BE a council — one voice + chairman is a single-model answer dressed up as
     cross-provider deliberation. When <2 are authed, attach a `reduced_mode`
@@ -1056,7 +1055,7 @@ _REMOVED_COUNCIL_PARAMS = ("host_responses", "host_synthesis", "dispatch_only")
 _REMOVED_BUILD_PARAMS = ("acceptance_command", "hidden_tests")
 
 
-async def _run_council(args: dict) -> list[Any]:
+async def _run_council(args: dict[str, Any]) -> list[Any]:
     # The host-member path and its three params were deleted (founder 2026-10-16, amd_0409): it
     # never left its off-by-default flag, and its own member loop had missed six fixes the main
     # path carries. Refuse them by name rather than run a normal council that also dispatches the
@@ -1077,7 +1076,7 @@ async def _run_council(args: dict) -> list[Any]:
         return [_text({
             "ok": False,
             "error": ("Build mode was removed on 2026-12-22. Write the change yourself, then call `verify` "
-                      "with its diff and the project's tests; for a plan, call run_council without `mode`."),
+                      "with its diff, `cwd` (the project's absolute path) and the project's tests; for a plan, call run_council without `mode`."),
         })]
 
     # Pre-supplied responses → chairman synthesis only. One model call instead
@@ -1123,6 +1122,8 @@ async def _run_council(args: dict) -> list[Any]:
     # so a copied brand name doesn't silently lose that member / chairman to `config.providers.get('chatgpt') -> None`.
     if isinstance(members, list):
         members = _canonicalize_member_slugs(members)
+        if not members:         # the usual labs would be asked, which is not what naming some means
+            return [_text({"ok": False, "error": "`members` names nobody. Leave it out to ask every lab that is on."})]
     if isinstance(primary_provider, str) and primary_provider:
         primary_provider = normalize_provider_slug(primary_provider)
 
@@ -1167,7 +1168,7 @@ async def _run_council(args: dict) -> list[Any]:
     if not council_run_id:
         return [_text({"ok": False, "error": "council launch did not return a council_run_id", "raw": raw})]
 
-    response: dict = {
+    response: dict[str, Any] = {
         "ok": True,
         "council_run_id": council_run_id,
         "mode": mode,
@@ -1189,15 +1190,18 @@ async def _run_council(args: dict) -> list[Any]:
         try:
             response["status"] = "completed"
             outcome = load_council_outcome(council_run_id)
-            labs = len(_labs_that_answered(outcome))
+            labs = len(labs_that_answered(outcome))
             response["outcome"] = _outcome_summary(outcome)
         except Exception as exc:  # a corrupt outcome is reported, never hidden
             response["status"] = "completed"
             response["outcome"] = None
-            response["outcome_load_error"] = f"{type(exc).__name__}: {exc}"
-        mcp_progress(1.0, 1.0, message="council complete")
+            response["outcome_load_error"] = in_words(exc)
         winner = (response.get("outcome") or {}).get("winner")
-        mcp_log("info", f"Council {council_run_id} completed" + (f" — winner {winner}" if winner else ""))
+
+        def ended() -> None:
+            mcp_progress(1.0, 1.0, message="council complete")
+            mcp_log("info", f"Council {council_run_id} completed" + (f" — winner {winner}" if winner else ""))
+        await _off_loop(ended, pool=_LOOKUPS)       # not behind another call's council; a worker thread waits until each is sent; from here they would follow the answer
     else:
         response["status"] = (_lookup_council_status(council_run_id) or {}).get("status") or "running"
 
@@ -1208,7 +1212,7 @@ async def _run_council(args: dict) -> list[Any]:
     return [_text(response)]
 
 
-def _lookup_council_status(council_run_id: str) -> dict | None:
+def _lookup_council_status(council_run_id: str) -> dict[str, Any] | None:
     """Find the live status file for a council, regardless of which token
     keyed it. Status files live at portal_pages/status/council_status_<token>.json
     and the token is often the bundle_id, not the council_run_id, so a direct
@@ -1217,7 +1221,7 @@ def _lookup_council_status(council_run_id: str) -> dict | None:
     from .council_status import load_council_status
     from .state_paths import council_status_dir
 
-    payload: dict | None = load_council_status(council_run_id)
+    payload: dict[str, Any] | None = load_council_status(council_run_id)
     if payload is not None:
         return payload
     for path in council_status_dir().glob("council_status_*.json"):
@@ -1260,7 +1264,7 @@ def _first_offer(key: str) -> bool:
         return True
 
 
-def _maybe_offer_open_council(council_run_id: str, review_path: str | None) -> dict | None:
+def _maybe_offer_open_council(council_run_id: str, review_path: str | None) -> dict[str, Any] | None:
     """Return the completed review link without interrupting the user.
 
     MCP elicitation opens a client confirmation dialog, so only request it when
@@ -1322,7 +1326,7 @@ def _maybe_offer_open_council(council_run_id: str, review_path: str | None) -> d
         return None
 
 
-async def _get_council_status(args: dict) -> list[Any]:
+async def _get_council_status(args: dict[str, Any]) -> list[Any]:
     status = await _off_loop(_council_status, args, pool=_LOOKUPS)
     # E1: once the council is done, offer to open the page (the founder's ask); asked once per council. Where the user
     # chose to be asked it waits for a person, so not in the lookups' pool then.
@@ -1334,9 +1338,11 @@ async def _get_council_status(args: dict) -> list[Any]:
     return [_text(status)]
 
 
-def _seconds_run(status: dict | None) -> int | None:
+def _seconds_run(status: dict[str, Any] | None) -> int | None:
     """From its start to its end, or to now."""
     from datetime import datetime, timezone
+    if status is None:
+        return None
     try:
         start, end = (datetime.fromisoformat(str(t).replace("Z", "+00:00")) if t else datetime.now(timezone.utc)
                       for t in (status["started_at"], status.get("completed_at")))
@@ -1345,7 +1351,7 @@ def _seconds_run(status: dict | None) -> int | None:
         return None
 
 
-def _council_status(args: dict) -> dict[str, Any]:
+def _council_status(args: dict[str, Any]) -> dict[str, Any]:
     from .council_runtime import load_council_outcome, quarantine_path
     from .state_paths import council_outcomes_dir
 
@@ -1368,11 +1374,11 @@ def _council_status(args: dict) -> dict[str, Any]:
     #   - portal_pages/status/council_status_<token>.json: updated live during the run
     # `_lookup_council_status` handles both the direct-key and fallback-scan
     # cases; the wait_seconds polling path uses the same helper.
-    status_payload: dict | None = (
+    status_payload: dict[str, Any] | None = (
         _lookup_council_status(council_run_id) if _id_path_safe else None
     )
 
-    outcome_summary: dict | None = None
+    outcome_summary: dict[str, Any] | None = None
     outcome_load_error: str | None = None
     # A run is polled by the id its status began with; the record is filed under the one it ended with.
     ended_as = str((status_payload or {}).get("council_id") or council_run_id)
@@ -1388,7 +1394,7 @@ def _council_status(args: dict) -> dict[str, Any]:
             # cause: outcome JSON half-written by a legacy writer or
             # partially corrupted on disk.
             outcome_summary = None
-            outcome_load_error = f"{type(exc).__name__}: {exc}"
+            outcome_load_error = in_words(exc)
 
     no_verdict: dict[str, Any] = {}
     if (status_payload or {}).get("status") in (None, "failed") and outcome_summary is None and _id_path_safe:
@@ -1416,7 +1422,7 @@ def _council_status(args: dict) -> dict[str, Any]:
         return early_response
 
     # Compress live status to a small per-member summary.
-    members_summary: dict | None = None
+    members_summary: dict[str, Any] | None = None
     if status_payload:
         members = status_payload.get("members") or {}
         members_summary = {
@@ -1428,14 +1434,15 @@ def _council_status(args: dict) -> dict[str, Any]:
             for provider, info in members.items() if isinstance(info, dict)
         }
 
-    status_response: dict = {
+    synthesis = (status_payload or {}).get("synthesis")
+    status_response: dict[str, Any] = {
         "council_run_id": council_run_id,
         "status": (status_payload or {}).get("status") or ("completed" if outcome_summary else "unknown"),
         "elapsed_seconds": _seconds_run(status_payload),
         "task_text": (status_payload or {}).get("task_text"),
         "members": members_summary,
-        "synthesis_status": ((status_payload or {}).get("synthesis") or {}).get("status"),
-        "review_path": (status_payload or {}).get("review_path"),
+        "synthesis_status": synthesis.get("status") if isinstance(synthesis, dict) else None,
+        "review_path": page if (page := (status_payload or {}).get("review_path")) and Path(page).is_file() else None,
         "outcome": outcome_summary,
     }
     if outcome_load_error is not None:
@@ -1449,7 +1456,7 @@ def _council_status(args: dict) -> dict[str, Any]:
     return {**status_response, **no_verdict}
 
 
-async def run_stdio_server():
+async def run_stdio_server() -> None:
     maybe_kick_stale_pass()
     remember_settings()
 

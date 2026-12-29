@@ -29,7 +29,7 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "trinity_local.config.project_root", lambda: tmp_path,
     )
     monkeypatch.setattr(
-        "trinity_local.config._home_path", lambda: tmp_path,
+        "trinity_local.config.trinity_home", lambda: tmp_path,
     )
     return tmp_path
 

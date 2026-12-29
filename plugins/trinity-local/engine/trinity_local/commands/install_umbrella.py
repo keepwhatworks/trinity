@@ -4,9 +4,11 @@ The pieces keep their own names (`install-mcp`, `uninstall`); this verb is the e
 """
 from __future__ import annotations
 
+import argparse
 import json
 
-from types import SimpleNamespace
+from ..config import trinity_command
+
 
 
 _INSTALL_VERBS: list[tuple[str, str]] = [
@@ -17,7 +19,7 @@ _INSTALL_VERBS: list[tuple[str, str]] = [
 ]
 
 
-def register(subparsers) -> None:
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "install",
         help="Set Trinity up for Claude Code, Codex and agy (registers it in each, then "
@@ -34,7 +36,7 @@ def register(subparsers) -> None:
     parser.set_defaults(handler=handle_install_umbrella)
 
 
-def handle_install_umbrella(args: SimpleNamespace) -> int:
+def handle_install_umbrella(args: argparse.Namespace) -> int:
     """`install` sets Trinity up for Claude Code, Codex and agy: registers the MCP
     server in each, seeds a config for a new user, and prints the check.
     `--check` only reports (setup_check.py). The optional verbs are listed last."""
@@ -46,11 +48,9 @@ def handle_install_umbrella(args: SimpleNamespace) -> int:
     # No flag: do the setup. Register Trinity in every CLI's MCP config (the same
     # writer as install-mcp, idempotent, backs up before writing), seed a config
     # for a brand-new user, then show the read-only check of what is now true.
-    from types import SimpleNamespace as _NS
-
     from ..setup_check import ensure_new_user_config, format_check, replace_gone_gemini, run_check
     from .install import handle_install_mcp, missing_chosen_config
-    refused = handle_install_mcp(_NS(scope="user"))
+    refused = handle_install_mcp(argparse.Namespace(scope="user"))
     if missing_chosen_config():
         return refused
     # The site's install command may carry TRINITY_CHANNEL; stored locally, nothing is sent here.
@@ -72,7 +72,7 @@ def handle_install_umbrella(args: SimpleNamespace) -> int:
         print(f"  trinity-local {name:<18} {summary}")
     print()
     print(("Setup is not finished: see \"NOT registered\" above. " if refused else "")
-          + "Check again any time (it changes nothing): `trinity-local install --check`.")
+          + f"Check again any time (it changes nothing): `{trinity_command()} install --check`.")
     # The founder lock is "on by default, off with one command"; the one command has to be
     # visible at the moment the default takes effect, not only on the privacy page.
     from ..telemetry import sends_events, telemetry_destination

@@ -21,8 +21,8 @@ WALL = ("error: Individual quota reached. Please upgrade your subscription to in
 
 
 def _pc(name="codex", model="gpt-6.2-astra", effort="xhigh", **extra):
-    return ProviderConfig(name=name, type="cli", enabled=True, label=name, command=[name], args=[],
-                          task_types=set(), model=model, effort=effort, **extra)
+    return ProviderConfig(name=name, type="cli", enabled=True, command=[name], args=[],
+                          model=model, effort=effort, **extra)
 
 
 def _vote(ids=("j",), verdict="PASS"):

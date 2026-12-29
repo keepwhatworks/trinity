@@ -45,7 +45,7 @@ API_SECRET = {sec!r}
 
 def _tracked_by_git() -> bool:
     r = subprocess.run(["git", "ls-files", "--error-unmatch", str(TARGET)],
-                       capture_output=True, text=True,
+                       capture_output=True, text=True, check=False,
                        cwd=str(TARGET.parent.parent.parent))
     return r.returncode == 0
 

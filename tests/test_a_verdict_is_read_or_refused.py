@@ -13,7 +13,7 @@ from unittest.mock import ANY
 
 import pytest
 
-from trinity_local import council_status, mcp_server, provider_quota
+from trinity_local import children, council_status, mcp_server, provider_quota
 from trinity_local.config import load_config
 from trinity_local.council_page import first_check_lines, render_council_page
 from trinity_local.council_runner import run_council
@@ -22,6 +22,7 @@ from trinity_local.council_runtime import (create_prompt_bundle, parse_routing_l
 from trinity_local.council_schema import CouncilMemberResult, CouncilOutcome, CouncilRoutingLabel
 from trinity_local.disagreement_ledger import find_disagreements, load_disagreements
 from trinity_local.providers import ProviderResult
+from trinity_local.state_paths import made
 from trinity_local.utils import now_iso
 
 
@@ -48,8 +49,10 @@ def test_the_last_block_is_the_verdict():
 @pytest.mark.parametrize("text,error", [
     (f"Codex wrote:\n{SHIP}\nMine:\n```routing-json\n{{\"winner\": \"claude\", \"decision\": \"Ho\n```", "json_parse_failed"),
     (HOLD + '\nOn reflection: {"winner": "codex", "decision": "Ship"}', "two_verdicts"),
-    ('{"winner": "claude", "decision": "Hold"} or {"winner": "codex", "decision": "Ship"}', "two_verdicts"),
-    ('A draft: {"winner": "claude", "decision": "Hold"}. The verdict: {"winner": ""}', "missing_winner"),
+    ('{"winner": "claude", "decision": "Hold"} or {"winner": "codex", "decision": "Ship"}', "no_routing_json_block"),
+    ('A draft: {"winner": "claude", "decision": "Hold"}. The verdict: {"winner": ""}', "no_routing_json_block"),
+    ('{"winner": "claude", "decision": "Hold"}\n{"winner": "codex", "decision": "Ship"}', "two_verdicts"),
+    ('A draft: {"winner": "claude", "decision": "Hold"}.\n{"winner": ""}', "missing_winner"),
     (HOLD + '\nCorrection: {"winner": null}', "empty_verdict"),
     ('```routing-json\n{"winner": "claude", "decision": "Hold", "decision": "Ship"}\n```', "two_values_for:decision"),
     (_block(winner=None), "empty_verdict"),
@@ -119,7 +122,7 @@ def test_a_lab_that_gave_no_answer_argues_scores_and_wins_nothing(monkeypatch, h
                           answers={"codex": _failed("codex")})
     label = outcome.routing_label
     assert outcome.winner_provider is None and label.winner == "" and label.runner_up is None
-    assert label.disagreed_claims[0]["providers_against"] == [] and list(label.provider_scores) == ["claude"]
+    assert label.disagreed_claims == [] and list(label.provider_scores) == ["claude"]
     assert [f["name"] for f in label.facets] == ["plan"]
     assert load_disagreements() == [], "a split with a lab that never answered is no split"
 
@@ -257,6 +260,7 @@ def test_a_poll_does_not_undo_an_end_written_meanwhile(home, monkeypatch):
 
 def test_a_poll_does_not_end_a_run_that_moved_on_meanwhile(home, monkeypatch):
     before = {"status": "running", "updated_at": "2026-01-01T00:00:00+00:00", "runner_pid": os.getpid(), "members": {}}
+    made(council_status.council_status_dir())
     council_status.council_status_json_path("t").write_text(json.dumps({**before, "updated_at": now_iso(), "step": 2}))
     monkeypatch.setattr(council_status, "_runner_is_alive", lambda _: True)
     assert council_status._coerce_stale_running_status("t", before) == {**before, "updated_at": ANY, "step": 2}
@@ -459,3 +463,26 @@ def test_an_update_with_older_file_times_is_noticed(monkeypatch):
     monkeypatch.setattr(mcp_server, "_stale_cache", [0.0, None])
     monkeypatch.setattr("trinity_local.telemetry._resolve_app_version", lambda: "99.0")
     assert "changed since" in mcp_server._running_stale_notice()
+
+
+def test_a_council_writes_down_whose_lab_each_seat_was_and_who_gave_the_verdict(monkeypatch, home):
+    """Two seats can be of one lab, and only the settings of that moment say so; and the first chair asked need not be the one that answered."""
+    outcome, asked = _council(monkeypatch, home, verdict=lambda name: _failed("claude", "not logged in, please log in") if name == "claude" else HOLD)
+    assert outcome.metadata["labs"] == {"claude": "anthropic", "codex": "openai"}
+    assert outcome.primary_provider == "codex", [a[:2] for a in asked]
+    assert council_status.load_council_status(_council.bundle.bundle_id)["metadata"]["chairman_provider"] == "codex"
+
+
+def test_a_council_given_up_while_the_chairman_wrote_is_none(monkeypatch, home):
+    group = children.Children()
+    token = children.CURRENT.set(group)
+
+    def given_up(_name):
+        group.stop()
+        return HOLD
+    try:
+        with pytest.raises(children.Stopped):
+            _council(monkeypatch, home, verdict=given_up)
+    finally:
+        children.CURRENT.reset(token)
+    assert load_disagreements() == [] and not list(home.glob("council_outcomes/*.json"))

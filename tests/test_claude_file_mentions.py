@@ -19,7 +19,7 @@ import pytest
 from trinity_local import providers as P
 from trinity_local.providers import BaseProvider, ProviderResult, without_file_mentions
 
-ZWSP = "​"
+ZWSP = "\u200b"
 
 # Every form that attached on 2026-10-20 (Claude Code 2.1.304), and the context it sat in.
 ATTACHED_FORMS = [

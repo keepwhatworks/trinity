@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from threading import RLock
 from typing import Any
 
 from .state_paths import council_status_dir, council_status_json_path
-from .utils import atomic_write_text, now_iso, safe_error_message
+from .utils import atomic_write_text, in_words, now_iso, safe_error_message
 
 
 _STATUS_LOCK = RLock()     # reentrant: Ctrl-C's handler writes the end of a council from inside one of these writes
@@ -128,7 +129,7 @@ def _close_open_parts(payload: dict[str, Any], status: str, why: str | None = No
     """What was still running when a council ended early ended with it."""
     payload["active_provider"], payload["active_providers"] = None, []
     said = {"completed_at": now_iso(), "reasoning_summary": why} if why else {}
-    payload["members"] = {n: {**m, "status": status, **said} if (m or {}).get("status") in _OPEN else m
+    payload["members"] = {n: {**m, "status": status, **said} if m.get("status") in _OPEN else m
                           for n, m in (payload.get("members") or {}).items()}
     if (payload.get("synthesis") or {}).get("status") in _OPEN:
         payload["synthesis"] = {**payload["synthesis"], "status": status}
@@ -153,7 +154,14 @@ def _read_status(path: Path) -> dict[str, Any] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    for part in ("members", "synthesis", "metadata"):       # one of another shape says nothing, and stopped the answer that stands elsewhere
+        if part in payload and not isinstance(payload[part], dict):
+            payload[part] = {}
+    if "members" in payload:
+        payload["members"] = {name: m for name, m in payload["members"].items() if isinstance(m, dict)}
+    return payload
 
 
 def load_council_status(status_token: str) -> dict[str, Any] | None:
@@ -165,7 +173,10 @@ def _write_status(status_token: str, payload: dict[str, Any]) -> dict[str, Any]:
     payload["status_token"] = status_token
     payload["updated_at"] = now_iso()
     # Whole or not at all: the host polls this file while the council writes it, and half of one read as no council.
-    atomic_write_text(council_status_json_path(status_token), json.dumps(payload, indent=2))
+    try:
+        atomic_write_text(council_status_json_path(status_token), json.dumps(payload, indent=2))
+    except OSError as exc:      # it is how far a council is, never what it said: a verdict was lost to it
+        print(f"trinity: how far the council is could not be written ({in_words(exc)})", file=sys.stderr)
     return payload
 
 
@@ -229,10 +240,10 @@ def init_council_run_state(
     metadata: dict[str, Any] | None = None,
     council_id: str | None = None,
     runner_pid: int | None = None,
-    member_models: dict[str, str] | None = None,
+    member_models: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     member_models = member_models or {}
-    payload = {
+    payload: dict[str, Any] = {
         "status": "running",
         "task_text": task_text,
         "bundle_id": bundle_id,
@@ -352,7 +363,8 @@ def update_synthesis_progress(
             "updated_at": now_iso(),
         }
         if output_text:
-            synthesis["response_text"] = _strip_routing_fence(output_text)
+            from .council_runtime import without_verdict
+            synthesis["response_text"] = without_verdict(output_text)
         if routing_label is not None:
             synthesis["routing_label"] = routing_label
         payload["synthesis"] = synthesis
@@ -360,20 +372,6 @@ def update_synthesis_progress(
             payload["active_provider"] = None
             payload["active_providers"] = []
         _write_status(status_token, payload)
-
-
-def _strip_routing_fence(text: str) -> str:
-    """Hide the trailing ```routing-json fenced block from the rendered
-    chairman response — it's structured data displayed elsewhere."""
-    import re
-
-    return re.sub(
-        # The last block only, not from the first one on, in every spelling the verdict is read from.
-        r"```\s*routing[-_ ]?json\s*\n(?:(?!```).)*?\n\s*```\s*$",
-        "",
-        text,
-        flags=re.DOTALL | re.IGNORECASE,
-    ).rstrip()
 
 
 def finalize_council_run_state(

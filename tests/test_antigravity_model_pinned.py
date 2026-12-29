@@ -20,8 +20,8 @@ from trinity_local.config import ProviderConfig
 
 def _agy(model="gemini-3.8-flash-high", args=None):
     return ProviderConfig(
-        name="antigravity", type="cli", enabled=True, label="Antigravity",
-        command=["agy", "-p"], args=list(args or []), task_types=set(),
+        name="antigravity", type="cli", enabled=True,
+        command=["agy", "-p"], args=list(args or []), 
         model=model, effort="high",
     )
 
@@ -88,8 +88,8 @@ class TestProvenanceMatchesTheInvocation:
         is asserted in test_injection_matches_dispatch.py."""
         cfg = _agy()
         cfg = ProviderConfig(
-            name="codex", type="codex", enabled=True, label="codex",
-            command=["codex", "exec"], args=[], task_types=set(),
+            name="codex", type="codex", enabled=True,
+            command=["codex", "exec"], args=[], 
             model="x", effort=None)
         assert P.injects_model_flag(cfg) is True
         assert P.model_provenance(cfg, echo=None) == "pinned"
@@ -99,8 +99,8 @@ class TestProvenanceMatchesTheInvocation:
         stamped pinned just because it has a model string."""
         cfg = _agy()
         cfg = ProviderConfig(
-            name="someone_elses_cli", type=cfg.type, enabled=True, label="x",
-            command=["their-cli", "-p"], args=[], task_types=set(),
+            name="someone_elses_cli", type=cfg.type, enabled=True,
+            command=["their-cli", "-p"], args=[], 
             model="x", effort=None)
         assert P.injects_model_flag(cfg) is False
         assert P.model_provenance(cfg, echo=None) != "pinned"

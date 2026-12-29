@@ -4,8 +4,9 @@ Ask all three. Keep what works. Put plans in front of Claude, Codex and Gemini b
 
 This plugin registers Trinity's MCP server in Claude Code and adds three commands.
 It carries its own copy of Trinity and, on first start, installs one Python
-package (mcp 1.x) into `~/.trinity/venv`, unless a Python it finds has it already. It needs Python 3.10 or
-newer; it looks for `python3.13` down to `python3.10` before plain `python3`.
+package (mcp 1.x) into `venv` in Trinity's folder (`~/.trinity`, or the one you set as `TRINITY_HOME`), unless the
+Python it picks has it already. It needs Python 3.11 or newer, and picks the first of `python3.13`, `3.12`, `3.11`,
+`3.14`, `3.15` and plain `python3` that is.
 
 ## Install
 

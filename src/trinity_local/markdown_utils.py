@@ -15,7 +15,7 @@ def _render_inline(text: str) -> str:
             continue
         escaped = html.escape(part)
         escaped = re.sub(
-            r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+            r"\[([^\[\]]+)\]\((https?://[^)\s]+)\)",
             r'<a href="\2">\1</a>',  # already escaped above; a second pass broke every link with an "&"
             escaped,
         )
@@ -26,7 +26,7 @@ def _render_inline(text: str) -> str:
 
 
 _TABLE_SEPARATOR_RE = re.compile(
-    r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"
+    r"^\s*(?:\|\s*)?:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"
 )
 
 
@@ -202,11 +202,11 @@ def render_markdown(text: str | None, *, heading_offset: int = 2) -> str:
 
         bullet = re.match(r"^[-*+]\s+(.*)$", marker)
         ordered = re.match(r"^\d+\.\s+(.*)$", marker)
-        if bullet or ordered:
+        if match := bullet or ordered:
             flush_paragraph()
             flush_table()
             current_kind = "ul" if bullet else "ol"
-            item_text = bullet.group(1) if bullet else ordered.group(1)
+            item_text = match.group(1)
             if list_kind not in (None, current_kind):
                 flush_list()
             list_kind = current_kind

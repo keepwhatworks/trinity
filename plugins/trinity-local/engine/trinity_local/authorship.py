@@ -33,9 +33,13 @@ import re
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from .ingest import is_user_facing_text
 from .prompt_store import PromptNode
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 REPEAT_MIN_CHARS = 40
 TEMPLATE_WORDS, TEMPLATE_MIN_SESSIONS = 8, 5
@@ -55,20 +59,20 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip().lower()
 
 
-def _epoch(ts) -> float | None:
+def _epoch(ts: object) -> float | None:
     try:
         return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError):
         return None
 
 
-def _session_origin_from_file(path: str | None, provider: str | None, memo: dict) -> str | None:
+def _session_origin_from_file(path: str | None, provider: str | None, memo: dict[str, str | None]) -> str | None:
     """For nodes ingested before `origin` existed: read it off the transcript, if still on disk."""
     if not path:
         return None
     if path in memo:
         return memo[path]
-    origin = None
+    origin: str | None = None
     try:
         with open(path, errors="replace") as fh:
             if provider == "claude":
@@ -88,7 +92,8 @@ def _session_origin_from_file(path: str | None, provider: str | None, memo: dict
                     if not isinstance(d, dict):
                         continue
                     if d.get("type") == "session_meta":
-                        p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
+                        meta = d.get("payload")
+                        p = meta if isinstance(meta, dict) else {}
                         src = p.get("source")
                         origin = ("headless" if p.get("originator") == "codex_exec"
                                   or (isinstance(src, dict) and "subagent" in src) else "interactive")
@@ -143,7 +148,7 @@ def _skeleton(text: str) -> str | None:
     return " ".join(words[:TEMPLATE_WORDS]) if len(words) >= TEMPLATE_WORDS else None
 
 
-def _earliest(nodes: list[PromptNode], key) -> dict[str, str]:
+def _earliest(nodes: list[PromptNode], key: Callable[[PromptNode], str | None]) -> dict[str, str]:
     """key(node) -> the id of the first node that has it, by the time it was typed."""
     first: dict[str, tuple[float, str]] = {}
     for n in nodes:
@@ -156,7 +161,7 @@ def _earliest(nodes: list[PromptNode], key) -> dict[str, str]:
 
 def classify(nodes: list[PromptNode]) -> tuple[dict[str, str], dict[str, str]]:
     """(id -> the rule that dropped it, id -> the user's own lines inside a paste)."""
-    origins: dict = {}
+    origins: dict[str, str | None] = {}
 
     def long_text(n: PromptNode) -> str | None:
         key = _norm(n.text)
@@ -164,14 +169,14 @@ def classify(nodes: list[PromptNode]) -> tuple[dict[str, str], dict[str, str]]:
 
     first_copy = _earliest(nodes, long_text)
     first_of_form = _earliest(nodes, lambda n: _skeleton(n.text))
-    sessions_of_form: dict[str, set] = defaultdict(set)
+    sessions_of_form: dict[str, set[str]] = defaultdict(set)
     for n in nodes:
         if form := _skeleton(n.text):
             sessions_of_form[form].add(n.transcript_id)
 
     dropped: dict[str, str] = {}
     maybe_pasted: list[PromptNode] = []
-    seen: dict[str, set] = defaultdict(set)
+    seen: dict[str, set[str | None]] = defaultdict(set)
     for n in sorted(nodes, key=lambda n: (n.transcript_id, n.turn_index)):
         key, form = long_text(n), _skeleton(n.text)
         repeat = key in seen[n.transcript_id]

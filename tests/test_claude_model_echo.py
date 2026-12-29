@@ -133,3 +133,12 @@ class TestTheGuardIsNotTrippedByAHelper:
         from trinity_local.providers import is_model_substitution
         echo = parse_claude_json(_payload(_mu("claude-haiku-4-5", 120, "claude-haiku-4-5")))["model"]
         assert is_model_substitution("claude-fable-5-1", echo) is True
+
+
+@pytest.mark.parametrize("asked, answered, another", [
+    ("best", "claude-opus-5-6", False), ("opusplan", "claude-sonnet-5-6", False), ("default", "claude-haiku-5-5", False), ("haiku", "claude-sonnet-5-6", True),
+    ("haiku", "claude-haiku-5-5", False), ("haiku", "claude-opus-5-6", True), ("opus", "claude-sonnet-5-6", True), ("claude-haiku-5-5", "claude-sonnet-5-6", True)])
+def test_a_name_that_claude_code_resolves_itself_is_answered_by_what_it_picks(asked, answered, another):
+    """`best` and `opusplan` run the model Claude Code picks. Its answer was thrown away as another model's. `haiku` names one."""
+    from trinity_local.providers import is_model_substitution
+    assert is_model_substitution(asked, answered) is another

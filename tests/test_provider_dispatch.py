@@ -29,14 +29,11 @@ def test_codex_model_guard_honours_the_short_flag_alias(monkeypatch, tmp_path):
     from trinity_local.config import load_config
 
     cfg = load_config(None).providers["codex"]
-    for spelling in ("-m", "--model"):
-        cfg2 = dataclasses.replace(
-            cfg, model="gpt-5.6-luna",
-            args=["--sandbox", "read-only", spelling, "gpt-5.6-terra"],
-        )
+    for spelling in (["-m", "gpt-5.6-terra"], ["--model", "gpt-5.6-terra"], ["-mgpt-5.6-terra"], ["--model=gpt-5.6-terra"]):
+        cfg2 = dataclasses.replace(cfg, model="gpt-5.6-luna", args=["--sandbox", "read-only", *spelling])
         make_provider(cfg2).run("hi", tmp_path)
         argv = captured["argv"]
-        n_model = sum(1 for a in argv if a in ("-m", "--model"))
+        n_model = sum(1 for a in argv if a.startswith(("-m", "--model")))
         assert n_model == 1, (
             f"caller passed {spelling!r}; argv carries {n_model} model flags "
             f"({argv}). Two model flags make the CLI exit 2 with empty stdout, "

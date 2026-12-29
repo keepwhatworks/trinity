@@ -347,7 +347,7 @@ class CouncilOutcome:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        payload = {
+        payload: dict[str, Any] = {
             "council_run_id": self.council_run_id,
             "bundle_id": self.bundle_id,
             "task_cluster_id": self.task_cluster_id,
@@ -379,3 +379,54 @@ class CouncilOutcome:
         if self.metadata:
             payload["metadata"] = self.metadata
         return payload
+
+
+def failure_detail(failure: dict[str, Any]) -> str:
+    """The human-readable reason a member failed, short enough for one line."""
+    text = str(failure.get("detail") or failure.get("error") or failure.get("reason") or "failed")
+    return text.strip().splitlines()[0][:160] if text.strip() else "failed"
+
+
+def labs_that_answered(outcome: CouncilOutcome) -> set[str]:
+    """A caller may supply two answers of one lab, and two seats can start one lab's program; that is still one lab. It has
+    the name of the first of its seats."""
+    recorded = (outcome.metadata or {}).get("labs")
+    labs = recorded if isinstance(recorded, dict) else {}
+    names: dict[str, str] = {}
+    for m in outcome.member_results:
+        slug = normalize_provider_slug(m.provider)
+        if (m.output_text or "").strip():
+            names.setdefault(str(labs.get(slug) or slug), slug)
+    return set(names.values())
+
+
+def who_took_part(outcome: CouncilOutcome) -> dict[str, Any]:
+    """How many answered, and each lab that was lost with its reason. Everyone who is shown a verdict is shown this: the
+    caller of the MCP tool, the reader of `plan`, and the reader of the council's page.
+
+    A council that lost Claude looked like a two-member council someone had asked for. Of the councils in the 30 days
+    before 2026-09-28, 70% had lost a lab, and no caller was told."""
+    md = outcome.metadata or {}
+    # `detail` carries the human reason ("codex usage limit reached, resets 4:12 AM"); a reason code alone left an
+    # agent unable to tell the user why.
+    lost = [{"provider": f.get("provider"), "reason": f.get("reason"), "detail": failure_detail(f)}
+            for f in (md.get("member_failures") or []) if isinstance(f, dict)]
+    # An older record names the lost lab without saying why.
+    said = {x["provider"] for x in lost}
+    lost += [{"provider": p, "reason": "not recorded", "detail": "no reason recorded"}
+             for p in (md.get("failed_members") or []) if p not in said]
+    # Labs, not answers: two answers of one lab are one voice.
+    answered = labs_that_answered(outcome)
+    told: dict[str, Any] = {"member_count": len(answered), "degraded": bool(lost)}
+    if lost:
+        told["failed_members"] = lost
+        told["degraded_notice"] = (
+            f"DEGRADED: {len(answered)} of {len(answered | {x['provider'] for x in lost})} labs answered; lost "
+            + ", ".join(f"{x['provider']} ({x['detail']})" for x in lost)
+            + ". Read agreement as agreement among the labs that answered, "
+            "not as three-lab consensus.")
+    elif len(answered) == 1:
+        answers = sum(1 for m in outcome.member_results if (m.output_text or "").strip())
+        told["degraded_notice"] = f"Only one lab answered ({', '.join(answered)}), " + (
+            "so nothing was compared." if answers == 1 else f"{answers} times: where the answers agree, one lab agrees with itself.")
+    return told

@@ -4,17 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trinity-local"
-version = "1.8.0"
+version = "1.8.1"
 description = "Ask Claude, Codex and Gemini at once and see where they split, before you commit to a plan or call a change done. Local, on the subscriptions you already have."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -52,6 +51,9 @@ trinity_local = [
 # guard shells out to a missing `python -m pyflakes`, gets empty stdout, and
 # passes VACUOUSLY — a false green exactly in CI, which installs only `.[test]`.
 test = ["pytest>=7", "pyflakes>=3"]
+# scripts/lint.py. Pinned: a new release of a checker must not turn CI red by itself.
+# The last three build the wheel that scripts/wheel_smoke.py tries.
+lint = ["mypy==2.5.0", "ruff==0.17.8", "shellcheck-py==0.11.0.1", "build", "setuptools>=68", "wheel"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -60,7 +62,49 @@ markers = [
 ]
 
 [tool.mypy]
-python_version = "3.10"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = false
+files = ["src/trinity_local"]
+strict = true
+python_version = "3.11"
+
+# Rules that stand for a fault a past version had, or that cost nothing: no style.
+[tool.ruff]
+target-version = "py311"
+line-length = 160
+
+[tool.ruff.lint]
+select = [
+    "E9", "F",                  # names that do not exist, syntax newer than the oldest Python
+    "E711", "E712", "E721", "E722",     # comparing with None, True or a type; an except that takes Ctrl-C too
+    "B",                        # defaults and closures shared by accident, zip of unequal lengths
+    "PLE", "PLW1510",           # wrong calls; a program's exit code that nobody looks at
+    "DTZ",                      # a time without its zone
+    "ASYNC", "RUF006",          # the server stands still; a task nobody holds
+    "RUF012", "RUF013", "PGH",  # one list for all objects; None where the type says no; an ignore that hides everything
+    "S602", "S604", "S605",     # text that a shell reads
+    "TID251",                   # the calls named below, outside the module that makes them safe
+    "RUF100",                   # an exception for a rule that no longer needs one
+    "RET503", "ARG001",         # a path that returns nothing; an argument that does nothing
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"subprocess.run".msg = "runtime_env.run_with_runtime_env or children.run: it stops with the run and never waits for input"
+"subprocess.call".msg = "runtime_env.run_with_runtime_env or children.run"
+"subprocess.check_call".msg = "runtime_env.run_with_runtime_env or children.run"
+"subprocess.check_output".msg = "runtime_env.run_with_runtime_env or children.run"
+"subprocess.Popen".msg = "runtime_env.run_with_runtime_env or children.run"
+"os.setpgrp".msg = "a process in a group of its own gets no Ctrl-C from the terminal; children.run gives one to what it starts"
+"os.setpgid".msg = "as os.setpgrp"
+"os.setsid".msg = "as os.setpgrp"
+"os.system".msg = "runtime_env.run_with_runtime_env or children.run"
+"os.popen".msg = "runtime_env.run_with_runtime_env or children.run"
+"asyncio.create_subprocess_exec".msg = "runtime_env.run_with_runtime_env or children.run"
+"asyncio.create_subprocess_shell".msg = "runtime_env.run_with_runtime_env or children.run"
+"shutil.which".msg = "runtime_env.which_on_runtime_path: an editor starts Trinity with a short PATH"
+
+[tool.ruff.lint.per-file-ignores]
+"src/trinity_local/children.py" = ["TID251"]
+"src/trinity_local/runtime_env.py" = ["TID251"]
+"scripts/**" = ["TID251"]
+"tests/**" = ["TID251", "E712", "B", "DTZ", "ARG001", "S602", "S604", "S605", "ASYNC", "PLW1510", "RUF012", "RET503"]
+"internal/**" = ["ALL"]
+".claude/**" = ["ALL"]

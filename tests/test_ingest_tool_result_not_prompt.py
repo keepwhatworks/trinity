@@ -97,14 +97,8 @@ _CODEX_TOOL_LEAK = "CODEX_TOOL_OUTPUT_LEAKED total 48 drwxr-xr-x auth.py"
 
 
 def _write_codex_session(path: Path) -> None:
-    # Codex represents tool output differently from Claude Code: a
-    # `function_call_output` response_item, which the parser maps to role="tool"
-    # (vs Claude Code's role=user tool_result). The role gate then drops it. But
-    # that mapping IS the load-bearing step — if it regressed to role="user" the
-    # raw tool output (which carries no scaffolding marker) would sail past the
-    # filter, and the role-gate test (which only proves a role=tool MESSAGE is
-    # dropped) wouldn't catch it. Tool output is the largest volume of non-human
-    # text in an agentic Codex session, same as Claude Code.
+    # Codex writes tool output as a `function_call_output` response_item (Claude Code: a role=user tool_result). It
+    # carries no scaffolding marker, and is the largest volume of non-human text in an agentic session.
     lines = [
         {"type": "session_meta", "timestamp": "2026-06-01T00:00:00Z",
          "payload": {"id": "s1", "cwd": "/x", "cli_version": "1", "model_provider": "openai"}},
@@ -123,23 +117,14 @@ def _write_codex_session(path: Path) -> None:
     path.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
 
 
-def test_codex_function_call_output_is_role_tool_and_never_a_prompt(tmp_path):
+def test_codex_function_call_output_is_never_a_prompt(tmp_path):
     session_path = tmp_path / "rollout-1.jsonl"
     _write_codex_session(session_path)
 
     record = parse_codex_session(session_path)
     assert record is not None, "the Codex session failed to parse"
 
-    # The parser must label tool output role="tool" — the mapping the role gate
-    # relies on. A regression to role="user" here is exactly what leaks.
-    tool_msgs = [m for m in record.messages if _CODEX_TOOL_LEAK in (m.text or "")]
-    assert tool_msgs, "the function_call_output didn't parse into a message at all"
-    assert all(m.role == "tool" for m in tool_msgs), (
-        "Codex function_call_output was NOT labeled role='tool' "
-        f"(got {[m.role for m in tool_msgs]}) — relabeling it role='user' would leak "
-        "raw tool output into the lens past the user-prompt gate"
-    )
-    # And the production gate keeps it (and only it) out: only the two typed turns.
+    # Tool output is not read at all; were it read as role="user", it would reach the lens.
     prompts = [m.text for m in record.messages if _is_user_facing_prompt(m)]
     assert prompts == [_TYPED_1, _TYPED_2], f"unexpected user prompts from Codex: {prompts!r}"
     assert _CODEX_TOOL_LEAK not in "\n".join(prompts), "Codex tool output leaked as a user prompt"

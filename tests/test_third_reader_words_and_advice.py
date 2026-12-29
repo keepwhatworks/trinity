@@ -13,6 +13,7 @@ import pytest
 from trinity_local import config, health_checks, mcp_server, setup_check, telemetry, verify
 from trinity_local.commands import config_cmd, council, install, status
 from trinity_local.providers import ProviderError, ProviderResult
+from trinity_local.state_paths import made
 from trinity_local.verify_rule import Kernel, Panel, triage
 
 REPO = Path(__file__).resolve().parents[1]
@@ -131,7 +132,7 @@ def test_a_lineup_with_nobody_on_says_so(monkeypatch, tmp_path):
 def test_a_reader_of_no_known_lab_is_not_counted_as_a_lab(vote):
     kernel = Kernel(ran=True, relevant=True, green=True)
     said = triage(kernel, Panel(ran=True, asked=True, votes={"claude": vote, "codex": vote, "ollama_local": vote})).reason
-    assert "3 " not in said and "2 " in said, said
+    assert "from 2 labs and 1 whose lab is not known" in said, said
 
 
 def test_status_does_not_say_a_test_of_an_installed_copy_never_tested_it(monkeypatch, tmp_path):
@@ -162,9 +163,9 @@ def test_the_setup_check_repairs_the_config_it_looked_at(chosen, monkeypatch):
 def test_a_broken_chosen_config_is_repaired_by_name(chosen, capsys):
     chosen.write_text("{oops")
     with pytest.raises(ValueError, match=re.escape(f"trinity-local --config {chosen} config --init")):
-        config_cmd.change_settings(chosen, ["max_turns=3"])
+        config_cmd.change_settings(chosen, ["default_primary_provider=codex"])
     chosen.unlink()
-    args = SimpleNamespace(config=str(chosen), init=False, assignments=["max_turns=3"], as_json=False)
+    args = SimpleNamespace(config=str(chosen), init=False, assignments=["default_primary_provider=codex"], as_json=False)
     assert config_cmd.handle_config(args) == 1
     assert f"trinity-local --config {chosen} config --init" in capsys.readouterr().out
 
@@ -363,7 +364,7 @@ def test_the_core_that_status_says_to_rename_does_not_stop_an_uninstall(tmp_path
     from trinity_local.lens import rewrite_core_advice
     (tmp_path / "th").mkdir()
     (tmp_path / "th/config.json").write_text("{}")
-    old = Path(re.search(r"mv \S+ (\S+?)`", rewrite_core_advice()).group(1))
+    old = Path(re.search(r"mv -n \S+ (\S+?)`", rewrite_core_advice()).group(1))
     old.write_text("me")
     assert install._not_ours_to_delete(tmp_path / "th") is None
 
@@ -450,6 +451,7 @@ def test_an_activation_an_older_release_kept_retrying_is_not_sent_once_more(monk
     monkeypatch.setattr(telemetry, "_ga4_credentials", lambda: ("G-TEST", "secret"))
     sent = []
     monkeypatch.setattr(telemetry, "_send_event_to_ga4", lambda *a, **k: sent.append(1) or False)
+    made(telemetry.telemetry_settings_dir())
     telemetry.telemetry_settings_path().write_text(json.dumps({"sharing_enabled": True, "share_usage_events": True,
                                                                "activation_attempted_at": "2026-12-01T00:00:00+00:00"}))
     telemetry.record_activation("council")
@@ -500,7 +502,7 @@ def test_a_list_cut_off_before_its_end_is_not_an_empty_one():
 def test_a_file_named_like_a_build_folder_is_not_ours_to_delete(tmp_path):
     (tmp_path / "venv.123").write_text("mine")
     (tmp_path / "venv.124").mkdir()
-    assert not install._is_ours(tmp_path / "venv.123") and install._is_ours(tmp_path / "venv.124")
+    assert install.not_ours(tmp_path / "venv.123") == "venv.123" and install.not_ours(tmp_path / "venv.124") is None
 
 
 def test_the_first_run_advice_brings_in_every_lab_it_names(home, signed_in, tmp_path, capsys, monkeypatch):
@@ -525,3 +527,12 @@ def test_a_gemini_whose_model_is_gone_is_named_beside_a_ready_lab(home, signed_i
     monkeypatch.setattr(setup_check, "agy_listed_models", lambda timeout=30: ["gemini-5-pro-high"])
     said = _status(capsys)
     assert "sign in to a second" not in said and "config --set providers.antigravity.model=gemini-5-pro-high" in said
+
+
+def test_no_public_page_promises_what_is_not_so():
+    """A council and a lens build send text to the labs, and no verdict is weighted by a record of one's choices."""
+    root = Path(__file__).resolve().parents[1]
+    false = re.compile(r"nothing (?:ever )?uploads|(?:transcripts|prompts)[^.]{0,20} never (?:ever )?(?:leaves? (?:my|your|the|this)|uploaded)|nothing leaves|side with|nothing but categorical", re.I)
+    found = {str(p.relative_to(root)): n for p in [root / "README.md", *(root / "docs").rglob("*.html"), *(root / "docs").rglob("*.md"), root / "docs/llms.txt", *(root / "plugins").rglob("*.md")]
+             if p.is_file() and not {"articles", "papers"} & set(p.parts) and (n := len(false.findall(" ".join(p.read_text(encoding="utf-8").split()))))}
+    assert not found

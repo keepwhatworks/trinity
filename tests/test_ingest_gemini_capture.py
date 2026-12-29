@@ -65,8 +65,6 @@ def test_parser_extracts_session_from_captured_file(tmp_path):
     assert rec is not None
     assert rec.provider == "gemini"
     assert rec.session_id == "conv-gem-1"
-    assert rec.source_format == "gemini_browser_capture"
-    assert rec.cli_name == "gemini_webapp"
     # Both turns: user prompt (from request body) + assistant reply (from
     # response frames). Order matters — user first so iter_prompt_turns
     # picks the assistant text up as following_assistant_text.

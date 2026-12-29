@@ -16,12 +16,15 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from .council_schema import is_hindsight_synthesis, normalize_provider_slug
-from .state_paths import trinity_home
+from .config import trinity_home
+from .providers import not_an_answer
 from .verify_rule import LAB_OF
 
 _STOP = frozenset(
@@ -59,9 +62,20 @@ class Disagreement:
         return bool(f and a) and f != a
 
 
-def _labs(slugs: Any) -> list[str]:
+def _lab_in(recorded: dict[str, Any], slug: str) -> str:
+    lab = recorded.get(normalize_provider_slug(slug.strip().lower()))
+    return lab if isinstance(lab, str) and lab else lab_of(slug)
+
+
+def _labs(slugs: Any, of: Callable[[str], str]) -> list[str]:
     """The labs named on one side; a record whose side is not a list of names has nobody on it."""
-    return [lab_of(s) for s in slugs if isinstance(s, str)] if isinstance(slugs, list) else []
+    return [of(s) for s in slugs if isinstance(s, str)] if isinstance(slugs, list) else []
+
+
+def _answered(member: dict[str, Any]) -> bool:
+    """Older versions kept a usage notice, or what a failed run had printed, as an answer."""
+    md = member.get("metadata")
+    return not_an_answer(str(member.get("output_text") or "")) is None and (md.get("returncode") if isinstance(md, dict) else None) in (None, 0)
 
 
 def load_disagreements(home: str | None = None) -> list[Disagreement]:
@@ -79,10 +93,14 @@ def load_disagreements(home: str | None = None) -> list[Disagreement]:
         if not isinstance(label, dict) or is_hindsight_synthesis(rec.get("metadata")):
             continue
         # Only who answered can have argued or won. A record without its answers is taken at its word.
-        there = {lab_of(str(m.get("provider") or "")) for m in rec.get("member_results") or []
-                 if isinstance(m, dict) and str(m.get("output_text") or "").strip()} if isinstance(
-                     rec.get("member_results"), list) else set()
-        picked = lab_of(str(rec.get("winner_provider") or label.get("winner") or ""))
+        md = rec.get("metadata")
+        recorded = md.get("labs") if isinstance(md, dict) else None         # two seats can be of one lab, and the council wrote down which
+        of = partial(_lab_in, recorded if isinstance(recorded, dict) else {})
+        members = [m for m in rec["member_results"] if isinstance(m, dict)] if isinstance(rec.get("member_results"), list) else []
+        there = {of(str(m.get("provider") or "")) for m in members if _answered(m)}
+        if members and not there:
+            continue        # nobody answered, so nobody split
+        picked = of(str(rec.get("winner_provider") or label.get("winner") or ""))
         claims = label.get("disagreed_claims")
         for c in claims if isinstance(claims, list) else []:
             if not (isinstance(c, dict) and c.get("claim")):
@@ -92,8 +110,8 @@ def load_disagreements(home: str | None = None) -> list[Disagreement]:
                 at=str(rec.get("created_at") or ""),
                 claim=str(c["claim"]),
                 why_matters=str(c.get("why_matters") or ""),
-                providers_for=[lab for lab in _labs(c.get("providers_for")) if not there or lab in there],
-                providers_against=[lab for lab in _labs(c.get("providers_against")) if not there or lab in there],
+                providers_for=[lab for lab in _labs(c.get("providers_for"), of) if not there or lab in there],
+                providers_against=[lab for lab in _labs(c.get("providers_against"), of) if not there or lab in there],
                 chairman_winner=picked if not there or picked in there else "",
             )
             if d.is_cross_lab:
@@ -106,7 +124,7 @@ def _words(text: str) -> set[str]:
     return {w for w in re.findall(r"[^\W_]{2,}", text.lower()) if w not in _STOP}
 
 
-def find_disagreements(query: str, *, top_k: int = 5, home: str | None = None) -> list[dict]:
+def find_disagreements(query: str, *, top_k: int = 5, home: str | None = None) -> list[dict[str, Any]]:
     """The past disagreements that share words with `query`, best first, newest first on a tie.
     A word counts for more the fewer claims it appears in. `relevance` is the share of the query's
     weight that was found (0 to 1), and `matched` names the words, so a weak match is visible."""

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import tomllib
 
 @pytest.fixture
 def home(patch_trinity_home: Path) -> Path:
@@ -242,12 +243,9 @@ class TestUninstall:
         out = capsys.readouterr().out
         assert "Removed:" in out
 
-        # Files exist but Trinity entries gone.
-        claude_cfg = json.loads(claude_path.read_text())
-        assert "trinity-local" not in claude_cfg.get("mcpServers", {})
-        cursor_cfg = json.loads(cursor_path.read_text())
-        assert "trinity-local" not in cursor_cfg.get("mcpServers", {})
-        codex_content = codex_path.read_text()
+        # Trinity made these, and they held nothing else.
+        assert not claude_path.exists() and not cursor_path.exists()
+        codex_content = codex_path.read_text() if codex_path.exists() else ""
         assert "[mcp_servers.trinity-local]" not in codex_content
 
     def test_idempotent_when_nothing_installed(self, home: Path, monkeypatch, capsys):
@@ -297,9 +295,7 @@ class TestUninstall:
         A basic (double-quoted) string would mangle `\\P` / `\\x` as escape
         sequences; the writer uses a literal (single-quoted) string, so tomllib
         parses it and the command round-trips byte-for-byte."""
-        import pytest as _pytest
 
-        tomllib = _pytest.importorskip("tomllib")  # 3.11+; CI runs 3.12
         from trinity_local.commands.install import _write_codex_toml_mcp_config
 
         target = home / ".codex" / "config.toml"
@@ -370,7 +366,7 @@ class TestUninstall:
         # Only the canonical (unquoted) section remains; old blocks gone.
         assert content.count("[mcp_servers.") == 1
         assert "/old/python" not in content
-        assert "TRINITY_HOME" not in content
+        assert "/tmp/old" not in content
         assert "STALE" not in content
         assert 'model = "gpt-5.5"' in content  # unrelated config preserved
 
@@ -383,9 +379,7 @@ class TestUninstall:
         next top-level section) would clobber them. Gemini's JSON path guards
         the same thing (playwright/github survive); this pins the harder TOML
         rewrite path. Manually confirmed against the live install 2026-05-31."""
-        import pytest as _pytest
 
-        tomllib = _pytest.importorskip("tomllib")  # 3.11+; CI runs 3.12
         codex_path = home / ".codex" / "config.toml"
         codex_path.parent.mkdir(parents=True, exist_ok=True)
         codex_path.write_text(

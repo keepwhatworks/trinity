@@ -53,6 +53,8 @@ A new one can't ship until it is listed here (`tests/test_green_gate_registry.py
 | `_check_telemetry_destination` | `health_checks.py` | hard when sharing is on | There is somewhere to send to; "sharing on" with no destination fails |
 | `_check_retired_dirs_reclaimable` | `health_checks.py` | soft | Folders nothing reads any more, with their size and the exact `rm` command |
 | `render_docs --check` exit 0 | `scripts/render_docs.py` | decides whether docs ship | Every fact in `facts.py` that a doc quotes between markers is current. The check never writes: it once fixed the drift and then reported it, so it could fail only once |
+| `undo_check` exit 0 | `scripts/undo_check.py` | decides whether a fix is guarded | Each changed piece was put back alone, and then a named test failed that passes without the change, or the program no longer held together. Tests that do not start, a lint step that is red anyway, a test that fails by chance and a leftover import are no notice; the first two end with exit 2 |
+| Every situation passes | `tests/test_every_run.py` | decides whether a release ships | The installed program ran on a throwaway computer against stand-ins for the labs, and every rule in `tests/world.py` held. A situation that never reached what it is about says "this situation checks nothing" and is red |
 
 ## Shapes this bug has taken
 

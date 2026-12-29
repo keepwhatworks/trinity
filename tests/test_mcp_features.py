@@ -211,15 +211,16 @@ def test_run_council_description_promises_only_returned_fields():
     """The description promised facets, provider_scores and combined_answer + grafts, which the
     result never carries, and named `ask()`, which is off the tool list (coherence review
     2026-10-15). Every field it names as returned must be a key the summary can produce."""
-    import re
-
     from trinity_local import mcp_server
     tools = {t.name: t for t in asyncio.run(mcp_server.handle_list_tools())}
     desc = tools["run_council"].description
     for gone in ("facets", "provider_scores", "combined_answer", "grafts", "ask()", "HORIZON"):
         assert gone not in desc, gone
-    src = __import__("inspect").getsource(mcp_server._outcome_summary)
+    from trinity_local.council_schema import CouncilOutcome
+    returned = mcp_server._outcome_summary(CouncilOutcome(
+        council_run_id="c", bundle_id="b", task_cluster_id="t", primary_provider="claude",
+        metadata={"member_failures": [{"provider": "codex", "reason": "quota_exhausted"}]}))
     for field in ("decision", "flip_condition", "first_check", "agreed_claims", "disagreed_claims", "winner",
                   "runner_up", "confidence", "routing_lesson", "degraded", "failed_members",
                   "degraded_notice"):
-        assert field in desc and re.search(rf'"{field}"', src), field
+        assert field in desc and field in returned, field

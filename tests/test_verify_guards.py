@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from trinity_local.verify import GUARDS_FILE, GUARDS_TOKEN, allow_guards, guards_fix, load_guards, read_guards, verify
+from trinity_local import verify as trinity_verify
+from trinity_local.verify import GUARDS_FILE, GUARDS_TOKEN, allow_guards, guards_fix, load_guards, verify
 
 PY = sys.executable
 
@@ -264,7 +265,7 @@ def test_guards_switch_off_only_on_purpose(repo, monkeypatch):
 
 def test_a_missing_file_is_no_guards_and_a_malformed_one_is_refused_at_trust(repo, tmp_path):
     cwd, _ = repo
-    assert load_guards(cwd) == ([], {"declared": False, "trusted": False}) and read_guards(cwd) == []
+    assert load_guards(cwd) == ([], {"declared": False, "trusted": False})
     outside = tmp_path / "not-a-repo"
     outside.mkdir()
     assert load_guards(outside)[0] == []
@@ -320,16 +321,21 @@ def test_two_guards_with_one_id_are_refused_at_approval(repo):
     cwd, _ = repo
     (cwd / ".trinity").mkdir()
     (cwd / GUARDS_FILE).write_text(json.dumps([{"id": "a", "command": "true"}, {"id": "a", "command": "false"}]))
-    with pytest.raises(ValueError, match="duplicate"):
+    with pytest.raises(ValueError, match="more than one criterion has the id 'guard:a'"):
         allow_guards(cwd)
 
 
-def test_a_second_approval_keeps_the_first_token(repo):
-    """Two approvals at the same moment: the second wrote a new token, and the first then trusted nothing."""
+def test_a_second_approval_keeps_the_first_token(repo, monkeypatch):
+    """Two approvals at the same moment: the second looked before the first had written, wrote a new token, and the
+    first then trusted nothing."""
     cwd, _ = repo
     _guard(cwd, ok=True)
-    token = (cwd / ".git" / GUARDS_TOKEN).read_text()
-    allow_guards(cwd)
+    token, real, too_early = (cwd / ".git" / GUARDS_TOKEN).read_text(), trinity_verify._repo_token, iter([""])
+
+    def looks(where, create=False):
+        return real(where, create) if (seen := next(too_early, None)) is None else seen
+    monkeypatch.setattr(trinity_verify, "_repo_token", looks)
+    assert real(str(cwd / ".git"), create=True) == token.strip() and next(too_early, None) is None
     assert (cwd / ".git" / GUARDS_TOKEN).read_text() == token and load_guards(cwd)[1]["trusted"]
     assert [p.name for p in (cwd / ".git").glob(GUARDS_TOKEN + "*")] == [GUARDS_TOKEN]
 

@@ -5,11 +5,12 @@ import argparse
 import json
 import sys
 
-from ..lens import PROMPTS, REPLIES, LensError, build_lens, read_lens, rewrite_core_advice
-from ..utils import for_terminal
+from ..config import trinity_command
+from ..lens import PROMPTS, REPLIES, LensError, build_lens, held, rewrite_core_advice
+from ..state_paths import lens_path
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     build = subparsers.add_parser(
         "lens", aliases=["lens-build", "lens-setup"],
         help="Build your lens (~/.trinity/memories/lens.md): the trade-offs you keep making, "
@@ -29,7 +30,7 @@ def _at_least_one(text: str) -> int:
     return n
 
 
-def handle_lens(args) -> int:
+def handle_lens(args: argparse.Namespace) -> int:
     from ..stale_pass import run_stale_pass
     from ..utils import autoscan_disabled
     if not autoscan_disabled():
@@ -54,14 +55,18 @@ def handle_lens(args) -> int:
         print(f"  Its one-paragraph summary was kept as it is; {rewrite_core_advice()}.", file=sys.stderr)
     if built["core"] == "failed":
         print("  Its one-paragraph summary (core.md) was not written: no model gave one that could be used. "
-              "Run `trinity-local lens` again to retry.", file=sys.stderr)
+              f"Run `{trinity_command()} lens` again to retry.", file=sys.stderr)
     if built["core"] == "waiting":
         print("  It holds no trade-off seen from both sides yet, so councils get nothing from it and its one-paragraph "
               "summary waits. Build it again when you have more history.", file=sys.stderr)
     return 0
 
 
-def handle_lens_show(args) -> int:
-    text = read_lens()
-    print(for_terminal(text or "") or "There is no lens yet. Build it with `trinity-local lens`.", file=None if text else sys.stderr)
+def handle_lens_show(_args: argparse.Namespace) -> int:
+    try:
+        text = held(lens_path())
+    except LensError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(text or f"There is no lens yet. Build it with `{trinity_command()} lens`.", file=None if text else sys.stderr)
     return 0 if text else 1

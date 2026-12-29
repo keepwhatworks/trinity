@@ -133,3 +133,18 @@ def test_skill_md_synced_across_all_copies():
             "from skills/trinity/SKILL.md (canonical). Re-sync with:\n"
             "  cp skills/trinity/SKILL.md .claude/skills/trinity/SKILL.md"
         )
+
+
+def test_every_page_that_tells_an_agent_to_call_verify_names_what_the_call_needs():
+    """1.8.1 made `cwd` required, and the skill and the page for agents went on without it: a call made as they said was refused."""
+    import asyncio
+
+    from trinity_local import mcp_server
+    repo = Path(__file__).resolve().parents[1]
+    tools = asyncio.run(mcp_server.handle_list_tools())
+    needed = next(tool.inputSchema["required"] for tool in tools if tool.name == "verify")
+    assert "cwd" in needed and "diff" in needed
+    for page in ("skills/trinity/SKILL.md", "docs/llms.txt", "plugins/trinity-local/commands/verify.md", "plugins/trinity-local/agents/trinity-verify.md"):
+        said = (repo / page).read_text(encoding="utf-8")
+        assert "`cwd`" in said and "diff" in said, page
+    assert "`cwd`" in mcp_server.SERVER_INSTRUCTIONS

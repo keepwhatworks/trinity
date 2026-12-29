@@ -106,6 +106,9 @@ class TestCheckAdapter:
         status = check_adapter(spec)
         assert status.installed is True
         assert status.transcript_count == 1
+        (transcript_dir / "local_001.json").unlink()
+        left = check_adapter(spec)      # what an app that was removed leaves behind was counted as an app that is there
+        assert left.installed is False and str(transcript_dir) in (left.error or "")
 
 
 class TestAntigravityCountMatchesIngest:
@@ -128,3 +131,14 @@ class TestAntigravityCountMatchesIngest:
         (legacy / "old.pb").write_text("")
         spec = next(s for s in adapters._PROVIDER_SPECS if s["provider"] == "antigravity")
         assert _count_transcripts(spec["transcript_root"](), spec["glob"]) == 2
+
+
+def test_status_counts_where_ingest_reads(tmp_path, monkeypatch):
+    """`status` had its own path to Codex's transcripts and said 0 for a user who keeps Codex in another folder."""
+    from trinity_local import adapters, watch_runtime
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "work"))
+    roots = {s["provider"]: s["transcript_root"]() for s in adapters._PROVIDER_SPECS}
+    assert roots["codex"] == tmp_path / "work" / "sessions"
+    assert roots == {name: watch_runtime._source_root(name) for name in roots}

@@ -31,6 +31,14 @@ class TestStop:
         assert triage(K(False, relevant=False), Panel(ran=True, votes=ALL_PASS)).outcome == "READ"
 
 
+@pytest.mark.parametrize("green", [True, False, None])
+@pytest.mark.parametrize("votes", [ALL_PASS, SPLIT, ALL_FAIL, {}], ids=["agree", "split", "object", "none"])
+def test_a_blocking_test_without_a_result_is_never_passed_over(green, votes):
+    """`would_skip` means everything asked was answered. A blocking test that gave no result was not."""
+    t = triage(Kernel(ran=True, relevant=True, green=green, no_result=("slow",)), Panel(ran=bool(votes), votes=votes))
+    assert t.outcome == ("STOP" if green is False else "READ") and "would_skip" not in t.reason and "a relevant test is green" not in t.reason
+
+
 class TestSkip:
     """SKIP stopped shipping 2026-09-09. Two councils, six models, unanimous
     both times (amd_0217, amd_0226): no output may authorise omitting human
@@ -102,7 +110,7 @@ class TestRead:
     def test_no_test_with_consensus_is_read(self):
         """Consensus without a kernel is not a skip."""
         t = triage(Kernel.not_run(), Panel(ran=True, votes=ALL_PASS))
-        assert t.outcome == "READ" and "without a kernel" in t.reason
+        assert t.outcome == "READ" and "does not replace a test" in t.reason
 
     def test_no_test_with_split_is_read(self):
         assert triage(Kernel.not_run(), Panel(ran=True, votes=SPLIT)).outcome == "READ"
@@ -217,8 +225,25 @@ def test_without_a_kernel_a_unanimous_objection_is_still_not_agreement():
     """The no-test branch printed "panel agreed" over three FAIL votes (found 2026-10-26)."""
     t = triage(Kernel.not_run(), Panel(ran=True, votes=ALL_FAIL))
     assert t.outcome == "READ"
-    assert "agreed" not in t.reason and "every reviewing lab objected" in t.reason
+    assert "agreed" not in t.reason and "all 3 reviewing labs objected" in t.reason
     assert "agreed" in triage(Kernel.not_run(), Panel(ran=True, votes=ALL_PASS)).reason
+
+
+@pytest.mark.parametrize("kernel", [K(True), Kernel.not_run()], ids=["green test", "no test"])
+@pytest.mark.parametrize("votes, asked, said", [
+    ({"claude": True}, 3, "1 of 3 readers voted and passed it, from only 1 lab"),
+    ({"codex": True, "antigravity": True}, 3, "2 of 3 readers voted and passed it, from only 2 labs"),
+    ({"codex": True, "antigravity": True}, 2, "2 of 2 readers voted and passed it, from only 2 labs"),
+    ({"codex": False}, 3, "1 of 3 readers voted and objected, from only 1 lab"),
+    (ALL_PASS, 4, "3 of 4 readers voted and passed it"),
+])
+def test_agreement_is_a_word_for_the_whole_panel(kernel, votes, asked, said):
+    """Two readers were lost, the third passed it, and the line said "panel agreed"."""
+    reason = triage(kernel, Panel(ran=True, asked=asked, votes=votes)).reason
+    if votes == ALL_PASS and kernel.ran:
+        assert reason.startswith("would_skip")      # three labs are enough, whoever else was asked
+    else:
+        assert said in reason and "agreed" not in reason, reason
 
 
 def test_an_ungated_panel_is_neither_agreement_nor_objection():
@@ -229,3 +254,10 @@ def test_an_ungated_panel_is_neither_agreement_nor_objection():
         assert "objected" not in reason and "agreed" not in reason, reason
         assert "no judgment item is blocking" in reason, reason
     assert triage(K(False), ungated).outcome == "STOP"
+
+
+@pytest.mark.parametrize("votes, says", [(ALL_FAIL, "all 3 reviewing labs objected"), (SPLIT, "panel split"), (ALL_PASS, "panel agreed"), ({}, "")])
+def test_the_reason_names_the_readers_when_no_test_vouched(votes, says):
+    """With the tests left out and a green guard it said "nothing vouched for this change", and not that every lab had objected."""
+    t = triage(Kernel(ran=True, relevant=False, green=None, why="the tests were left out"), Panel(ran=bool(votes), votes=votes, asked=3 if votes else 0))
+    assert t.outcome == "READ" and "nothing vouched for this change" in t.reason and says in t.reason

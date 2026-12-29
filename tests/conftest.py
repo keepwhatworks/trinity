@@ -17,10 +17,11 @@ import pytest
 # 2026-10-26). A run with no TRINITY_HOME, as public CI's and CONTRIBUTING's plain `pytest -q` are, gets a fresh
 # temporary home, removed at the end; a run pointed at the real home stops before any test.
 _SESSION_HOME: str | None = None
+_SESSION_USER: str | None = None
 
 
 def pytest_configure(config):
-    global _SESSION_HOME
+    global _SESSION_HOME, _SESSION_USER
     home = os.environ.get("TRINITY_HOME")
     if not home:
         _SESSION_HOME = tempfile.mkdtemp(prefix="trinity-test-home-")
@@ -28,6 +29,11 @@ def pytest_configure(config):
     elif Path(home).expanduser().resolve() == (Path.home() / ".trinity").resolve():
         pytest.exit("TRINITY_HOME points at the real ~/.trinity; the suite runs only against an isolated home "
                     "(TRINITY_HOME=$(mktemp -d) pytest ...)", returncode=4)
+    # Nor the rest of the user's home: 29 test files started the program with it, and a test "in an empty home" read all
+    # of its transcripts for a minute (2026-12-27). The slow and the browser tests need the real programs' own files.
+    if os.environ.get("TRINITY_SLOW") != "1" and not config.getoption("-m", default=""):
+        _SESSION_USER = tempfile.mkdtemp(prefix="trinity-test-user-")
+        os.environ["HOME"] = _SESSION_USER
     # Repositories made by tests are not the user's: without this they are signed with the user's own key, run the
     # user's hooks, and, when a commit hook starts the suite, are written into the repository being committed to.
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
@@ -41,8 +47,8 @@ def pytest_configure(config):
 
 
 def pytest_unconfigure(config):
-    if _SESSION_HOME:
-        shutil.rmtree(_SESSION_HOME, ignore_errors=True)
+    for made in filter(None, (_SESSION_HOME, _SESSION_USER)):
+        shutil.rmtree(made, ignore_errors=True)
 
 
 # THE USER'S OWN config.json (2026-11-08 incident). Mutation-testing the worktree config lookup, a mutant that

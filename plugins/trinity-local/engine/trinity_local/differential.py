@@ -43,8 +43,10 @@ import re
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
-from .scratch import _TEST_PATH, Copy, _apply, _rebase, _run, tree_spellings, without_git_env
+from .runtime_env import which_on_runtime_path
+from .scratch import _TEST_PATH, Copy, _apply, _rebase, _run, git, tree_spellings, without_git_env
 
 FLAG = "TRINITY_VERIFY_DIFFERENTIAL"       # "0" turns it off; on by default
 _STATUS = {"green": "vacuous", "failed": "detects", "invalid": "no_load", "timeout": "timeout"}
@@ -84,8 +86,8 @@ def source_patch(diff: str) -> tuple[str, int]:
     return (text if text.endswith("\n") or not text else text + "\n"), len(keep)
 
 
-def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None = None,
-            timeout: int = 600) -> dict:
+def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict[str, Any] | None = None,
+            timeout: int = 600) -> dict[str, Any]:
     """`tests`: (criterion id, command) for the test criteria that were GREEN on the change.
     `cwd` is the tree WITH the change applied. Returns {ran, basis, status, ...}."""
     t0 = time.time()
@@ -110,10 +112,13 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
         env2["PYTHONDONTWRITEBYTECODE"] = "1"      # a stale .pyc would hide the revert
         status: dict[str, str] = {}
         live = []
+        again = []          # each that ended here, in order: what a failed one left can be what the next one needs
         for cid, cmd in tests:
             c = rebase(cmd)
             # Control: the copy must reproduce the green before the revert can mean anything.
             control = _run([c], work, env2, timeout)
+            if control != "timeout":
+                again.append((cid, c))
             if control == "green":
                 live.append((cid, c))
             else:
@@ -126,10 +131,12 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
         # Between the passes, not between the tests: a later test may need what an earlier one built.
         copy.restore()
         if not copy.save(lambda: _apply(p, work, reverse=True)):
-            return dict(base, reason="the change's source does not reverse-apply to this tree",
+            return dict(base, reason="the change's source does not reverse-apply to this tree" if which_on_runtime_path("git") else "git, which takes the change back, is not installed",
                         status=status, seconds=round(time.time() - t0, 1))
-        for cid, c in live:
-            status[cid] = _STATUS[_run([c], work, env2, timeout)]
+        for cid, c in again:
+            ended = _STATUS[_run([c], work, env2, timeout)]
+            if (cid, c) in live:
+                status[cid] = ended
         # POSITIVE CONTROL before believing "vacuous". A test that imports the code from OUTSIDE
         # the copy (an editable install's .pth points at the original tree) stays green whatever
         # the copy holds, and read as "green without the change too", for the most common Python
@@ -138,15 +145,14 @@ def measure(tests: list[tuple[str, str]], diff: str, cwd: Path, env: dict | None
         suspects = [(cid, c) for cid, c in live if status[cid] == "vacuous"]
         if suspects:
             copy.restore()
-            for rel in _changed_paths(patch_text):
+            removed = False
+            for target in _changed_files(p, work):
                 # Code only: removing a changed config or data file could fail the test for an
                 # unrelated reason and leave a false "vacuous" standing (Codex's verify read).
-                if Path(rel).suffix not in _CODE_SUFFIXES:
-                    continue
-                target = work / rel
-                if target.is_file() or target.is_symlink():
+                if target.suffix in _CODE_SUFFIXES:
                     target.unlink()
-            for cid, c in suspects:
+                    removed = True
+            for cid, c in suspects if removed else []:         # with nothing taken away, a green says nothing more
                 without = _run([c], work, env2, timeout)
                 if without in ("green", "timeout"):        # a control that timed out controls nothing
                     status[cid] = "not_loaded" if without == "green" else "timeout"
@@ -161,18 +167,16 @@ _MEASURED = ("detects", "no_load", "vacuous", "not_loaded")
 
 _CODE_SUFFIXES = {".py", ".pyx", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rb", ".go",
                   ".rs", ".java", ".kt", ".scala", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift",
-                  ".m", ".mm", ".php", ".cs", ".ex", ".exs", ".erl", ".lua", ".pl", ".r", ".jl"}
+                  ".m", ".mm", ".php", ".cs", ".sh", ".bash", ".zsh", ".ex", ".exs", ".erl", ".lua", ".pl", ".r", ".jl"}
 
 
-def _changed_paths(patch_text: str) -> list[str]:
-    """The files a source patch touches, relative to the tree."""
-    paths = []
-    for line in patch_text.splitlines():
-        if line.startswith("diff --git "):
-            m = re.match(r"diff --git a/(.+) b/(.+)$", line)
-            if m:
-                paths.append(m.group(2))
-    return paths
+def _changed_files(patch: Path, work: Path) -> list[Path]:
+    """The files of `work` the patch changes, by the names git itself goes by: a `diff --git` line can say another, and
+    quotes an `é`. Never one outside `work`, by `..` or through a linked folder: anybody may have written the change,
+    and what is named here is deleted."""
+    home = work.resolve()
+    found = [work / row.split("\t", 2)[2] for row in git(["apply", "--numstat", "-z", str(patch)], work).stdout.split("\0") if row.count("\t") >= 2]
+    return [f for f in dict.fromkeys(found) if f.parent.resolve().is_relative_to(home) and (f.is_file() or f.is_symlink())]
 
 
 def _why_unmeasured(status: dict[str, str]) -> str:
@@ -187,7 +191,7 @@ def _why_unmeasured(status: dict[str, str]) -> str:
     return "no green test could be measured: " + (", ".join(parts) or "none ran")
 
 
-def relevance(runs: list[dict], blocking: set[str], measured: dict | None) -> bool | None:
+def relevance(runs: list[dict[str, Any]], blocking: set[str], measured: dict[str, Any] | None) -> bool | None:
     """Kernel relevance from the measurement, or None to keep the declared value.
     Relevant when a blocking test is red (STOP stands) or a green blocking test was seen to depend on the
     change. Not relevant when one was seen NOT to and none was: a test green with the changed files gone kept its

@@ -1,22 +1,8 @@
-"""The recorded reasoning effort must match what the dispatch enforces.
+"""The recorded reasoning effort is the one the program was started with.
 
-The model stamp got its ladder after a window of Flash councils filed under
-3.1 Pro. Effort has the same failure mode and the founder has hit it: a council
-that recorded "high" and ran xhigh.
-
-Checked here for each seat, against the real argv rather than against a list:
-
-  claude / codex  a flag on the command line enforces the level.
-  antigravity     agy exposes no effort flag, but Trinity now injects --model
-                  and the level lives INSIDE the SKU (gemini-3.8-flash-high),
-                  so argv pins it after all. The ladder read `configured` until
-                  2026-09-11 — stale in exactly the way injects_model_flag was
-                  stale for codex.
-
-The case that was unguarded entirely: an effort FIELD disagreeing with the SKU
-beside it. `effort="low"` on a `-high` model is not a weaker guarantee, it is a
-row that records low for a dispatch that runs high.
-"""
+Claude and Codex take it as a flag; agy's level is the end of the model's name. A council once recorded "high" and ran
+at xhigh, and until 2026-12-27 every council recorded none for Gemini. Whole runs: `the_record_is_what_happened` in
+tests/every_state.py."""
 from __future__ import annotations
 
 import tempfile
@@ -35,10 +21,10 @@ _EFFORT = {"claude": "xhigh", "codex": "medium", "antigravity": "high"}
 
 def _cfg(name: str, **over) -> ProviderConfig:
     base = dict(
-        name=name, type=_TYPE[name], enabled=True, label=name,
+        name=name, type=_TYPE[name], enabled=True,
         command={"claude": ["claude", "-p"], "codex": ["codex", "exec"],
                  "antigravity": ["agy", "-p"]}[name],
-        args=[], model=_MODEL[name], effort=_EFFORT[name], task_types={"general"})
+        args=[], model=_MODEL[name], effort=_EFFORT[name])
     base.update(over)
     return ProviderConfig(**base)
 
@@ -76,26 +62,15 @@ class TestTheLevelIsOnTheWire:
 
 class TestTheStampMatchesIt:
     @pytest.mark.parametrize("name", ["claude", "codex", "antigravity"])
-    def test_every_seat_reads_pinned(self, name):
-        assert P.effort_provenance(_cfg(name)) == "pinned"
+    def test_every_seat_records_its_level(self, name):
+        assert P.run_effort(_cfg(name)) == _EFFORT[name]
 
-    def test_a_field_disagreeing_with_the_sku_is_a_mismatch(self):
-        """The case nothing guarded: the row would record `low` for a dispatch
-        that runs high. Louder than `configured`, on purpose."""
-        assert P.effort_provenance(_cfg("antigravity", effort="low")) == "mismatch"
+    def test_the_models_name_decides_for_gemini(self):
+        assert P.run_effort(_cfg("antigravity", effort="low")) == "high"
+        assert P.run_effort(_cfg("antigravity", model="gemini-3.8-flash")) is None
 
-    def test_a_sku_with_no_level_is_only_configured(self):
-        """`gemini-3.8-flash` pins the model and says nothing about effort, so
-        the effort string is Trinity's label and must not claim enforcement."""
-        cfg = _cfg("antigravity", model="gemini-3.8-flash")
-        assert P.sku_effort(cfg.model) is None
-        assert P.effort_provenance(cfg) == "configured"
-
-    def test_no_effort_reads_unknown(self):
-        assert P.effort_provenance(_cfg("claude", effort=None)) == "unknown"
-
-    def test_none_config_is_handled(self):
-        assert P.effort_provenance(None) == "unknown"
+    def test_no_effort_is_none(self):
+        assert P.run_effort(_cfg("claude", effort=None)) is None
 
 
 class TestTheSkuParserDoesNotGuess:
@@ -115,14 +90,3 @@ class TestTheSkuParserDoesNotGuess:
     def test_a_strange_suffix_is_not_invented_into_a_level(self):
         """`flash` is not an effort. Guessing here would stamp a level nobody set."""
         assert P.sku_effort("gemini-3.8-turbo") is None
-
-
-class TestTheLiveConfigIsConsistent:
-    def test_the_real_seats_do_not_mislabel_their_effort(self):
-        """The whole point, against the config that actually ships."""
-        from trinity_local.config import load_config
-        for name, p in load_config().providers.items():
-            prov = P.effort_provenance(p)
-            assert prov != "mismatch", (
-                f"{name} records effort={p.effort!r} beside model={p.model!r}, "
-                f"whose SKU says {P.sku_effort(p.model)!r}")

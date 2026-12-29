@@ -36,14 +36,14 @@ PROCEDURE
    `{id, kind: "test", statement, command}` (the command the project itself runs -- pytest,
    cargo test, lake build -- never one you invented), plus the claim under test as
    `{id, kind: "judgment", statement}`. Then call `mcp__trinity-local__verify` with the
-   diff, the context, and that block, passing `exclude_lab` = the maker's lab.
+   diff, `cwd` (the absolute path of the project the change is in), the context, and that block, passing `exclude_lab` = the maker's lab.
 3. Relay the triage exactly. STOP: a relevant test is red -- say which, and do not soften it.
    READ: everything else, including a green test with unanimous approval -- there is no
    pass-through outcome. Name what is unverified (no test, a split, or agreement without a kernel), because
    when three labs all approved an AI agent's fix, it still failed its own test 26% of the time
    (9 of 34). The test says what is safe; the panel is a second read. Check each
    flag: of 60 flagged places the author then changed and merged, 39 to 49 fixed a real defect the
-   reader had named (Codex raised all 60; res_225, res_226). How many flags are wrong, what the
+   reader had named (Codex raised all 60). How many flags are wrong, what the
    readers miss, and whether the author would have fixed it anyway are unmeasured.
 4. ESCALATE to `mcp__trinity-local__run_council` (without the maker's lab) only for a
    DESIGN question with no test to run -- the chairman prosecutes a split; it does not

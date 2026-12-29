@@ -30,7 +30,7 @@ def _outcome(cid="council_test123", label=None):
 class TestQuarantine:
     def test_the_refusal_still_happens(self, tmp_path, monkeypatch):
         monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
-        with pytest.raises(ValueError, match="routing_label is None"):
+        with pytest.raises(ValueError, match="not saved as a"):
             council_runtime.save_council_outcome(_outcome())
 
     def test_the_raw_synthesis_survives_the_refusal(self, tmp_path, monkeypatch):
@@ -53,7 +53,7 @@ class TestQuarantine:
         import trinity_local.utils as _u
         monkeypatch.setattr(_u, "atomic_write_text",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
-        with pytest.raises(ValueError, match="routing_label is None"):
+        with pytest.raises(ValueError, match="not saved as a"):
             council_runtime.save_council_outcome(_outcome())
 
     def test_a_valid_outcome_is_not_quarantined(self, tmp_path, monkeypatch):

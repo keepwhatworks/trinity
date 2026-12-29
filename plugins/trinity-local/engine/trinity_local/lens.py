@@ -23,28 +23,39 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import itertools
 import json
+import os
 import re
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, TYPE_CHECKING, TypeVar
 
 from .authorship import own_prompts
 from .children import CURRENT, Children
 from .prompt_store import PromptNode, read_prompts
-from .state_paths import core_path, lens_path, neutral_dispatch_dir
-from .utils import atomic_write_text, file_lock, now_iso
+from .session_schema import as_time
+from .state_paths import core_path, lens_path, memories_dir, neutral_dispatch_dir
+from .utils import atomic_write_text, autoscan_disabled, counted, file_lock, in_words, now_iso, write_new
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from .config import AppConfig, ProviderConfig
+    from .providers import BaseProvider
 
 REPLIES, REPLIES_PER_CALL, CALLS_AT_ONCE = 200, 20, 4
 PROMPTS, PROMPT_MIN_CHARS = 80, 60
+ANSWER_CHARS, REPLY_CHARS, PROMPT_CHARS = 600, 400, 600         # how much of each a lab gets
 PER_CONVERSATION = 3
 MAX_DECISIONS = 120
 MIN_CONVERSATIONS = 2
 
 KINDS = ("REFRAME", "COMPRESSION", "REDIRECT", "SHARPENING")
 VALENCES = ("satisfaction", "regret", "unresolved", "correction", "cost")
+DOWNSIDE = ("regret", "correction", "cost")         # what the user said against going too far to one side
 
 _TENSION = re.compile(r"^###\s+\d+\.\s+(.+?)\s+↔\s+(.+?)\s*$", re.MULTILINE)
 
@@ -54,10 +65,22 @@ class LensError(RuntimeError):
 
 
 def _read(path: Path) -> str:
+    """For a council, which goes on without a lens that it cannot read."""
     try:
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def held(path: Path) -> str:
+    """For whoever would write in its place, or tell the user about it: "" when there is none, LensError when it is there and
+    cannot be read. Read as "", a closed core.md was deleted for a new one, and a closed lens replaced without a copy."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    except OSError as exc:
+        raise LensError(f"{path} is there and cannot be read ({in_words(exc)}); nothing was changed") from None
 
 
 def read_lens() -> str:
@@ -71,12 +94,13 @@ def core_text() -> str:
 
 def rewrite_core_advice() -> str:
     """How to have core.md written again. Renamed, not deleted: it may be the user's own words, and without the old
-    transcripts no build can make another."""
+    transcripts no build can make another. To a name nobody has yet: the second time, the first one was written over."""
     import shlex
 
     from .config import trinity_command
-    core = str(core_path())
-    return f"to have it written again, `mv {shlex.quote(core)} {shlex.quote(core + '.old')}` and run `{trinity_command()} lens`"
+    core = core_path()
+    aside = next(p for n in itertools.count(1) if not os.path.lexists(p := core.with_name(core.name + ".old" + (f"-{n}" if n > 1 else ""))))
+    return f"to have it written again, `mv -n {shlex.quote(str(core))} {shlex.quote(str(aside))}` and run `{trinity_command()} lens`"
 
 
 def lens_built() -> bool:
@@ -116,21 +140,27 @@ def _replies(nodes: list[PromptNode]) -> list[Reply]:
 
 
 def _when(node: PromptNode) -> str:
-    """When it was typed, as ISO text. Some older rows hold a number of seconds or milliseconds."""
-    t = node.timestamp or node.created_at
-    if isinstance(t, (int, float)):
-        return datetime.fromtimestamp(t / 1000 if t > 1e11 else t, timezone.utc).isoformat()
-    return str(t)
+    """When it was typed, as ISO text. Some older rows hold a number."""
+    return as_time(node.timestamp or None) or as_time(node.created_at) or ""
 
 
-def _spread(items: list, limit: int, node=lambda item: item) -> list:
+_T = TypeVar("_T")
+
+
+def _spread(items: list[_T], limit: int, node: Callable[[Any], PromptNode] = lambda item: item) -> list[_T]:
     """The newest `limit`, from many conversations and months: a busy week would otherwise fill
     every place. Up to PER_CONVERSATION from one conversation and a tenth of the limit from one
     month; when that leaves places over, the newest of the rest take them. A text counts once."""
-    when = lambda item: _when(node(item))  # noqa: E731
+
+    def when(item: _T) -> str:
+        return _when(node(item))
+
     month_cap = max(1, limit // 10)
-    seen, conversations, months = set(), collections.Counter(), collections.Counter()
-    first, rest = [], []
+    seen: set[str] = set()
+    conversations: collections.Counter[str] = collections.Counter()
+    months: collections.Counter[str] = collections.Counter()
+    first: list[_T] = []
+    rest: list[_T] = []
     for item in sorted(items, key=when, reverse=True):
         n = node(item)
         text = re.sub(r"\s+", " ", n.text.lower().strip())[:80]
@@ -149,6 +179,11 @@ def _spread(items: list, limit: int, node=lambda item: item) -> list:
 
 # ---- asking -----------------------------------------------------------------------------------
 
+_LOST: set[str] = set()         # the labs this build could not ask, each with its reason, as already said
+_ASKING: list[AppConfig] = []   # the settings this build began with, and said whom it asks
+_SAYING = threading.Lock()
+
+
 def _ask(prompt: str, *, quick: bool = False) -> str:
     """One answer from the first signed-in model that gives one, Claude first. `quick` is for the
     two reading steps, which sort text and do not need the model's full effort.
@@ -158,55 +193,71 @@ def _ask(prompt: str, *, quick: bool = False) -> str:
     from . import providers
     from .config import load_config
 
-    def reader(config):
+    def reader(config: ProviderConfig) -> BaseProvider:
         provider = providers.make_provider(dataclasses.replace(config, effort="low") if quick else config)
         provider.clean_completion = True
         return provider
-    result, _, why = providers.run_with_chairman_fallback(prompt, load_config(), "", neutral_dispatch_dir(), provider_factory=reader)
+    from .council_schema import failure_detail
+    lost: list[str] = []
+
+    def on_fallback(_lab: str, why: str) -> None:
+        lost.append(failure_detail({"detail": why}))
+        with _SAYING:
+            if lost[-1] not in _LOST:       # the calls of one build find out the same, a few at once
+                _LOST.add(lost[-1])
+                _say(f"no answer from {lost[-1]}")
+    result, _, _ = providers.run_with_chairman_fallback(
+        prompt, next(iter(_ASKING), None) or load_config(), "", neutral_dispatch_dir(), on_fallback=on_fallback, provider_factory=reader)
     if result is None:
-        raise LensError(f"no model answered; the last one tried: {why or 'none is set up'}")
+        raise LensError(f"no lab answered: {'; '.join(lost) or 'none is set up'}")
     return result.stdout
 
 
-def _list_in(raw: str) -> list | None:
+def _list_in(raw: str) -> list[Any] | None:
     """The JSON list a reply gives, whatever "[Summary]" stands before it or "[d1]" after; None when it gives none or it
-    is cut off. A list inside an object is not it, and an empty one counts only as the last word."""
+    is cut off. Of two the last is it: an example or a draft comes first. A list inside an object is not it, and an empty
+    one counts only as the last word."""
     opens = re.search(r"\[\s*\{", raw)
     if opens is None:
-        whole = raw.count("[") == raw.count("]") and raw.count("{") == raw.count("}") and not re.search(r"^\s*\{", raw, re.M)
+        whole = raw.count("[") == raw.count("]") and raw.count("{") == raw.count("}") and not re.search(r"^[ \t]*\{", raw, re.M)
         return [] if whole and re.search(r"\[\s*\][^\w}\]]*\Z", raw) else None
     if "{" in raw[:opens.start()]:
         return None
     try:
-        return json.JSONDecoder().raw_decode(raw, opens.start())[0]
-    except ValueError:
+        listed, end = json.JSONDecoder().raw_decode(raw, opens.start())
+    except (ValueError, RecursionError):
         return None
+    after = raw[end:]
+    return _list_in(after) if re.search(r"\[\s*\{", after) or re.search(r"\[\s*\][^\w}\]]*\Z", after) else listed
 
 
-def _json_lines(raw: str, key: str, of_what: str) -> list[dict]:
+def _json_lines(raw: str, key: str, of_what: str) -> list[dict[str, Any]]:
     """The rows of a reply of one JSON object per line, each with `key`. No row, or a last one that is cut off, is no
     reading: the rows before the cut would pass for all of it."""
-    rows, broken, cut = [], 0, False
     listed = _list_in(raw)              # one JSON list is as good
+    # One that was opened and did not end is no lines either: its first rows would pass for all of it.
+    rows, broken, cut = [], 0, listed is None and re.match(r"[^{]*\[\s*\{", raw) is not None
+    if cut:
+        raise LensError(f"the model's reading of {of_what} could not be read: its list does not end")
     for line in raw.splitlines() if listed is None else map(json.dumps, listed):
         if line.strip().startswith("{"):
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 row = None
             cut = row is None
-            if isinstance(row, dict) and key in row:
+            if isinstance(row, dict) and key in row and not row.get("is_error"):
                 rows.append(row)
             else:
                 broken += 1
     if not rows or cut:
         raise LensError(f"the model's reading of {of_what} could not be read" + (": it was cut off" if cut else ""))
     if broken:
-        _say(f"{broken} lines of the reading of {of_what} could not be read and were left out")
+        _say(f"{counted(broken, 'line')} of the reading of {of_what} could not be read and left out")
     return rows
 
 
-def _text(row: dict, key: str) -> str:
+def _text(row: dict[str, Any], key: str) -> str:
     """One line, whatever the model put in it: a line break in a pole made a heading of its own in lens.md."""
     value = row.get(key)
     return " ".join(value.split()) if isinstance(value, str) else ""
@@ -215,6 +266,17 @@ def _text(row: dict, key: str) -> str:
 def _clip(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _sent(text: str, limit: int) -> str:
+    """The part of a text that `_clip` sends, as it was written. A quote is looked up in it and not in the whole text: the
+    rest of a sentence that was cut there went into the lens, and to a lab, without having been part of the sample."""
+    letters = sum(not c.isspace() for c in " ".join(text.split())[:limit])
+    for i, c in enumerate(text):
+        letters -= not c.isspace()
+        if letters < 0:
+            return text[:i].rstrip()
+    return text
 
 
 _SENTENCE_END = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\betc)(?<!\bvs)(?<!\s\d)(?<!\s\d\d)(?<=[^\s.])[.!?][\"'\u201d\u2019)\]*_]*(?=\s)|\n\s*\n")
@@ -335,7 +397,7 @@ def _label_holds(kind: str, reply: Reply) -> bool:
 
 def _read_corrections(replies: list[Reply]) -> list[Correction]:
     prompt = _CORRECTIONS_PROMPT + "\n\n".join(
-        f"[{i}]\n  MODEL: {_clip(r.answer, 600)}\n  USER: {_clip(r.node.text, 400)}"
+        f"[{i}]\n  MODEL: {_clip(r.answer, ANSWER_CHARS)}\n  USER: {_clip(r.node.text, REPLY_CHARS)}"
         for i, r in enumerate(replies))
     by_number = {str(i): r for i, r in enumerate(replies)}
     raw, found = _ask(prompt, quick=True), []
@@ -345,7 +407,7 @@ def _read_corrections(replies: list[Reply]) -> list[Correction]:
         kind = _text(row, "type").upper()
         model, user = _text(row, "model_quote"), _text(row, "user_substitute")
         if reply and kind in KINDS and model and user and _label_holds(kind, reply):
-            found.append(Correction(kind, _as_said(model, reply.answer), _as_said(user, reply.node.text),
+            found.append(Correction(kind, _as_said(model, _sent(reply.answer, ANSWER_CHARS)), _as_said(user, _sent(reply.node.text, REPLY_CHARS)),
                                     _text(row, "why_signal"), reply.node))
     return found
 
@@ -414,21 +476,23 @@ CHUNKS:
 
 
 def _read_decisions(prompts: list[PromptNode], corrections: list[Correction]) -> list[Decision]:
-    chunks = [(n, n.text) for n in prompts] + [
-        (c.node, f'[{c.kind}] model said "{c.model}"; I went with: {c.user}. {c.why}') for c in corrections]
-    raw = _ask(_DECISIONS_PROMPT + "\n\n".join(f"[{i}] {_clip(text, 600)}" for i, (_, text) in enumerate(chunks)),
+    # Each with how much of what the user typed a lab gets, here or in the step before.
+    chunks = [(n, PROMPT_CHARS, n.text) for n in prompts] + [
+        (c.node, REPLY_CHARS, f'[{c.kind}] model said "{c.model}"; I went with: {c.user}. {c.why}') for c in corrections]
+    raw = _ask(_DECISIONS_PROMPT + "\n\n".join(f"[{i}] {_clip(text, PROMPT_CHARS)}" for i, (*_, text) in enumerate(chunks)),
                quick=True)
-    by_number = {str(i): node for i, (node, _) in enumerate(chunks)}
-    found, seen = [], set()
+    by_number = {str(i): (node, sent) for i, (node, sent, _) in enumerate(chunks)}
+    found: list[Decision] = []
+    seen = set()
     for row in _json_lines(raw, "chunk", "your decisions"):
-        node = by_number.get(str(row.get("chunk", "")).strip("[] "))
+        node, sent = by_number.get(str(row.get("chunk", "")).strip("[] "), (None, 0))
         first, given_up, quote = (_text(row, k) for k in ("privileged", "sacrificed", "verbatim"))
         valence = _text(row, "valence").lower()
         key = (node.id if node else "", first, given_up)
         if node and first and given_up and quote and valence in VALENCES and key not in seen:
             seen.add(key)
             found.append(Decision(f"d{len(found) + 1}", first, given_up, valence,
-                                  _text(row, "subject"), _as_said(quote, node.text), node.transcript_id))
+                                  _text(row, "subject"), _as_said(quote, _sent(node.text, sent)), node.transcript_id))
     return found[:MAX_DECISIONS]
 
 
@@ -547,7 +611,7 @@ def _read_tensions(decisions: list[Decision]) -> tuple[list[Pair], list[Pair]]:
         raise LensError("the model's list of tensions could not be read")
     by_id = {d.id: d for d in decisions}
 
-    def cited(ids) -> list[Decision]:
+    def cited(ids: object) -> list[Decision]:
         return [by_id[i] for i in dict.fromkeys(map(str, ids if isinstance(ids, list) else [])) if i in by_id]
     tensions, preferences = [], []
     for row in rows:
@@ -560,9 +624,10 @@ def _read_tensions(decisions: list[Decision]) -> tuple[list[Pair], list[Pair]]:
         if not a or not b or a.lower() == b.lower() or not evidence:
             continue
         pair = Pair(a, b, _text(row, "failure_a"), _text(row, "failure_b"), evidence)
-        # "accepted" is the model's word. What it asked for is counted here: a decision for each side that is not cited
-        # for the other one too. Only those count towards the two conversations.
-        ids_a, ids_b = {d.id for d in for_a}, {d.id for d in for_b}
+        # "accepted" is the model's word. What it asked for is counted here: for each side a decision that names a downside
+        # and is not cited for the other one too. Only those count towards the two conversations. Two decisions the user was
+        # content with, both for the one side, told a chairman that they had chosen both.
+        ids_a, ids_b = ({d.id for d in side if d.valence in DOWNSIDE} for side in (for_a, for_b))
         both = ids_a - ids_b and ids_b - ids_a
         apart = [by_id[i] for i in ids_a ^ ids_b]
         if verdict == "preserve_as_ordering" or (verdict == "accepted" and not (ids_a and ids_b)):
@@ -583,8 +648,8 @@ def render(tensions: list[Pair], preferences: list[Pair], corrections: list[Corr
         out += [f"### {i}. {p.a} ↔ {p.b}",
                 f"- Pure-{p.a} fails as: **{p.fails_a or 'unspecified'}**",
                 f"- Pure-{p.b} fails as: **{p.fails_b or 'unspecified'}**",
-                f"- Seen in {len(p.evidence)} decision{'s' * (len(p.evidence) != 1)}, "
-                f"{len({d.conversation for d in p.evidence})} conversations", ""]
+                f"- Seen in {counted(len(p.evidence), 'decision')}, "
+                f"{counted(len({d.conversation for d in p.evidence}), 'conversation')}", ""]
     if preferences:
         out += ["## Preferences (one side only)", "", *(f"- {p.a} > {p.b}" for p in preferences), ""]
     if corrections:
@@ -630,7 +695,7 @@ def _all_corrections(groups: list[list[Reply]]) -> list[Correction]:
         pool.shutdown()
 
 
-def build_lens(*, prompts: int = PROMPTS) -> dict:
+def build_lens(*, prompts: int = PROMPTS) -> dict[str, Any]:
     """Build lens.md and, when there is none, core.md. Raises LensError, having changed nothing,
     when there is nothing to read or a model call fails: a lens made from half the replies would
     look like a whole one."""
@@ -640,37 +705,42 @@ def build_lens(*, prompts: int = PROMPTS) -> dict:
         return _build(prompts)
 
 
-def _build(prompts: int) -> dict:
+def _build(prompts: int) -> dict[str, Any]:
+    from .config import load_config, trinity_command
+    _LOST.clear()
+    held(lens_path())       # both now, not only after twelve calls
+    held(core_path())
     own = own_prompts(read_prompts())
     if not own:
-        raise LensError("there are no prompts to read yet. Trinity reads the history of Claude Code, Codex and agy "
-                        "on this machine; use them for a while, then run this again")
+        raise LensError("there are no prompts to read yet. " + (
+            f"TRINITY_AUTOSCAN_DISABLED is set, so run `{trinity_command()} ingest-recent` first: it reads your transcripts" if autoscan_disabled() else
+            "Trinity reads the history of Claude Code, Codex and agy on this machine; use them for a while, then run this again"))
     replies = _spread(_replies(own), REPLIES, lambda reply: reply.node)
     asked = _spread([n for n in own if len(n.text.strip()) >= PROMPT_MIN_CHARS], prompts)
     groups = [replies[i:i + REPLIES_PER_CALL] for i in range(0, len(replies), REPLIES_PER_CALL)]
 
-    from .config import load_config
     from .council_schema import provider_model_brand
     from .providers import chairman_fallback_order
-    if labs := [provider_model_brand(name) for name in chairman_fallback_order(load_config(), "")]:
+    _ASKING[:] = [load_config()]
+    if labs := [provider_model_brand(name) for name in chairman_fallback_order(_ASKING[0], "")]:
         _say(f"a sample of what you typed, with the answers before it, goes to {labs[0]} for this, on your own account"
              + (f", or to {' or '.join(labs[1:])} when that gives no answer" if labs[1:] else ""))
-    _say(f"1 of 3: {len(replies)} replies to a model's answer, in {len(groups)} calls")
+    _say(f"1 of 3: {counted(len(replies), 'reply', 'replies')} to a model's answer, in {counted(len(groups), 'call')}")
     corrections = _all_corrections(groups)
-    _say(f"2 of 3: {len(asked)} prompts and {len(corrections)} corrections")
+    _say(f"2 of 3: {counted(len(asked), 'prompt')} and {counted(len(corrections), 'correction')}")
     decisions = _read_decisions(asked, corrections)
     if not decisions:
         raise LensError("no decisions were found in your prompts")
-    _say(f"3 of 3: {len(decisions)} decisions")
+    _say(f"3 of 3: {counted(len(decisions), 'decision')}")
     tensions, preferences = _read_tensions(decisions)
 
-    path, before = lens_path(), read_lens()
+    path, before = memories_dir() / "lens.md", held(lens_path())        # again: the calls took minutes, and it is the user's to edit
     if lens_tensions(before) and not tensions:
-        raise LensError(f"this build found no tension, so the lens you have was kept ({path})")
+        raise LensError(f"this build found no tension, so the lens you have was kept ({lens_path()})")
     if not (tensions or preferences or corrections):
         raise LensError("no trade-off was found in your prompts yet, so nothing was written")
     used = {n.id: n for n in [*asked, *(r.node for r in replies)]}.values()
-    source = f"{len(used)} of your prompts, in {len({n.transcript_id for n in used})} conversations"
+    source = f"{len(used)} of your prompts, in {counted(len({n.transcript_id for n in used}), 'conversation')}"
     if before:
         atomic_write_text(path.with_name("lens.previous.md"), before)
     atomic_write_text(path, render(tensions, preferences, corrections, source))
@@ -694,38 +764,40 @@ Do not list the tensions or label them — just write the paragraph.
 Aim for the shape of a personal manifesto someone could put on a
 business card, not a summary report.
 
-Emit the paragraph itself: no preamble, no trailing notes.
+Write the paragraph between <portrait> and </portrait>, and nothing outside them. If what
+follows holds no trade-offs of a person, write only NONE.
 
 THE LENS:
 
 """
 
 
-def _is_a_portrait(text: str) -> bool:
-    """A paragraph about the user, in the second person we asked for. Every council reads it first and nothing
-    replaces it, so an error text or a stray instruction saved here stays for good."""
+def _portrait_in(reply: str) -> str | None:
+    """The paragraph about the user, from between the tags it was asked for in, or None. Every council reads it first and
+    nothing replaces it, so an error text or a model's own question saved here stays for good. Those come without the
+    tags. Telling them by their words refused good paragraphs and let bad ones through, twice (2026-12-28)."""
     from .providers import not_an_answer
-    return (40 <= len(text) <= 4000 and not_an_answer(text) is None and bool(re.search(r"\byou\b", text, re.I))
-            and not re.match(r"(?:api )?error\b|please (?:run|log|sign)|invalid|failed|i(?:'m| am) (?:sorry|unable)|i can(?:no|')t", text, re.I))
+    # The last one that was opened: a draft, or a sentence that names the tags, comes before it.
+    *before, last = re.split("(?i)<portrait>", reply)
+    inside, *closed = re.split("(?i)</portrait>", last, maxsplit=1)
+    # The one word it was asked for when there is nothing to say is its verdict, also after a paragraph it gave as an example.
+    nothing = closed and any(line.strip(" \t\r.`*\"'") == "NONE" for line in closed[0].splitlines())
+    text = inside.strip() if before and closed and not nothing else ""
+    return text if not re.match(r"NONE\b", text) and 40 <= len(text) <= 4000 and not_an_answer(text) is None and re.search(r"\byou(?:r|rs|rself)?\b", text, re.I) else None
 
 
 def _write_core() -> str:
     """"written", "kept" or "failed". An existing core.md is never replaced: nothing here can tell
-    whether a new paragraph describes the person better. Delete the file to have it written again."""
-    if core_text():
-        return "kept"
+    whether a new paragraph describes the person better. Rename the file to have it written again."""
+    path = core_path()
     try:
-        paragraph = _ask(_CORE_PROMPT + read_lens()[:8000]).strip()
+        if held(path).strip():
+            return "kept"
+        paragraph = _portrait_in(_ask(_CORE_PROMPT + read_lens()[:8000]))
+        if paragraph is None:
+            return "failed"
+        if not held(path).strip():
+            path.unlink(missing_ok=True)      # there, but empty
     except LensError:
         return "failed"      # the lens itself is written, and the next run tries again
-    if not _is_a_portrait(paragraph):
-        return "failed"
-    path = core_path()
-    if not core_text():
-        path.unlink(missing_ok=True)      # there, but empty
-    try:
-        with path.open("x", encoding="utf-8") as f:      # one written by hand while the model was thinking stays
-            f.write(paragraph + "\n")
-    except FileExistsError:
-        return "kept"
-    return "written"
+    return "written" if write_new(path, paragraph + "\n") else "kept"      # one written by hand while the model was thinking stays

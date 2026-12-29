@@ -42,7 +42,7 @@ def test_a_topic_finds_the_claim_on_both_surfaces(home, capsys):
 
 def test_the_text_names_the_sides_the_pick_and_the_council(home, capsys):
     out = _cli(capsys, "retry")
-    assert "for: anthropic   against: google   chairman picked: anthropic" in out and "council_1" in out
+    assert "for: anthropic   against: google   strongest answer of that council: anthropic" in out and "council_1" in out
     assert "No past disagreement" in _cli(capsys, "zebra")
 
 

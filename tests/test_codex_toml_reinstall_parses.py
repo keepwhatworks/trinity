@@ -31,9 +31,9 @@ both; a greedy bound drops them.)
 """
 from __future__ import annotations
 
-import sys
 
 import pytest
+import tomllib
 
 from trinity_local.commands.install import _write_codex_toml_mcp_config
 
@@ -65,7 +65,6 @@ def test_codex_reinstall_over_populated_config_stays_valid_toml(tmp_path):
     """Re-install (strip prior trinity block + append fresh) over a config that has
     a neighboring mcp_server must PARSE and preserve every neighbor — not just leave
     one trinity block and the right substrings."""
-    tomllib = pytest.importorskip("tomllib")  # 3.11+; CI runs 3.12
 
     target = tmp_path / ".codex" / "config.toml"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -110,7 +109,6 @@ def test_codex_apostrophe_path_round_trips_through_tomllib(tmp_path):
 
     Mutation: change `_toml_str`'s fallback to drop `.replace("\\\\", "\\\\\\\\")`
     (or always use a literal string) → tomllib.loads raises here → reds."""
-    tomllib = pytest.importorskip("tomllib")  # 3.11+; CI runs 3.12
     target = tmp_path / ".codex" / "config.toml"
 
     for cmd in (r"C:\Users\O'Brien\python.exe",   # backslash + apostrophe (fallback + escape)
@@ -155,7 +153,6 @@ def test_codex_reinstall_strips_quoted_and_nested_prior_forms_and_parses(tmp_pat
     stripped AND the result must parse with a neighbor preserved — the
     `test_codex_toml_strips_quoted_and_nested_prior_blocks` sibling checks the
     string is gone but never parses, and has no neighbor server."""
-    tomllib = pytest.importorskip("tomllib")
 
     target = tmp_path / ".codex" / "config.toml"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -215,15 +212,10 @@ PROFILE = '[profiles]\ntrinity-local = { model = "mine" }\n'
 BROKEN = '[mcp_servers.trinity-local]\ncommand = "x"\nenv = {}\n[foo] oops\nkeep = 1\n'
 
 
-@pytest.mark.parametrize("content,parser", [(NOTE, True), (DOTTED, True), (PROFILE, True), (BROKEN, True),
-                                            (NOTE, False), (DOTTED, False), (PROFILE, False)])
-def test_a_config_we_cannot_check_is_left_alone(tmp_path, capsys, monkeypatch, content, parser):
+@pytest.mark.parametrize("content", [NOTE, DOTTED, PROFILE, BROKEN])
+def test_a_config_we_cannot_check_is_left_alone(tmp_path, capsys, content):
     """Three reviews of the fix above each found another spelling the pattern got wrong. So no unchecked edit."""
     from trinity_local.commands.install import _remove_trinity_from_codex_toml, _write_codex_toml_mcp_config
-    if parser:
-        pytest.importorskip("tomllib")
-    else:
-        monkeypatch.setitem(sys.modules, "tomllib", None)    # what Python 3.10 has
     target = tmp_path / "config.toml"
     target.write_text(content)
     _remove_trinity_from_codex_toml(target, [], False)
@@ -232,12 +224,7 @@ def test_a_config_we_cannot_check_is_left_alone(tmp_path, capsys, monkeypatch, c
     assert [p.name for p in tmp_path.iterdir()] == ["config.toml"], "a refusal leaves no backup behind"
 
 
-@pytest.mark.parametrize("parser", [True, False])
-def test_an_install_never_writes_a_config_that_does_not_parse(tmp_path, monkeypatch, parser):
-    if parser:
-        pytest.importorskip("tomllib")
-    else:
-        monkeypatch.setitem(sys.modules, "tomllib", None)
+def test_an_install_never_writes_a_config_that_does_not_parse(tmp_path):
     from trinity_local.commands.install import _write_codex_toml_mcp_config
     target = tmp_path / "config.toml"
     target.write_text('mcp_servers = { other = { command = "keep" } }\n')
@@ -247,7 +234,6 @@ def test_an_install_never_writes_a_config_that_does_not_parse(tmp_path, monkeypa
 
 def test_an_install_adds_nothing_to_a_config_that_is_already_broken(tmp_path, capsys):
     """An open multi-line string swallows whatever comes after it: our block went in, and Codex saw none of it."""
-    pytest.importorskip("tomllib")
     from trinity_local.commands.install import _write_codex_toml_mcp_config
     target = tmp_path / "config.toml"
     target.write_text('model = "m"\nnote = """never closed\n')
@@ -255,13 +241,8 @@ def test_an_install_adds_nothing_to_a_config_that_is_already_broken(tmp_path, ca
     assert target.read_text() == 'model = "m"\nnote = """never closed\n'
 
 
-@pytest.mark.parametrize("parser", [True, False])
-def test_what_trinity_wrote_comes_out_and_comments_stay(tmp_path, monkeypatch, parser):
+def test_what_trinity_wrote_comes_out_and_comments_stay(tmp_path):
     from trinity_local.commands.install import _remove_trinity_from_codex_toml, _write_codex_toml_mcp_config
-    if parser:
-        pytest.importorskip("tomllib")
-    else:
-        monkeypatch.setitem(sys.modules, "tomllib", None)
     target = tmp_path / "config.toml"
     target.write_text('model = "m"\n')
     assert _write_codex_toml_mcp_config(target, "it's", ["--mcp"]) and _write_codex_toml_mcp_config(target, "y", ["--mcp"])

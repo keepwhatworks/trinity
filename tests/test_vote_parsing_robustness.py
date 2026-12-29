@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from trinity_local.verify import _parse_votes
+from trinity_local.verify import _parse_read
 
 GOOD = '{"votes": {"c": "FAIL"}, "why": "b is unguarded."}'
 
@@ -32,14 +32,14 @@ class TestItSurvivesWhatModelsActuallyWrite:
         ("both sides", 'Let me think. {"scratch": 1}\n' + GOOD + "\nDone {}."),
     ])
     def test_the_vote_is_read(self, label, text):
-        assert (_parse_votes(text, ["c"]) or (None, ""))[0] == {"c": False}, f"lost the vote: {label}"
+        assert (_parse_read(text, ["c"]) or (None,))[0] == {"c": False}, f"lost the vote: {label}"
 
     def test_a_pass_is_read_too(self):
-        assert (_parse_votes('{"votes": {"c": "PASS"}, "why": ""}', ["c"]) or (None, ""))[0] == {"c": True}
+        assert (_parse_read('{"votes": {"c": "PASS"}, "why": ""}', ["c"]) or (None,))[0] == {"c": True}
 
     def test_multiple_criteria(self):
         t = '{"votes": {"a": "PASS", "b": "FAIL"}, "why": "b is wrong."} trailing {}'
-        assert (_parse_votes(t, ["a", "b"]) or (None, ""))[0] == {"a": True, "b": False}
+        assert (_parse_read(t, ["a", "b"]) or (None,))[0] == {"a": True, "b": False}
 
 
 class TestItStillRefuses:
@@ -56,11 +56,11 @@ class TestItStillRefuses:
         ("truncated json", '{"votes": {"c": "FA'),
     ])
     def test_returns_none(self, label, text):
-        assert _parse_votes(text, ["c"]) is None, f"accepted garbage: {label}"
+        assert _parse_read(text, ["c"]) is None, f"accepted garbage: {label}"
 
     def test_a_non_object_json_does_not_crash(self):
-        assert _parse_votes("[1, 2, 3]", ["c"]) is None
-        assert _parse_votes('"votes"', ["c"]) is None
+        assert _parse_read("[1, 2, 3]", ["c"]) is None
+        assert _parse_read('"votes"', ["c"]) is None
 
 
 class TestTruncatedResponses:
@@ -79,16 +79,16 @@ class TestTruncatedResponses:
 
     def test_truncated_after_the_vote_still_reads(self):
         t = '{"votes": {"c": "FAIL"}, "why": "The loop returns path when data.get('
-        assert (_parse_votes(t, ["c"]) or (None, ""))[0] == {"c": False}
+        assert (_parse_read(t, ["c"]) or (None,))[0] == {"c": False}
 
     def test_truncated_with_escaped_quotes_in_why(self):
         t = '{"votes": {"c": "FAIL"}, "why": "it returns \\"x\\" instead of'
-        assert (_parse_votes(t, ["c"]) or (None, ""))[0] == {"c": False}
+        assert (_parse_read(t, ["c"]) or (None,))[0] == {"c": False}
 
     def test_an_approval_cut_off_mid_answer_is_no_vote(self):
         """A cut-off FAIL says what it says. After a cut-off PASS the reader may have gone on to name the defect, so
         it counted as an approval nobody had finished giving (release sweep, 2026-12-26)."""
-        assert _parse_votes('{"votes": {"c": "PASS"}, "why": "looks right becau', ["c"]) is None
+        assert _parse_read('{"votes": {"c": "PASS"}, "why": "looks right becau', ["c"]) is None
 
     @pytest.mark.parametrize("label,text", [
         ("truncated INSIDE the vote object", '{"votes": {"c": "FA'),
@@ -96,7 +96,7 @@ class TestTruncatedResponses:
         ("votes key present but value truncated", '{"votes": {'),
     ])
     def test_an_incomplete_vote_is_still_refused(self, label, text):
-        assert _parse_votes(text, ["c"]) is None, f"invented a vote: {label}"
+        assert _parse_read(text, ["c"]) is None, f"invented a vote: {label}"
 
 
 class TestTheReviewerReasoningIsPreserved:
@@ -115,28 +115,28 @@ class TestTheReviewerReasoningIsPreserved:
     """
 
     def test_the_why_comes_back_with_the_votes(self):
-        got = _parse_votes('{"votes": {"c": "FAIL"}, "why": "b is unguarded."}', ["c"])
+        got = _parse_read('{"votes": {"c": "FAIL"}, "why": "b is unguarded."}', ["c"])
         assert got is not None
-        votes, why = got
+        votes, why, _ = got
         assert votes == {"c": False}
         assert why == "b is unguarded."
 
     def test_an_empty_why_is_empty_not_missing(self):
-        votes, why = _parse_votes('{"votes": {"c": "PASS"}, "why": ""}', ["c"])
+        votes, why, _ = _parse_read('{"votes": {"c": "PASS"}, "why": ""}', ["c"])
         assert votes == {"c": True} and why == ""
 
     def test_a_why_survives_trailing_prose(self):
         t = '{"votes": {"c": "FAIL"}, "why": "the bound is off by one."}\n\nNote: {x}'
-        votes, why = _parse_votes(t, ["c"])
+        votes, why, _ = _parse_read(t, ["c"])
         assert why == "the bound is off by one."
 
     def test_a_truncated_envelope_still_yields_the_vote_even_without_a_why(self):
         """The vote is what the RULE needs; the why is what the HUMAN needs.
         Losing the second must never cost the first."""
-        votes, why = _parse_votes('{"votes": {"c": "FAIL"}, "why": "it was cut off mid-sen', ["c"])
+        votes, why, _ = _parse_read('{"votes": {"c": "FAIL"}, "why": "it was cut off mid-sen', ["c"])
         assert votes == {"c": False}
         assert why == ""
 
     def test_a_non_string_why_is_ignored_rather_than_stringified(self):
-        votes, why = _parse_votes('{"votes": {"c": "FAIL"}, "why": {"a": 1}}', ["c"])
+        votes, why, _ = _parse_read('{"votes": {"c": "FAIL"}, "why": {"a": 1}}', ["c"])
         assert votes == {"c": False} and why == ""

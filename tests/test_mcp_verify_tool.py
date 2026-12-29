@@ -21,7 +21,7 @@ class TestListed:
     def test_verify_is_on_the_surface_with_its_contract(self):
         t = _tool()
         props = t.inputSchema["properties"]
-        assert set(t.inputSchema["required"]) == {"criteria", "diff"}
+        assert set(t.inputSchema["required"]) == {"criteria", "diff", "cwd"}
         assert {"criteria", "diff", "context", "cwd", "members", "exclude_lab", "effort"} <= set(props)
         for word in ("STOP", "SKIP", "READ", "kind", "test", "judgment"):
             assert word in t.description, f"description must carry the rule and the contract ({word})"
@@ -36,16 +36,16 @@ class TestListed:
 
 class TestRefusals:
     def test_missing_criteria_is_a_400(self):
-        out = asyncio.run(_verify({"diff": "--- a\n+++ b\n"}))
+        out = asyncio.run(_verify({"diff": "--- a\n+++ b\n", "cwd": "/"}))
         assert out and getattr(out[0], "code", None) == 400
 
     def test_empty_diff_is_a_400(self):
-        out = asyncio.run(_verify({"criteria": [{"id": "t", "kind": "test", "statement": "x", "command": "true"}], "diff": "  "}))
+        out = asyncio.run(_verify({"criteria": [{"id": "t", "kind": "test", "statement": "x", "command": "true"}], "diff": "  ", "cwd": "/"}))
         assert out and getattr(out[0], "code", None) == 400
 
     def test_bad_kind_is_a_400_not_a_500(self):
         out = asyncio.run(_verify({"criteria": [{"id": "t", "kind": "vibe", "statement": "x"}],
-                                   "diff": "--- a\n+++ b\n", "run_panel": False}))
+                                   "diff": "--- a\n+++ b\n", "cwd": "/", "run_panel": False}))
         assert out and getattr(out[0], "code", None) == 400
 
 

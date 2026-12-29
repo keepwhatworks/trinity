@@ -94,7 +94,7 @@ _PROVIDERS = {
     "claude": (_build_claude, lambda f: parse_claude_code_session(f)),
     "codex": (_build_codex, lambda f: parse_codex_session(f)),
     "antigravity": (_build_antigravity, lambda f: parse_antigravity_session(f)),
-    "gemini": (_build_gemini, lambda f: parse_gemini_cli_session(f, project_name="proj")),
+    "gemini": (_build_gemini, lambda f: parse_gemini_cli_session(f)),
 }
 
 

@@ -74,7 +74,7 @@ class TestNoManufacturedConcerns:
             _read("antigravity", "google", {"c1": True}),
         ]))
         assert "No reviewer raised a concern" in card
-        assert "criterion/criteria drew a concern" not in card
+        assert "drew a concern" not in card
 
     def test_it_still_does_not_call_that_a_pass(self):
         """No concern is not approval — the card must not imply the change is fine."""
@@ -126,7 +126,7 @@ class TestEvidenceFirst:
     def test_criteria_no_test_runs_are_listed_as_unverified(self):
         card = render_card(_out(criteria=[{"id": "T1", "kind": "test", "statement": "suite"},
                                           {"id": "J1", "kind": "judgment", "statement": "No duplicated spec."}]))
-        assert "unverified: 1 criteria without a test seen to depend on this change" in card and "[J1] No duplicated spec." in card
+        assert "unverified: 1 criterion without a test seen to depend on this change" in card and "[J1] No duplicated spec." in card
         assert "[T1]" not in card.split("unverified:")[1]
 
     def test_verify_returns_the_unverified_ids(self, tmp_path):

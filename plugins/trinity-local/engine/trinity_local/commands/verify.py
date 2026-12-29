@@ -8,16 +8,18 @@ engine is `trinity_local.verify`; the rule is `trinity_local.verify_rule`.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
-from ..utils import for_terminal
+from ..utils import counted, in_words
 from ..verify import DEFAULT_PANEL, FIX_NEEDS_TEST, GUARDS_FILE, allow_guards, verify
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = subparsers.add_parser("verify", help="Before you call a change done: runs your tests while the other labs read the diff blind. STOP (a test is red) or READ (a person still reads)")
     p.add_argument("--diff", help="unified diff of the change (required unless --allow-guards)")
     p.add_argument("--criteria",
@@ -49,7 +51,7 @@ def register(subparsers):
     p.set_defaults(handler=handle_verify)
 
 
-def handle_verify(args) -> int:
+def handle_verify(args: argparse.Namespace) -> int:
     if getattr(args, "allow_guards", False):
         if args.diff or args.criteria:      # it would approve the file and never look at the change
             print("refused: --allow-guards stands alone; run verify on the change afterwards", file=sys.stderr)
@@ -58,7 +60,8 @@ def handle_verify(args) -> int:
     if not args.diff or not args.criteria:
         print("refused: --diff and --criteria are required (or --allow-guards alone)", file=sys.stderr)
         return 2
-    diff = Path(args.diff).read_text(encoding="utf-8", errors="replace")
+    # As bytes: read as text, a change to a file with CR LF line ends loses them and no longer fits the file.
+    diff = Path(args.diff).read_bytes().decode("utf-8", errors="replace")
     try:
         raw = json.loads(Path(args.criteria).read_text(encoding="utf-8"))
     except ValueError as exc:    # not JSON, or not text at all
@@ -85,7 +88,7 @@ def handle_verify(args) -> int:
                      differential=False if getattr(args, "no_differential", False) else None,
                      quality=False if getattr(args, "no_quality", False) else True if getattr(args, "quality", False) else None)
     except ValueError as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        print(f"refused: {in_words(exc)}", file=sys.stderr)
         return 1
     # getattr, not args.json: argparse always sets this, but programmatic
     # callers build a Namespace by hand and a new flag must not break them.
@@ -94,7 +97,7 @@ def handle_verify(args) -> int:
     if getattr(args, "json", False):
         print(json.dumps(out, indent=2))
     else:
-        print(for_terminal(render_card(out)))
+        print(render_card(out))
     return 0 if out["triage"] != "STOP" else 2
 
 
@@ -103,7 +106,7 @@ def _allow_guards(cwd: Path) -> int:
     try:
         guards, sha = allow_guards(cwd)
     except ValueError as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        print(f"refused: {in_words(exc)}", file=sys.stderr)
         return 1
     off = os.environ.get("TRINITY_VERIFY_GUARDS") == "0"
     print(f"Trusted {GUARDS_FILE} (sha256 {sha[:12]}). " + (
@@ -119,7 +122,7 @@ def _allow_guards(cwd: Path) -> int:
     return 0
 
 
-def render_card(out: dict) -> str:
+def render_card(out: dict[str, Any]) -> str:
     """What a human reads. The JSON stays behind --json for scripts.
 
     Council 595c6e34, all three members: "Generic READ output does not justify
@@ -136,10 +139,11 @@ def render_card(out: dict) -> str:
     triage = out.get("triage", "?")
     lines = [f"{triage}  —  {out.get('reason', '')}"]
 
-    kernel = out.get("kernel") or {}
+    kernel: dict[str, Any] = out.get("kernel") or {}
     if kernel.get("ran"):
         # None is "no blocking test ran to a result", which printed as green (2026-10-15).
-        state = {False: "red", True: "green"}.get(kernel.get("green"), "no blocking result")
+        states: dict[bool | None, str] = {False: "red", True: "green"}
+        state = states.get(kernel.get("green"), "no blocking result")
         rel = "" if kernel.get("relevant") else "  (not seen to depend on this change)"
         lines.append(f"  tests: {state}{rel}")
         # Evidence first (arXiv 2610.00972): what was run and what came back, before opinions.
@@ -170,8 +174,11 @@ def render_card(out: dict) -> str:
     unverified = out.get("unverified")
     if unverified is None:
         unverified = [cid for cid, c in crit.items() if c.get("kind") == "judgment"]
+    # A red test is told above. "Without a test" would say that nothing had looked at it.
+    red = {r.get("id") for r in kernel.get("runs") or [] if r.get("green") is False and not r.get("could_not_run")}
+    unverified = [cid for cid in unverified if cid not in red]
     if unverified:
-        lines.append(f"  unverified: {len(unverified)} criteria without a test seen to depend on this change (read these):")
+        lines.append(f"  unverified: {counted(len(unverified), 'criterion', 'criteria')} without a test seen to depend on this change (read {'this' if len(unverified) == 1 else 'these'}):")
         for cid in unverified:
             lines.append(f"    - [{cid}] {(crit.get(cid) or {}).get('statement', '')}")
 
@@ -183,7 +190,7 @@ def render_card(out: dict) -> str:
 
     voted = [r for r in reads if not r.get("error")]
     lost = [r for r in reads if r.get("error")]
-    lines.append(f"  panel: {len(voted)} of {len(reads)} reviewers voted"
+    lines.append(f"  panel: {len(voted)} of {counted(len(reads), 'reviewer')} voted"
                  + (f"  ({len(lost)} lost: " + ", ".join(
                      f"{r.get('provider')} {r.get('error')}" for r in lost) + ")" if lost else ""))
     for r in reads:
@@ -192,7 +199,7 @@ def render_card(out: dict) -> str:
                          f"{r.get('fallback_from')}")
     if panel.get("partial"):
         lines.append(f"  the readers saw only part of the diff: {panel['partial']}")
-    if "excluded_lab" in out and not (out["excluded_lab"] or {}).get("lab"):
+    if voted and "excluded_lab" in out and not (out["excluded_lab"] or {}).get("lab"):
         lines.append("  no lab was left out. If one of these wrote the change it read its own work: name it with "
                      "--exclude-lab")
     # An objection in a read that does not count (the CLI failed, the vote was cut off) is still worth a look.
@@ -206,7 +213,7 @@ def render_card(out: dict) -> str:
             lines.append(f"  {r.get('lab') or r.get('provider')} passed it and adds: {r['why'].strip()}")
 
     # concerns, grouped by the criterion they are about
-    by_crit: dict = {}
+    by_crit: dict[str, Any] = {}
     for r in voted:
         for cid, ok in (r.get("votes") or {}).items():
             if not ok:
@@ -226,7 +233,7 @@ def render_card(out: dict) -> str:
     statements = {c.get("id"): c.get("statement", "") for c in (out.get("criteria") or [])}
     advisory_ids = {c.get("id") for c in (out.get("criteria") or []) if c.get("advisory")}
     lines.append("")
-    lines.append(f"  {len(by_crit)} criterion/criteria drew a concern. {FIX_NEEDS_TEST}")
+    lines.append(f"  {counted(len(by_crit), 'criterion', 'criteria')} drew a concern. {FIX_NEEDS_TEST}")
     for cid, doubters in by_crit.items():
         lines.append("")
         advisory = "  (advisory: does not change the verdict)" if cid in advisory_ids else ""

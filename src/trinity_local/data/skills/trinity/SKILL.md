@@ -21,13 +21,13 @@ curl -LsSf https://keepwhatworks.com/install.sh | sh
 
 Someone who wants to read it first can save it with `curl -LsSf https://keepwhatworks.com/install.sh -o install.sh`, read it, then run `sh install.sh`.
 
-Then run `trinity-local install --check`. It changes nothing. For each CLI it shows whether it is installed, signed in and registered, and it prints the fix for anything missing. Offer to run those fixes. The user restarts their CLI to load the tools.
+The installer ends with a check; relay it. To see it again, run `trinity-local install --check` (in the shell the installer ran in, by the full path it printed: that shell does not look there yet). It changes nothing. For each CLI it shows whether it is installed, signed in and registered, and it prints the fix for anything missing. Offer to run those fixes. The user restarts their CLI to load the tools.
 
 ## Use it at two moments
 
 **Before a substantive plan, design or hard-to-reverse step**, call `mcp__trinity-local__run_council` with the goal, the plan, the evidence and one alternative. If the user gave a question with `/trinity`, that is the first council: $ARGUMENTS. Report its decision, what would change it, and where the labs split. If it is still running, poll `mcp__trinity-local__get_council_status`.
 
-**Before calling a change done**, call `mcp__trinity-local__verify` with the diff and an acceptance block: `test` items that run the project's own tests, and at least one `judgment` item that says what the change claims. Set `exclude_lab` to your own lab. STOP means a relevant test is red. READ means a person still reads: say what is unverified. It never means approved.
+**Before calling a change done**, call `mcp__trinity-local__verify` with the diff, `cwd` (the project's absolute path) and an acceptance block: `test` items that run the project's own tests, and at least one `judgment` item that says what the change claims. Set `exclude_lab` to your own lab. STOP means a relevant test is red. READ means a person still reads: say what is unverified. It never means approved.
 
 Skip both for lookups, syntax and trivial edits.
 

@@ -141,9 +141,9 @@ def test_a_claude_config_cannot_grant_back_a_write(monkeypatch, grant):
         return ProviderResult(provider="claude", stdout="ok", stderr="", returncode=0)
 
     monkeypatch.setattr(BaseProvider, "_run_command", _fake)
-    cfg = ProviderConfig(name="claude", type="cli", enabled=True, label="Claude",
+    cfg = ProviderConfig(name="claude", type="cli", enabled=True,
                          command=["claude", "-p"], args=[*grant, "--model", "claude-opus-5-5"],
-                         task_types=set(), model="claude-opus-5-5")
+                         model="claude-opus-5-5")
     CLIProvider(cfg).run("review src/app.py", Path("."))
     argv = captured["argv"]
     _assert_claude_reads_only(argv)
@@ -169,9 +169,8 @@ def test_a_cli_under_another_name_reads_only_too(monkeypatch, name, command, rea
 
     captured = {}
     monkeypatch.setattr(BaseProvider, "_run_command", lambda self, command, cwd, **k: captured.update(argv=list(command)))
-    CLIProvider(ProviderConfig(name=name, type="cli", enabled=True, label=name, command=command,
-                               args=["--permission-mode", "bypassPermissions"] if "agy" not in command else [],
-                               task_types=set())).run("review src/app.py", Path("."))
+    CLIProvider(ProviderConfig(name=name, type="cli", enabled=True, command=command,
+                               args=["--permission-mode", "bypassPermissions"] if "agy" not in command else [])).run("review src/app.py", Path("."))
     reads_only(captured["argv"])
 
 
@@ -181,7 +180,7 @@ def _argv(monkeypatch, name, command, args, clean):
 
     seen = []
     monkeypatch.setattr(BaseProvider, "_run_command", lambda self, command, cwd, **k: seen.append(list(command)))
-    provider = CLIProvider(ProviderConfig(name=name, type="cli", enabled=True, label=name, command=command, args=args, task_types=set()))
+    provider = CLIProvider(ProviderConfig(name=name, type="cli", enabled=True, command=command, args=args))
     provider.clean_completion = clean
     provider.run("review src/app.py", Path("."))
     return seen[0]
@@ -229,7 +228,7 @@ def test_a_gemini_config_cannot_grant_itself_anything(monkeypatch, name, grant, 
 def test_what_runs_decides_how_it_is_held(monkeypatch, name, kind, command, flags):
     from trinity_local.config import ProviderConfig
     from trinity_local.providers import CLIProvider, make_provider
-    config = ProviderConfig(name=name, type=kind, enabled=True, label=name, command=command, args=[], task_types=set())
+    config = ProviderConfig(name=name, type=kind, enabled=True, command=command, args=[])
     seen = []
     monkeypatch.setattr(BaseProvider, "_run_command", lambda self, argv, cwd, **k: seen.append(argv))
     for make in (make_provider, CLIProvider):       # a council's way in, and verify's

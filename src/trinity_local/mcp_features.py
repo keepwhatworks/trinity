@@ -12,6 +12,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import time
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -83,7 +84,7 @@ def clear_request_context() -> None:
     _request.set(None)
 
 
-def _session_and_loop():
+def _session_and_loop() -> tuple[Any, asyncio.AbstractEventLoop | None]:
     """The active (session, loop) pair, or (None, None) when no client."""
     state = _active.get()
     if state is None:
@@ -91,16 +92,17 @@ def _session_and_loop():
     return state.session, state.loop
 
 
-_SCHEDULED: set[asyncio.Task] = set()      # the loop holds a task only weakly: one nobody waits for could vanish midway
+_SCHEDULED: set[asyncio.Task[Any]] = set()      # the loop holds a task only weakly: one nobody waits for could vanish midway
 
 
-def _scheduled_one_ended(task: asyncio.Task) -> None:
+def _scheduled_one_ended(task: asyncio.Task[Any]) -> None:
     _SCHEDULED.discard(task)
     if not task.cancelled():
         task.exception()        # looked at, so that asyncio does not report it
 
 
-def _run_on_loop(coro, loop, timeout: float = 5.0):
+def _run_on_loop(coro: Coroutine[Any, Any, Any], loop: asyncio.AbstractEventLoop | None,
+                 timeout: float = 5.0) -> Any:
     """Schedule a coroutine onto the captured loop, swallow every failure. From a worker
     thread: wait up to `timeout` for the result, or until the call is given up. On the loop's own thread: schedule it and
     return None, since waiting there blocks the very loop that must run it. That wait cost

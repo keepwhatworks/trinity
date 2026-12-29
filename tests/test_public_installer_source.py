@@ -22,7 +22,7 @@ def _run(tmp_path, release: str | None, channel: str | None = None):
     (stubs / "curl").write_text(f"""#!/bin/sh
 for a in "$@"; do url="$a"; done
 case "$url" in
-  */tags) printf '%s\\n' '{TAGS}' ;;
+  */tags\\?per_page=100) printf '%s\\n' '{TAGS}' ;;
   */releases/tags/*) [ -f "{rel_file}" ] && cat "{rel_file}" || exit 22 ;;
   *) exit 22 ;;
 esac

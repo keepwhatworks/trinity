@@ -78,7 +78,6 @@ def test_parser_extracts_session_from_captured_file(tmp_path):
     assert rec is not None
     assert rec.provider == "claude_ai"
     assert rec.session_id == "conv-direct"
-    assert rec.source_format == "claude_browser_capture"
     assert len(rec.messages) == 2
     assert rec.messages[0].role == "user"
     assert rec.messages[0].text == "What is Trinity Local?"

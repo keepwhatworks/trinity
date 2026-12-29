@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
+from typing import Any
 
 from .council_schema import (
     CouncilChainStep,
@@ -32,7 +33,7 @@ def create_prompt_bundle(
     comparison_instructions: str = "",
     origin_session_id: str | None = None,
     origin_provider: str | None = None,
-    metadata: dict | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> PromptBundle:
     bundle_id = stable_id(
         "bundle",
@@ -487,7 +488,7 @@ def render_primary_council_prompt(
            "- first_check: ONE observation the reader can make before acting on the decision, the cheapest that could "
            "overturn it. `look_at` says it in words. When one shell command shows it, write that command in `command`, "
            "complete enough to paste: it runs at the root of the project and only reads there (git log, show, diff, "
-           "grep or blame; rg, ls, cat, head, tail, wc, diff, jq; pipes are fine; other shell syntax, unquoted "
+           "grep or blame; rg, ls, cat, cut, head, tail, wc, diff, jq; pipes are fine; other shell syntax, unquoted "
            "wildcards, grep -r (use git grep) and paths outside the project are not, and such a command is dropped). A test to run, a measurement or a page to read "
            "goes in `look_at`, by its exact name, with `command` null. Running the whole test suite is not a first "
            "check. Use null for first_check when no cheap look could change the decision.\n"
@@ -520,7 +521,7 @@ def create_council_outcome(
     routing_label: CouncilRoutingLabel | None = None,
     mode: str = "parallel",
     chain_steps: list[CouncilChainStep] | None = None,
-    metadata: dict | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> CouncilOutcome:
     if synthesis_prompt is None:
         synthesis_prompt = render_primary_council_prompt(bundle, member_results)
@@ -565,22 +566,25 @@ def create_council_outcome(
 
 
 class NoVerdict(ValueError):
-    """save_council_outcome refused a council whose chairman gave nothing it could read. The members answered and were
-    paid for, so `outcome` carries what they said to the caller."""
+    """save_council_outcome refused a council whose chairman gave nothing it could read, or could not write it down.
+    The members answered and were paid for, so `outcome` carries what they said to the caller."""
 
-    def __init__(self, outcome: CouncilOutcome, missing: str, kept: Path | None):
+    def __init__(self, outcome: CouncilOutcome, kept: Path | None, unwritten: OSError | None = None):
+        self.outcome, self.kept, self.unwritten = outcome, kept, unwritten
+        if unwritten is not None:
+            super().__init__(f"{outcome.council_run_id} could not be written to disk ({unwritten.strerror or unwritten}), so it is "
+                             "not on record as a council. What the labs and the chairman said is here: keep it.")
+            return
         why = (outcome.metadata or {}).get("synthesis_error") or (outcome.metadata or {}).get("routing_label_error")
         super().__init__(
-            f"no chairman gave a verdict{f' ({why})' if why else ''}: {missing} is None for council "
-            f"{outcome.council_run_id!r}, so it is not saved as a finished council. The labs' answers and the "
-            f"chairman's text " + (f"are kept in council_quarantine/{kept.name}." if kept else
+            f"no chairman gave a verdict{f' ({why})' if why else ''}, so {outcome.council_run_id} is not saved as a "
+            f"finished council. The labs' answers and the chairman's text " + (f"are kept in council_quarantine/{kept.name}." if kept else
                                    "could NOT be written to disk; this is the only copy."))
-        self.outcome, self.kept = outcome, kept
 
 
 def quarantine_path(council_run_id: str) -> Path:
     """Where the answers of a council without a verdict are kept."""
-    from .state_paths import trinity_home
+    from .config import trinity_home
     return trinity_home() / "council_quarantine" / f"{council_run_id}.json"
 
 
@@ -601,24 +605,27 @@ def save_council_outcome(outcome: CouncilOutcome) -> Path:
         # QUARANTINE BEFORE REFUSING (res_080). Refusing is right: an outcome without a
         # routing_label must never reach the ledger. But the members' answers and the raw
         # chairman text are paid for, and are kept nowhere else for long.
-        kept: Path | None = quarantine_path(outcome.council_run_id)
+        target = quarantine_path(outcome.council_run_id)
+        kept: Path | None = target
         try:
-            kept.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(
-                kept,
+                target,
                 json.dumps({
                     **outcome.to_dict(),
                     "reason": f"{missing} is None: no chairman gave a verdict that could be read",
                     "quarantined_at": now_iso(),
                 }, indent=2))
-        except Exception as exc:  # noqa: BLE001 — it must not mask the refusal below, which then says so
+        except Exception as exc:      # it must not mask the refusal below, which then says so
             print(f"trinity: could not keep the answers of {outcome.council_run_id} ({type(exc).__name__})", file=sys.stderr)
             kept = None
-        raise NoVerdict(outcome, missing, kept)
+        raise NoVerdict(outcome, kept)
 
     payload = outcome.to_dict()
     path = council_outcomes_dir() / f"{outcome.council_run_id}.json"
-    atomic_write_text(path, json.dumps(payload, indent=2))
+    try:
+        atomic_write_text(path, json.dumps(payload, indent=2))
+    except OSError as exc:
+        raise NoVerdict(outcome, None, unwritten=exc) from exc
 
     return path
 
@@ -683,12 +690,10 @@ def load_council_outcome(path_or_run_id: str) -> CouncilOutcome:
         raw_members = []
     normalized_members = []
     for member in raw_members:
-        if not isinstance(member, dict):
+        # A lab whose name or answer is no text is no answer on record. Its readers all strip and compare them.
+        if not (isinstance(member, dict) and isinstance(member.get("provider"), str) and isinstance(member.get("output_text", ""), str)):
             continue
-        if "provider" in member:
-            member = dict(member)
-            member["provider"] = normalize_provider_slug(member["provider"])
-        normalized_members.append(member)
+        normalized_members.append({**member, "provider": normalize_provider_slug(member["provider"])})
     members = []
     for member in normalized_members:
         try:
@@ -767,9 +772,9 @@ def _extract_named_sections(
     lines = text.splitlines()
     for idx, line in enumerate(lines):
         normalized = _normalize_section_header(line)
-        key = alias_lookup.get(normalized)
-        if key:
-            matches.append((key, idx))
+        found = alias_lookup.get(normalized)
+        if found:
+            matches.append((found, idx))
 
     if not matches:
         return {}
@@ -806,11 +811,13 @@ _ROUTING_JSON_FENCE_RE = re.compile(
 _VERDICT_OPENS_RE = re.compile(r"```\s*routing[-_ ]?json\b|\{\s*\"winner\"|\"winner\"\s*:", re.IGNORECASE)
 
 
-_OBJECT_OPENS_RE = re.compile(r'\{\s*"(?:[^"\\]|\\.)*"\s*:')
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n`]*)$", re.MULTILINE)
+_OBJECT_OPENS_RE = re.compile(r'\{\s*"((?:[^"\\]|\\.)*)"\s*:')
 
 
-def _bare_json_objects_with_winner(text: str) -> list[str]:
-    """Find balanced top-level ``{...}`` objects that mention ``"winner"``.
+def _bare_verdicts(text: str, start: int = 0) -> tuple[list[tuple[int, int]], bool]:
+    """Where the balanced top-level ``{...}`` objects that mention ``"winner"`` stand in `text`, in its order; and whether
+    the text ends inside an object.
 
     The old regex (``\\{[\\s\\S]*?"winner"[\\s\\S]*?\\}``) is non-greedy and stops
     at the FIRST ``}`` after "winner" — so any unfenced routing JSON with nested
@@ -818,12 +825,12 @@ def _bare_json_objects_with_winner(text: str) -> list[str]:
     fails to parse. That fires in exactly the degraded unfenced case this
     fallback exists to rescue. A brace-depth scan (string/escape aware) returns
     the full balanced object instead — same fix shipped for the Gemini parser
-    in v1.7.9, now back-ported. Returns candidates in document order."""
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        if text[i] != "{":
-            i += 1
+    in v1.7.9, now back-ported."""
+    out: list[tuple[int, int]] = []
+    i, n = start, len(text)
+    while (i := text.find("{", i)) >= 0:
+        if not (opens := _OBJECT_OPENS_RE.match(text, i)):
+            i += 1                      # prose. A model stuck on "{{{{" took a minute to read when each was followed to the end
             continue
         depth = 0
         in_str = False
@@ -845,15 +852,14 @@ def _bare_json_objects_with_winner(text: str) -> list[str]:
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    obj = text[i : j + 1]
-                    if '"winner"' in obj:
-                        out.append(obj)
+                    if '"winner"' in text[i : j + 1]:
+                        out.append((i, j + 1))
                     break
             j += 1
-        # Resume after this object. A brace that never closes is prose, and the verdict may still follow it, unless it
-        # opens an object: that one is cut off, and what stands inside it is not the verdict.
-        i = j + 1 if j < n else n if _OBJECT_OPENS_RE.match(text, i) else i + 1
-    return out
+        if j >= n:
+            return out, opens[1] in CouncilRoutingLabel.__dataclass_fields__       # a verdict's own, or a line of a log that is quoted
+        i = j + 1
+    return out, False
 
 
 def parse_routing_label(synthesis_text: str | None) -> tuple[CouncilRoutingLabel | None, str | None]:
@@ -862,38 +868,74 @@ def parse_routing_label(synthesis_text: str | None) -> tuple[CouncilRoutingLabel
     Returns (label, error). On success error is None. On failure label is None
     and error is a short reason string suitable for storing in metadata.
     """
-    if not synthesis_text:
-        return None, "no_synthesis"
+    label, error, _ = _find_verdict(synthesis_text or "")
+    return label, error
+
+
+def without_verdict(text: str) -> str:
+    """The chairman's words without the blocks its verdict was read from, for it is shown field by field, after a check:
+    a command which that check refused stayed on the page as soon as a sentence followed the block (2026-12-27).
+
+    Those blocks and nothing else, so it asks the parser where they stand. Looking for what resembles one took examples and
+    caveats along. Only for a council with a verdict: without one the text is the only record of what the chairman said."""
+    _, error, read_from = _find_verdict(text)
+    if (error or "").startswith(_TWO_VALUES):       # versions up to 1.8.0 read one with a key twice, and it is shown by its fields
+        read_from = [m.span(1) for m in list(_ROUTING_JSON_FENCE_RE.finditer(text))[-1:]]
+    if not read_from:
+        return text
+    for start, end in reversed(read_from):
+        before, after = text[:start], text[end:]
+        fences = list(_FENCE_LINE_RE.finditer(before))
+        fence = fences[-1] if fences else None
+        if fence and ("routing" in fence[2].lower() or len(fences) % 2 and not before[fence.end():].strip()):      # it opens this block
+            closes = re.match(rf"(\s*){fence[1]}[`~]*[ \t]*(?=\n|\Z)", after)
+            # Fences come in pairs. An even number of them after a gap: the first one opens the next block, and this one was never closed.
+            if closes and (closes[1].count("\n") < 2 or len(_FENCE_LINE_RE.findall(after)) % 2):
+                after = after[closes.end():]
+            before = before[:fence.start()] + before[fence.end():].lstrip("\n")
+        text = f"{before.rstrip()}\n\n{after.lstrip(chr(10))}" if before.strip() and after.strip() else before + after
+    return re.sub(r"\A(?:[ \t]*\n)+", "", text).rstrip()        # empty lines, not spaces: four of them make the first line code
+
+
+def _find_verdict(text: str) -> tuple[CouncilRoutingLabel | None, str | None, list[tuple[int, int]]]:
+    """(the verdict, or None; why there is none; where the data it was read from stands)."""
+    if not text:
+        return None, "no_synthesis", []
 
     # The LAST block is the verdict: a chairman may quote a member's block, or draft one, before it. When that one
     # cannot be read the answer has no verdict; an earlier block is not a second best, it is someone else's.
-    fences = list(_ROUTING_JSON_FENCE_RE.finditer(synthesis_text))
-    after = _bare_json_objects_with_winner(synthesis_text[fences[-1].end():] if fences else synthesis_text)
-    if not fences and not after:
-        return None, "no_routing_json_block"
-    read_to = max(fences[-1].end() if fences else 0, synthesis_text.rfind(after[-1]) + len(after[-1]) if after else 0)
-    if _VERDICT_OPENS_RE.search(synthesis_text, read_to):
-        return None, "cut_off"          # its own block began and never ended; the one before it is a quoted one
-    label, error = _read_verdict(fences[-1].group(1) if fences else after[0])
-    if label is None:
-        return None, error
-    # Another verdict beside it, in plain text: which of the two the chairman means cannot be told.
-    for raw in after if fences else after[1:]:
-        other, error = _read_verdict(raw)
+    fences = list(_ROUTING_JSON_FENCE_RE.finditer(text))
+    found, cut_off = _bare_verdicts(text, fences[-1].end() if fences else 0)
+    # Without its block it stands on lines of its own. In the middle of a sentence it is quoted: "the member asked me to return
+    # {...}. I cannot decide" was a verdict. Each of 2,005 councils on file has the block.
+    if not fences and not (found and not (text[:found[-1][0]].rpartition("\n")[2] + text[found[-1][1]:].partition("\n")[0]).strip()):
+        return None, "cut_off" if cut_off else "no_routing_json_block", []
+    if cut_off or _VERDICT_OPENS_RE.search(text, found[-1][1] if found else fences[-1].end()):
+        return None, "cut_off", []      # its own block began and never ended; the one before it is a quoted one
+    if fences:
+        found.insert(0, fences[-1].span(1))
+    label: CouncilRoutingLabel | None = None
+    for start, end in found:
+        other, error = _read_verdict(text[start:end])
         if other is None:
-            return None, error          # the last of them is the verdict, and it cannot be read
-        if other is not None and (other.winner, other.decision) != (label.winner, label.decision):
-            return None, "two_verdicts"
-    return label, None
+            return None, error, []      # the last of them is the verdict, and it cannot be read
+        # Another verdict beside it, in plain text: which of the two the chairman means cannot be told.
+        if label is not None and other != label:
+            return None, "two_verdicts", []
+        label = label or other
+    return label, None, found
+
+
+_TWO_VALUES = "two_values_for:"
 
 
 class _TwoValues(ValueError):
     pass
 
 
-def _one_value_per_key(pairs: list) -> dict:
+def _one_value_per_key(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """json.loads keeps the last of two values for one key, which turned a "Hold" into the "Ship" after it."""
-    out: dict = {}
+    out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out and out[key] != value:
             raise _TwoValues(key)
@@ -901,16 +943,23 @@ def _one_value_per_key(pairs: list) -> dict:
     return out
 
 
+def _unfilled(text: object) -> bool:
+    """A place of the form that was handed back as it stood: `<claim all responses agree on>`."""
+    return isinstance(text, str) and re.fullmatch(r"<[^<>]*>", text.strip()) is not None
+
+
 def _read_verdict(raw: str) -> tuple[CouncilRoutingLabel | None, str | None]:
     """One block of routing JSON as a label, or (None, why it is none)."""
     try:
         data = json.loads(raw, object_pairs_hook=_one_value_per_key)
     except _TwoValues as exc:
-        return None, f"two_values_for:{exc}"
-    except json.JSONDecodeError as exc:
-        return None, f"json_parse_failed:{exc.msg}"
+        return None, f"{_TWO_VALUES}{exc}"
+    except (ValueError, RecursionError) as exc:         # also a number longer than Python reads
+        return None, f"json_parse_failed:{getattr(exc, 'msg', type(exc).__name__)}"
     if not isinstance(data, dict):
         return None, "json_not_object"
+    if data.get("is_error"):
+        return None, "an_error"
     winner = data.get("winner", "")
     if winner is not None and not (isinstance(winner, str) and winner.strip()):
         return None, "missing_winner"
@@ -918,8 +967,10 @@ def _read_verdict(raw: str) -> tuple[CouncilRoutingLabel | None, str | None]:
         label = CouncilRoutingLabel.from_dict({**_normalize_routing_dict(data), "winner": (winner or "").strip()})
     except (TypeError, ValueError, OverflowError) as exc:
         return None, f"schema_error:{exc.__class__.__name__}"
-    if any(isinstance(s, str) and re.fullmatch(r"<.*>", s.strip(), re.DOTALL) for s in (winner, label.decision)):
+    if any(_unfilled(s) for s in (winner, label.decision)):
         return None, "the_template_unfilled"
+    label.agreed_claims = [c for c in label.agreed_claims if not _unfilled(c)]
+    label.disagreed_claims = [c for c in label.disagreed_claims if not _unfilled(c.get("claim") if isinstance(c, dict) else c)]
     # `null` says no answer won. The decision and the claims beside it still stand; with none of them it says nothing.
     if winner is None and not (label.decision or label.agreed_claims or label.disagreed_claims):
         return None, "empty_verdict"
@@ -934,19 +985,28 @@ def only_who_answered(label: CouncilRoutingLabel, answered: list[str]) -> None:
 
     def is_there(name: object) -> bool:
         return isinstance(name, str) and normalize_provider_slug(name.strip()).lower() in there
+    kept = []
     for claim in label.disagreed_claims:
         if isinstance(claim, dict):
-            for side in ("providers_for", "providers_against"):
-                claim[side] = [name for name in claim.get(side) or [] if is_there(name)]
+            sides = "providers_for", "providers_against"
+            split = all(claim.get(side) for side in sides)
+            for side in sides:
+                names: Any = claim.get(side) or []
+                claim[side] = [name for name in names if is_there(name)]
+            if split and not all(claim[side] for side in sides):
+                continue        # with one side gone it is what one lab said, and no split
+        kept.append(claim)
+    label.disagreed_claims = kept
     if not is_there(label.runner_up):
         label.runner_up = None
+    label.grafts = [g for g in label.grafts or [] if not (isinstance(g, dict) and g.get("from")) or is_there(g["from"])]
     label.provider_scores = {name: score for name, score in (label.provider_scores or {}).items() if is_there(name)}
     label.facets = [f for f in label.facets or [] if not (isinstance(f, dict) and f.get("winner")) or is_there(f["winner"])]
 
 
-def _normalize_routing_dict(data: dict) -> dict:
+def _normalize_routing_dict(data: dict[str, Any]) -> dict[str, Any]:
     """Coerce field types to expected shapes; drop garbage."""
-    out: dict = {}
+    out: dict[str, Any] = {}
     for key in (
         "winner",
         "runner_up",
@@ -999,9 +1059,9 @@ def _normalize_routing_dict(data: dict) -> dict:
     # __dataclass_fields__ filter; the normalizer just stops emitting them.
     agreed = data.get("agreed_claims")
     if isinstance(agreed, list):
-        cleaned = [str(c).strip() for c in agreed if isinstance(c, str) and c.strip()]
-        if cleaned:
-            out["agreed_claims"] = cleaned
+        claims = [str(c).strip() for c in agreed if isinstance(c, str) and c.strip()]
+        if claims:
+            out["agreed_claims"] = claims
     disagreed = data.get("disagreed_claims")
     if isinstance(disagreed, list):
         cleaned_disagreed: list[dict[str, object]] = []
@@ -1011,16 +1071,16 @@ def _normalize_routing_dict(data: dict) -> dict:
             claim = entry.get("claim")
             if not isinstance(claim, str) or not claim.strip():
                 continue
-            sub: dict[str, object] = {"claim": claim.strip()}
+            split: dict[str, object] = {"claim": claim.strip()}
             for key in ("providers_for", "providers_against"):
                 items = entry.get(key)
                 if isinstance(items, list):
-                    sub[key] = [str(p).strip() for p in items if isinstance(p, str) and p.strip()]
+                    split[key] = [str(p).strip() for p in items if isinstance(p, str) and p.strip()]
                 else:
-                    sub[key] = []
+                    split[key] = []
             why = entry.get("why_matters")
             if isinstance(why, str) and why.strip():
-                sub["why_matters"] = why.strip()
+                split["why_matters"] = why.strip()
             # The prosecutorial chairman's verdict on the split: which side
             # SURVIVES the other members' evidence (or "unresolved"). This
             # normalizer REBUILDS each claim from an explicit key list, so a new
@@ -1031,7 +1091,7 @@ def _normalize_routing_dict(data: dict) -> dict:
             # outcome lost it. Round-trip guard: test_resolution_survives_parse.
             resolution = entry.get("resolution")
             if isinstance(resolution, str) and resolution.strip():
-                sub["resolution"] = resolution.strip()
+                split["resolution"] = resolution.strip()
             # How the split gets settled later: {procedure, decision_rule}.
             # Same whitelist rule; a bare string is kept as the procedure.
             check = entry.get("check")
@@ -1041,8 +1101,8 @@ def _normalize_routing_dict(data: dict) -> dict:
                 kept = {k: str(check[k]).strip() for k in ("procedure", "decision_rule")
                         if isinstance(check.get(k), str) and check[k].strip()}
                 if kept:
-                    sub["check"] = kept
-            cleaned_disagreed.append(sub)
+                    split["check"] = kept
+            cleaned_disagreed.append(split)
         if cleaned_disagreed:
             out["disagreed_claims"] = cleaned_disagreed
     # Machine-parsable combine. Same rebuild-from-whitelist rule as above: a field
@@ -1061,17 +1121,17 @@ def _normalize_routing_dict(data: dict) -> dict:
             claim = g.get("claim")
             if not isinstance(claim, str) or not claim.strip():
                 continue
-            entry: dict[str, object] = {"claim": claim.strip()}
+            graft: dict[str, object] = {"claim": claim.strip()}
             src = g.get("from")
             if isinstance(src, str) and src.strip():
-                entry["from"] = normalize_provider_slug(src.strip())
+                graft["from"] = normalize_provider_slug(src.strip())
             basis = g.get("basis")
             if isinstance(basis, str) and basis.strip().lower() in ("evidence", "lens"):
-                entry["basis"] = basis.strip().lower()
+                graft["basis"] = basis.strip().lower()
             tension = g.get("tension")
             if isinstance(tension, str) and tension.strip():
-                entry["tension"] = tension.strip()
-            cleaned_grafts.append(entry)
+                graft["tension"] = tension.strip()
+            cleaned_grafts.append(graft)
         if cleaned_grafts:
             out["grafts"] = cleaned_grafts
     # Free-form facets. Kept UNCONDITIONALLY (not behind the combine flag): naming
@@ -1088,14 +1148,14 @@ def _normalize_routing_dict(data: dict) -> dict:
             name = fc.get("name")
             if not isinstance(name, str) or not name.strip():
                 continue
-            entry: dict[str, object] = {"name": name.strip()[:120]}
+            facet: dict[str, object] = {"name": name.strip()[:120]}
             win = fc.get("winner")
             if isinstance(win, str) and win.strip():
-                entry["winner"] = _nps(win.strip())
+                facet["winner"] = _nps(win.strip())
             basis = fc.get("basis")
             if isinstance(basis, str) and basis.strip():
-                entry["basis"] = basis.strip()
-            cleaned_facets.append(entry)
+                facet["basis"] = basis.strip()
+            cleaned_facets.append(facet)
         if cleaned_facets:
             out["facets"] = cleaned_facets
     return out

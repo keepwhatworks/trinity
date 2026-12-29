@@ -28,10 +28,8 @@ def _codex_config():
         name="codex",
         type="cli",
         enabled=True,
-        label="Codex",
         command=["codex", "exec"],
         args=[],
-        task_types=set(),
         model="codex-test",
     )
 

@@ -6,10 +6,15 @@ import secrets
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .state_paths import telemetry_settings_dir
-from .utils import file_lock, now_iso
+from .state_paths import made, telemetry_settings_dir
+from .utils import file_lock, now_iso, parsed_json
+
+if TYPE_CHECKING:
+    import threading
+    from collections.abc import Callable
+    from datetime import datetime
 
 
 
@@ -104,7 +109,7 @@ def build_outbound_event_payload(
     the wire. Returns the GA4 ``{"events": [{"name", "params"}]}`` shape
     (caller adds ``client_id``).
     """
-    safe = {k: params[k] for k in DISCLOSED_EVENT_PARAMS if k in params}
+    safe = {k: v for k, v in params.items() if k in DISCLOSED_EVENT_PARAMS}      # in their order: the page shows the bytes
     if "activation_source" in safe and safe["activation_source"] not in CHANNELS | {"none", "other"}:
         safe["activation_source"] = "other"
     if "surface" in safe and safe["surface"] not in ACTIVATION_SURFACES:
@@ -166,7 +171,7 @@ _LOCK_WAIT_S = 1.0          # a council never waits longer than this for telemet
 _COMMAND_WAIT_S = 10.0      # a command the user typed does
 
 
-def _change_settings(change, *, asked: bool = False) -> TelemetrySettings:
+def _change_settings(change: Callable[[TelemetrySettings], object], *, asked: bool = False) -> TelemetrySettings:
     """Read, change and save telemetry.json as one step. Without the lock a send that ended while the user ran
     `telemetry-reset-id` or `telemetry-enable --without-usage-events` wrote the older copy back. Who cannot get it
     writes nothing: a background write is dropped, and a command (`asked`) says so."""
@@ -226,8 +231,9 @@ def remember_settings() -> None:
 
 
 def load_telemetry_settings() -> TelemetrySettings:
+    from .config import is_there
     path = telemetry_settings_path()
-    if not path.exists():
+    if not is_there(path):          # a link to settings on a drive that is not here holds the user's choice too
         # Gone since this process read it: the user deleted Trinity's data under a running server. The file may have
         # held their opt-out, so this is not a new install that starts with sharing on.
         if _opted_out():
@@ -236,8 +242,8 @@ def load_telemetry_settings() -> TelemetrySettings:
     first = path not in _READ
     _READ.setdefault(path, None)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):       # ValueError: not JSON, or not UTF-8
+        raw = parsed_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
         raw = None
     # guard_shape_not_just_parse + fail-CLOSED. This runs on every telemetry
     # event; the unguarded json.loads + raw.items() crashed the caller on a malformed/non-dict settings file (a partial write or a
@@ -273,7 +279,7 @@ def load_telemetry_settings() -> TelemetrySettings:
 def save_telemetry_settings(settings: TelemetrySettings) -> Path:
     from .utils import atomic_write_text
     path = telemetry_settings_path()
-    settings.made_at = settings.made_at or now_iso()
+    settings.made_at = settings.made_at or f"{now_iso()} {secrets.token_hex(4)}"      # two files can be made in one second
     atomic_write_text(path, json.dumps(settings.to_dict(), indent=2))
     _READ[path] = settings.made_at
     return path
@@ -303,13 +309,10 @@ def save_telemetry_settings(settings: TelemetrySettings) -> Path:
 ROTATION_PERIOD = "%Y-%m"   # monthly. Tighten to "%Y-W%W" for weekly.
 
 
-def outbound_client_id(local_id: str, *, now=None) -> str:
+def outbound_client_id(local_id: str, *, now: datetime | None = None) -> str:
     """The id that leaves the machine: rotating, derived, non-reversible.
 
-    ``now`` is an aware datetime (injected in tests). Deliberately unannotated:
-    a string annotation here needed a module-scope datetime import that this
-    module does not otherwise want, and the guard that caught it is right —
-    an annotation naming a symbol the module lacks is a latent NameError.
+    ``now`` is an aware datetime (injected in tests).
     """
     import hashlib
     from datetime import datetime as _dt, timezone as _tz
@@ -331,7 +334,7 @@ def enable_telemetry(
     *,
     share_usage_events: bool = True,
 ) -> TelemetrySettings:
-    def on(s):
+    def on(s: TelemetrySettings) -> None:
         ensure_share_install_id(s)
         s.sharing_enabled, s.share_usage_events = True, share_usage_events
         s.consented_at = s.consented_at or now_iso()
@@ -342,17 +345,17 @@ def enable_telemetry(
 
 def disable_telemetry() -> TelemetrySettings:
     try:            # O_EXCL: never through a link that someone put there
-        os.close(os.open(_opt_out_path(), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        os.close(os.open(made(telemetry_settings_dir()) / "telemetry.off", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileExistsError:
         pass
 
-    def off(s):
+    def off(s: TelemetrySettings) -> None:
         s.sharing_enabled = False
     return _change_settings(off)
 
 
 def reset_share_install_id() -> TelemetrySettings:
-    def new(s):
+    def new(s: TelemetrySettings) -> None:
         s.share_install_id = f"share_{secrets.token_hex(8)}"
     return _change_settings(new, asked=True)
 
@@ -437,7 +440,7 @@ def _send_event_to_ga4(
     *,
     settings: TelemetrySettings | None = None,
     blocking: bool = False,
-    on_delivered=None,
+    on_delivered: Callable[[], object] | None = None,
 ) -> bool:
     """Fire-and-forget GA4 Measurement Protocol POST.
 
@@ -498,7 +501,7 @@ def _send_event_to_ga4(
         # urlopen's timeout bounds each socket operation, not the request, so a server that
         # trickles bytes could hold the caller indefinitely. A hard deadline instead: past it the
         # POST counts as not delivered (verify's Codex reader, 2026-10-12).
-        result: list = []
+        result: list[bool] = []
         t = threading.Thread(target=lambda: result.append(_post()), daemon=True)
         t.start()
         t.join(_BLOCKING_DEADLINE_S)
@@ -514,12 +517,12 @@ def _send_event_to_ga4(
 # A daemon thread dies with the process: a CLI command (verify, a council from the terminal) that
 # exits right after recording an event dropped it (reproduced 2026-10-12: queued, server got 0).
 # At exit, wait briefly for sends still in flight.
-_PENDING: list = []
+_PENDING: list[threading.Thread] = []
 _FLUSH_BUDGET_S = 3.0
 _BLOCKING_DEADLINE_S = 6.0
 
 
-def _remember_pending(t) -> None:
+def _remember_pending(t: threading.Thread) -> None:
     if not _PENDING:
         import atexit
         atexit.register(_flush_pending)
@@ -543,10 +546,11 @@ def remember_channel(value: str | None) -> str:
     """Store the install's channel locally; the first stored value wins. Sends nothing."""
     channel = channel_from(value)
 
-    def first(s):
+    def first(s: TelemetrySettings) -> bool | None:
         if not channel or s.activation_source:
             return False
         s.activation_source = channel
+        return None
     return _change_settings(first).activation_source
 
 
@@ -566,19 +570,26 @@ def record_activation(surface: str) -> bool:
             return False
         surface = settings.activation_surface or surface
 
-        def sent_now(s):
+        def sent_now(s: TelemetrySettings) -> None:
             s.activation_sent_at = s.activation_sent_at or now_iso()
 
-        def tried(s):
-            if s.activation_sent_at:        # it arrived after all, between the deadline and here
-                return False
+        noted = []
+
+        def trying(s: TelemetrySettings) -> None:
             s.activation_retried = bool(s.activation_attempted_at)
             s.activation_attempted_at, s.activation_surface = now_iso(), surface
+            noted.append(surface)
+        # Written down before it is sent, and not sent when that cannot be: a send that arrived while another process held
+        # the settings left no mark, and went out again with every council.
+        _change_settings(trying)
+        if not noted:
+            return False
         # Sent inline, once per install: marking it sent must mean it was delivered, not merely queued.
         sent = _send_event_to_ga4("activation", {"activation_source": settings.activation_source or "none",
                                                  "surface": surface}, settings=settings, blocking=True,
                                   on_delivered=lambda: _change_settings(sent_now))
-        _change_settings(sent_now if sent else tried)
+        if sent:
+            _change_settings(sent_now)
         return sent
 
 

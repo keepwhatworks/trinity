@@ -28,6 +28,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 
 def _age(path, days: float) -> None:
     past = time.time() - days * 86400
@@ -175,7 +177,7 @@ def test_building_the_lens_clears_the_three_rows_that_ask_for_it(tmp_path, monke
     from tests.test_lens import ANSWER, Model
     from trinity_local import health_checks as H
     from trinity_local import lens
-    from trinity_local.state_paths import core_path, lens_path
+    from trinity_local.state_paths import core_path, lens_path, made
     home = tmp_path / "home"
     project = home / ".claude" / "projects" / "p"
     project.mkdir(parents=True)
@@ -191,6 +193,7 @@ def test_building_the_lens_clears_the_three_rows_that_ask_for_it(tmp_path, monke
              "message": {"role": who, "content": text}}) + "\n" for i, (who, text) in enumerate(said)), encoding="utf-8")
 
     assert not H._check_core_distilled().fix, "with no lens there is nothing to distil"
+    made(lens_path().parent)
     lens_path().write_text("# Your lens\n", encoding="utf-8")
     assert H._check_lens_built().fix, "a file with no trade-off in it is not a lens"
     fixes = {H._check_prompts_seeded().fix, H._check_lens_built().fix}
@@ -227,7 +230,7 @@ class TestRetiredDirsAdviceClosure:
         home = tmp_path / HOSTILE / "trinity"
         for name in ("cache", "task_sync", "prompts"):
             (home / name).mkdir(parents=True)
-            (home / name / ("embeddings.jsonl" if name == "cache" else "f.json")).write_text("{}")
+            (home / name / ({"cache": "embeddings.jsonl", "task_sync": "task_1.json"}.get(name, "f.json"))).write_text("{}")
         # Where a double-quoted path lands once the shell has expanded $(...) and `...` to nothing.
         decoy = tmp_path / re.sub(r"\$\([^)]*\)|`[^`]*`", "", HOSTILE) / "trinity" / "cache"
         decoy.mkdir(parents=True)
@@ -318,7 +321,7 @@ class TestRunningCheckoutAdviceClosure:
         from trinity_local.health_checks import _check_running_checkout
         running = self._running(tmp_path, monkeypatch)
         before = _check_running_checkout()
-        assert not before.ok and "2 commit(s) behind" in before.detail and str(running) in before.detail, before
+        assert not before.ok and "2 commits behind" in before.detail and str(running) in before.detail, before
         _paste(before.fix, tmp_path)
         after = _check_running_checkout()
         assert after.ok and "up to date" in after.detail, after
@@ -353,18 +356,17 @@ class TestRunningCheckoutAdviceClosure:
     def test_the_git_call_cannot_fetch_or_prompt(self, tmp_path, monkeypatch):
         """Security pass, 2026-11-23: in a partial clone `rev-list` can lazily fetch a missing object,
         reaching the network with this process's credentials. MUTATION: drop the env and this reds."""
-        import subprocess
-
+        from trinity_local import children
         from trinity_local.health_checks import _check_running_checkout
         self._running(tmp_path, monkeypatch)
         seen = []
-        real = subprocess.run
+        real = children.run
 
         def spy(cmd, *a, **k):
             if list(cmd[:2]) == ["git", "rev-list"]:
                 seen.append(k.get("env") or {})
             return real(cmd, *a, **k)
-        monkeypatch.setattr(subprocess, "run", spy)
+        monkeypatch.setattr(children, "run", spy)
         assert not _check_running_checkout().ok          # it still reads the cached refs
         assert seen and seen[0].get("GIT_NO_LAZY_FETCH") == "1" and seen[0].get("GIT_TERMINAL_PROMPT") == "0"
 
@@ -419,3 +421,22 @@ def test_a_gemini_that_agy_no_longer_serves_is_not_ready_until_another_is_set(tm
     assert not gone.ok and "no longer serves gemini-3.8-flash-high" in gone.detail
     assert _run_fix(gone.fix) == 0
     assert row("gemini-4-neon-high", "gemini-4-neon-xhigh").ok
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="modes")
+@pytest.mark.parametrize("name", ["core.md", "memories/lens.md"])
+def test_a_lens_file_that_is_closed_is_said_and_its_fix_opens_it(tmp_path, monkeypatch, name):
+    """health_checks._closed. `status` called it missing, and the lens it said to build deleted it."""
+    from trinity_local.health_checks import _check_core_distilled, _check_lens_built
+    home = tmp_path / HOSTILE
+    monkeypatch.setenv("TRINITY_HOME", str(home))
+    (home / "memories").mkdir(parents=True)
+    path = home / name
+    path.write_text("my own words")
+    path.chmod(0)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    row = (_check_core_distilled if name == "core.md" else _check_lens_built)()
+    assert not row.ok and "cannot be read" in row.detail and str(path) in row.detail
+    _paste(row.fix, cwd)
+    assert (_check_core_distilled if name == "core.md" else _check_lens_built)().ok and path.read_text() == "my own words" and not list(cwd.iterdir())

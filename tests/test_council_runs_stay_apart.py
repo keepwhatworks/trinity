@@ -29,7 +29,7 @@ def home(tmp_path, monkeypatch):
 
 
 def _labs(monkeypatch, answer):
-    """`answer(name, is_chair)` -> stdout, or (stdout, stderr). Returns the names asked, in order."""
+    """`answer(name, is_chair)` -> stdout, or (stdout, stderr[, exit code]). Returns the names asked, in order."""
     asked = []
 
     class Fake:
@@ -39,8 +39,8 @@ def _labs(monkeypatch, answer):
         def run(self, prompt, cwd):
             asked.append(self.name)
             got = answer(self.name, "primary council synthesizer" in prompt)
-            out, err = got if isinstance(got, tuple) else (got, "")
-            return ProviderResult(provider=self.name, stdout=out, stderr=err, returncode=0)
+            out, err, code = (*got, 0)[:3] if isinstance(got, tuple) else (got, "", 0)
+            return ProviderResult(provider=self.name, stdout=out, stderr=err, returncode=code)
     monkeypatch.setattr("trinity_local.council_runner.make_provider", Fake)
     return asked
 
@@ -109,6 +109,23 @@ def test_a_partial_answer_of_a_lab_that_ran_out_of_time_is_no_answer(monkeypatch
     assert (lost["reason"], lost["answer_text"]) == ("timeout", "Half a thou") and [m.provider for m in out.member_results] == ["codex"]
 
 
+def test_a_member_that_was_killed_while_it_read_about_limits_is_asked_again(monkeypatch):
+    asked = _labs(monkeypatch, lambda n, chair: LABEL % ("codex", "y") if chair else
+                  ("", "exec\ncat docs/errors.md\nYou've hit your usage limit. Try again at 4:12 AM.", 137) if n == "antigravity" else n)
+    (lost,) = _council(("antigravity", "codex"), "codex").metadata["member_failures"]
+    assert lost["reason"] == "nonzero_exit" and "signal 9" in str(lost) and "usage limit reached" not in str(lost)
+    before = asked.count("antigravity")
+    _council(("antigravity", "codex"), "codex")
+    assert asked.count("antigravity") > before, "it was left out for 45 minutes"
+
+
+def test_a_chair_that_was_killed_while_it_read_about_limits_is_not_out_of_quota(monkeypatch):
+    from trinity_local import provider_quota
+    _labs(monkeypatch, lambda n, chair: n if not chair else LABEL % ("codex", "y") if n == "codex" else
+          ("", "cat docs/errors.md\nYou've hit your usage limit. Try again at 4:12 AM.", -9))
+    assert _council().primary_provider == "codex" and not provider_quota.exhausted()
+
+
 def test_a_wall_on_stderr_beside_an_empty_answer_is_remembered(monkeypatch):
     asked = _labs(monkeypatch, lambda n, chair: LABEL % ("codex", "y") if chair else
                   ("", "error: Individual quota reached. Resets in 45h2m39s.") if n == "antigravity" else n)
@@ -116,21 +133,11 @@ def test_a_wall_on_stderr_beside_an_empty_answer_is_remembered(monkeypatch):
     assert asked.count("antigravity") == 1, "the retry must not buy a second copy of the wall"
 
 
-@pytest.mark.parametrize("said,won", [("claude", "claude"), ("Claude-Opus", "claude"), ("gemini", "antigravity"),
-                                      ("codex over claude", None), ("claudette", None), ("c", None), ("", None)])
-def test_who_won_is_a_whole_name_of_one_who_answered(said, won):
-    assert _resolve_winner(routing_label=SimpleNamespace(winner=said), sequence=["claude", "codex", "antigravity"]) == won
-
-
-@pytest.mark.parametrize("said,answered,won", [
-    ("codex over claude", ["claude", "antigravity"], None), ("claude-work-opus", ["claude"], None),
-    ("claude-work-opus", ["claude", "claude-work"], "claude-work"), ("gpt-6 over claude", ["claude"], None),
-    ("gemini-4-neon", ["claude", "antigravity"], "antigravity"), ("claude-opus", ["claude"], "claude")])
-def test_a_winner_that_also_names_a_lab_without_an_answer_is_none(said, answered, won):
-    asked = ["claude", "claude-work", "codex", "antigravity"]
-    assert _resolve_winner(routing_label=SimpleNamespace(winner=said), sequence=answered, asked=asked) == won
-    if "work" not in said:      # the three labs are known without being in config.json
-        assert _resolve_winner(routing_label=SimpleNamespace(winner=said), sequence=answered) == won
+@pytest.mark.parametrize("said,won", [("claude", "claude"), ("Claude", "claude"), ("gemini", "antigravity"), ("claude-opus", None),
+                                      ("codex over claude", None), ("claudette", None), ("c", None), ("", None), (None, None)])
+def test_who_won_is_the_name_of_one_who_answered(said, won):
+    assert _resolve_winner(SimpleNamespace(winner=said), ["claude", "codex", "antigravity"]) == won
+    assert _resolve_winner(SimpleNamespace(winner=said), ["another"]) is None
 
 
 def test_the_last_valid_verdict_counts_and_no_winner_is_a_verdict():
@@ -212,6 +219,21 @@ def test_a_record_that_cannot_be_written_still_stops_the_programs(monkeypatch):
     with pytest.raises(BaseException):
         _launch(quiet=False)
     assert calls == ["stopped"]
+
+
+def test_a_signal_after_the_verdict_was_saved_leaves_the_council_completed(monkeypatch):
+    seen = []
+
+    def saved_and_stopped(bundle, **k):
+        seen.append(bundle.bundle_id)
+        council_status.write_council_status(bundle.bundle_id, status="completed", task_text="q", bundle_id=bundle.bundle_id, council_id="council_x", metadata={})
+        signal.raise_signal(signal.SIGTERM)
+    monkeypatch.setattr(children, "stop_all", lambda: None)
+    monkeypatch.setattr(C, "run_council", saved_and_stopped)
+    with pytest.raises(SystemExit):
+        _launch(quiet=False)
+    now = council_status.load_council_status(seen[0])
+    assert (now["status"], now["council_id"]) == ("completed", "council_x"), "its saved verdict was no longer found"
 
 
 def test_nohup_keeps_a_council_running(monkeypatch):

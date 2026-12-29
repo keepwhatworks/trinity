@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterator
 
 from .dispatch_errors import quota_banner_kind
 from .session_schema import PromptTurn, SessionMessage, SessionRecord, is_known_effort
+from .utils import parsed_json
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -39,270 +40,102 @@ def _message_text(payload: Any) -> str:
     return ""
 
 
-def _extract_gemini_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
-    tool_calls = message.get("toolCalls")
-    if not isinstance(tool_calls, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for call in tool_calls:
-        if not isinstance(call, dict):
-            continue
-        entry = {
-            "id": call.get("id"),
-            "name": call.get("name"),
-            "args": call.get("args"),
-        }
-        result = call.get("result")
-        if isinstance(result, list) and result:
-            entry["result"] = result
-        out.append(entry)
-    return out
+def _rows(value: Any) -> list[dict[str, Any]]:
+    """The dicts of a list; none of anything else."""
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
-def parse_gemini_cli_session(path: Path, *, project_name: str | None = None) -> SessionRecord | None:
+def _json(path: Path) -> Any:
+    """A file that holds one JSON value, or None. A stray byte that is not UTF-8 costs one letter, not the file."""
     try:
-        # errors="replace" for parity with the other parsers — a stray non-UTF8
-        # byte (UnicodeDecodeError is NOT an OSError) shouldn't drop the whole
-        # session file; replace it and let json.loads decide if the file is usable.
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+        return parsed_json(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
         return None
 
-    if not isinstance(raw, dict):
-        return None
 
-    session_id = raw.get("sessionId")
-    if not isinstance(session_id, str) or not session_id:
-        return None
-
-    messages: list[SessionMessage] = []
-    model: str | None = None
-    cwd = None
-    project_hint = project_name
-
-    for item in raw.get("messages", []):
-        if not isinstance(item, dict):
-            continue
-        msg_type = item.get("type")
-        timestamp = item.get("timestamp")
-        if msg_type == "user":
-            text = _message_text(item.get("content"))
-            messages.append(
-                SessionMessage(
-                    role="user",
-                    text=text,
-                    timestamp=timestamp,
-                    raw_type=msg_type,
-                )
-            )
-        elif msg_type == "gemini":
-            text = item.get("content") if isinstance(item.get("content"), str) else ""
-            model = item.get("model") or model
-            messages.append(
-                SessionMessage(
-                    role="assistant",
-                    text=text,
-                    timestamp=timestamp,
-                    model=item.get("model"),
-                    tokens=item.get("tokens") if isinstance(item.get("tokens"), dict) else {},
-                    tool_calls=_extract_gemini_tool_calls(item),
-                    raw_type=msg_type,
-                )
-            )
-        elif msg_type == "info":
-            text = item.get("content") if isinstance(item.get("content"), str) else ""
-            messages.append(
-                SessionMessage(
-                    role="system",
-                    text=text,
-                    timestamp=timestamp,
-                    raw_type=msg_type,
-                )
-            )
-
-    return SessionRecord(
-        provider="gemini",
-        session_id=session_id,
-        source_path=str(path),
-        native_id=session_id,
-        started_at=raw.get("startTime"),
-        ended_at=raw.get("lastUpdated"),
-        cwd=cwd,
-        project_hint=project_hint,
-        title=None,
-        model=model,
-        cli_name="gemini",
-        cli_version=None,
-        source_format="gemini_cli_chat",
-        source_format_version="1",
-        metadata={
-            "kind": raw.get("kind"),
-            "project_hash": raw.get("projectHash"),
-        },
-        messages=messages,
-    )
-
-
-def parse_claude_code_session(path: Path) -> SessionRecord | None:
+def _json_lines(path: Path) -> Iterator[dict[str, Any]] | None:
+    """The lines that hold a JSON object, one at a time: a transcript can be larger than the memory. A line that is cut
+    off or holds something else is left out. None: the file cannot be opened."""
     try:
         fh = path.open("r", encoding="utf-8", errors="replace")
     except OSError:
         return None
 
-    session_id = path.stem
-    started_at = None
-    ended_at = None
-    cwd = None
-    cli_version = None
-    model = None
-    effort = None
-    git_branch = None
-    permission_mode = None
-    entrypoint = None
-    messages: list[SessionMessage] = []
+    def rows() -> Iterator[dict[str, Any]]:
+        with fh:
+            for line in fh:
+                if isinstance(row := parsed_json(line), dict):
+                    yield row
+    return rows()
 
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # A valid-JSON-but-wrong-type line (a bare list/str/number) would
-            # crash `.get` (guard_shape_not_just_parse). Skip it, keep the file.
-            if not isinstance(entry, dict):
-                continue
-            ts = entry.get("timestamp")
-            if ts:
-                started_at = started_at or ts
-                ended_at = ts
-            cwd = cwd or entry.get("cwd")
-            cli_version = cli_version or entry.get("version")
-            git_branch = git_branch or entry.get("gitBranch")
-            permission_mode = permission_mode or entry.get("permissionMode")
-            entrypoint = entrypoint or entry.get("entrypoint")
-            entry_type = entry.get("type")
-            is_sidechain = bool(entry.get("isSidechain"))
-            if entry_type == "user":
-                content = _as_dict(entry.get("message")).get("content")
-                text = content if isinstance(content, str) else _message_text(content)
-                extra: dict[str, Any] = {}
-                if is_sidechain:
-                    extra["is_sidechain"] = True
-                messages.append(
-                    SessionMessage(
-                        role="user",
-                        text=text,
-                        timestamp=ts,
-                        raw_type=entry_type,
-                        extra=extra,
-                    )
-                )
-            elif entry_type == "assistant":
-                message = _as_dict(entry.get("message"))
-                candidate_model = message.get("model")
-                is_synthetic = candidate_model == "<synthetic>"
-                is_api_error = bool(entry.get("isApiErrorMessage"))
-                # `effort` is a TOP-LEVEL key on the assistant entry (sibling of
-                # `message`), NOT inside message. Re-counted over the whole live
-                # corpus 2026-07-31 (5,360 files under ~/.claude/projects):
-                # 17,282 top-level `effort` values (xhigh 13,858 / high 2,269 /
-                # low 1,155), every single one on type="assistant" — and ZERO
-                # `message.effort` on the 258,975 entries that carry
-                # `message.model`. Reading it inside `message` returns None
-                # always, which reads as "this surface has no effort".
-                candidate_effort = entry.get("effort")
-                if not isinstance(candidate_effort, str) or not candidate_effort:
-                    candidate_effort = None
-                if is_synthetic:
-                    # A "<synthetic>" turn is harness-generated, not a model
-                    # answer; its effort is meaningless too, so drop the PAIR
-                    # rather than keep a half-identity.
-                    candidate_effort = None
-                if isinstance(candidate_model, str) and not is_synthetic and not is_api_error:
-                    model = candidate_model or model
-                    # Track the session-level pair together so the fallback in
-                    # iter_prompt_turns can never mix model-from-here with
-                    # effort-from-there.
-                    effort = candidate_effort
-                text = _message_text(message.get("content"))
-                tool_calls: list[dict[str, Any]] = []
-                content = message.get("content")
-                if isinstance(content, list):
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") == "tool_use":
-                            tool_calls.append(
-                                {
-                                    "id": block.get("id"),
-                                    "name": block.get("name"),
-                                    "args": block.get("input") if isinstance(block.get("input"), dict) else {},
-                                    "result": [],
-                                }
-                            )
-                usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-                tokens = {
-                    "input": usage.get("input_tokens", 0),
-                    "output": usage.get("output_tokens", 0),
-                    "cached": (usage.get("cache_read_input_tokens", 0) or 0)
-                    + (usage.get("cache_creation_input_tokens", 0) or 0),
-                }
-                extra = {}
-                if is_sidechain:
-                    extra["is_sidechain"] = True
-                if is_synthetic:
-                    extra["is_synthetic"] = True
-                if is_api_error:
-                    extra["is_api_error"] = True
-                messages.append(
-                    SessionMessage(
-                        role="assistant",
-                        text=text,
-                        timestamp=ts,
-                        model=candidate_model if isinstance(candidate_model, str) and not is_synthetic else None,
-                        effort=candidate_effort,
-                        tokens=tokens,
-                        tool_calls=tool_calls,
-                        raw_type=entry_type,
-                        extra=extra,
-                    )
-                )
-            elif entry_type == "system":
-                text = _message_text(_as_dict(entry.get("message")).get("content"))
-                messages.append(
-                    SessionMessage(
-                        role="system",
-                        text=text,
-                        timestamp=ts,
-                        raw_type=entry_type,
-                    )
-                )
+
+def parse_gemini_cli_session(path: Path) -> SessionRecord | None:
+    raw = _as_dict(_json(path))
+    session_id = raw.get("sessionId")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+
+    messages: list[SessionMessage] = []
+    model = None
+    for item in _rows(raw.get("messages")):
+        kind = item.get("type")
+        content = item.get("content")
+        if kind == "user":
+            messages.append(SessionMessage(role="user", text=_message_text(content), timestamp=item.get("timestamp")))
+        elif kind == "gemini":
+            model = item.get("model") or model
+            messages.append(SessionMessage(role="assistant", text=content if isinstance(content, str) else "", timestamp=item.get("timestamp"),
+                                           model=item.get("model")))
+    return SessionRecord(provider="gemini", session_id=session_id, source_path=str(path), model=model, messages=messages)
+
+
+def _claude_message(entry: dict[str, Any]) -> SessionMessage | None:
+    """One entry of a transcript of Claude Code, or of Cowork, which runs it and spells some marks its own way. What a
+    subagent was told, what the program itself put in the user's place, and an error in the answer's place are marked, so
+    that iter_prompt_turns leaves them out: Cowork's were not, and stood in the store as the user's words."""
+    kind, message = entry.get("type"), _as_dict(entry.get("message"))
+    if kind not in ("user", "assistant"):
+        return None
+    extra: dict[str, Any] = {"is_sidechain": True} if entry.get("isSidechain") or entry.get("parent_tool_use_id") else {}
+    said_by = effort = None
+    if kind == "assistant":
+        # `effort` is a TOP-LEVEL key on the assistant entry (sibling of
+        # `message`), NOT inside message. Re-counted over the whole live
+        # corpus 2026-07-31 (5,360 files under ~/.claude/projects):
+        # 17,282 top-level `effort` values (xhigh 13,858 / high 2,269 /
+        # low 1,155), every single one on type="assistant" — and ZERO
+        # `message.effort` on the 258,975 entries that carry
+        # `message.model`. Reading it inside `message` returns None
+        # always, which reads as "this surface has no effort".
+        said_by, effort = message.get("model"), entry.get("effort") or None
+        if entry.get("isApiErrorMessage") or entry.get("is_api_error_message"):
+            extra["is_api_error"] = True
+    if said_by == "<synthetic>" or entry.get("isSynthetic"):
+        # Written by the harness, not by a model: neither its model nor its effort means anything.
+        extra["is_synthetic"] = True
+        said_by = effort = None
+    return SessionMessage(role=kind, text=_message_text(message.get("content")), timestamp=entry.get("timestamp") or entry.get("_audit_timestamp"),
+                          model=said_by, effort=effort, extra=extra)
+
+
+def parse_claude_code_session(path: Path) -> SessionRecord | None:
+    rows = _json_lines(path)
+    if rows is None:
+        return None
+
+    model = effort = entrypoint = None
+    messages: list[SessionMessage] = []
+    for entry in rows:
+        entrypoint = entrypoint or entry.get("entrypoint")
+        if (message := _claude_message(entry)) is None:
+            continue
+        messages.append(message)
+        if message.model and not message.extra.get("is_api_error"):
+            # Kept as a pair, so that iter_prompt_turns can never mix model-from-here with effort-from-there.
+            model, effort = message.model, message.effort
 
     return SessionRecord(
-        provider="claude",
-        session_id=session_id,
-        source_path=str(path),
-        native_id=session_id,
-        started_at=started_at,
-        ended_at=ended_at,
-        cwd=cwd,
-        project_hint=path.parent.name,
-        title=None,
-        model=model,
-        effort=effort,
-        cli_name="claude",
-        cli_version=cli_version,
-        source_format="claude_code_jsonl",
-        source_format_version="1",
-        metadata={
-            "git_branch": git_branch,
-            "permission_mode": permission_mode,
-            "entrypoint": entrypoint,
-        },
-        messages=messages,
+        provider="claude", session_id=path.stem, source_path=str(path), model=model, effort=effort, messages=messages,
         # sdk-cli is `claude -p`, sdk-py/sdk-ts the Agent SDK; cli is a person in the TUI
         origin=(None if not entrypoint else "headless" if str(entrypoint).startswith("sdk") else "interactive"),
     )
@@ -357,8 +190,8 @@ def _codex_imported_thread_ids(rollout: Path) -> frozenset[str]:
     # crashed iteration with a TypeError (verify, codex reader, third pass).
     # Anything that is not a list of dicts contributes nothing.
     try:
-        doc = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        doc = parsed_json(raw.decode("utf-8"))
+    except UnicodeDecodeError:
         doc = None
     records = doc.get("records") if isinstance(doc, dict) else None
     ids = frozenset(
@@ -370,152 +203,58 @@ def _codex_imported_thread_ids(rollout: Path) -> frozenset[str]:
 
 
 def parse_codex_session(path: Path) -> SessionRecord | None:
-    try:
-        # errors="replace": a transcript with invalid UTF-8 bytes (a corrupted/
-        # interrupted write, odd tool output) must recover its good lines, not
-        # raise UnicodeDecodeError mid-iteration (a ValueError, NOT caught by the
-        # per-line JSONDecodeError guard below).
-        fh = path.open("r", encoding="utf-8", errors="replace")
-    except OSError:
+    rows = _json_lines(path)
+    if rows is None:
         return None
 
     session_id = path.stem
-    started_at = None
-    ended_at = None
-    cwd = None
-    cli_version = None
-    model = None
-    effort = None
-    model_provider = None
+    model = effort = originator = None
     messages: list[SessionMessage] = []
     imported_marker_seen = False
     agent_authored = False
-    originator = None
 
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # A valid-JSON-but-wrong-type line (a bare list/str/number) would
-            # crash `.get` (guard_shape_not_just_parse). Skip it, keep the file.
-            if not isinstance(entry, dict):
-                continue
-            ts = entry.get("timestamp")
-            if ts:
-                started_at = started_at or ts
-                ended_at = ts
-            entry_type = entry.get("type")
-            payload = _as_dict(entry.get("payload"))
-            if payload.get("type") == "agent_message" and \
-                    str(payload.get("message") or "").strip() == _IMPORT_MARKER:
-                imported_marker_seen = True
-            if entry_type == "session_meta":
-                # AN AGENT IN THE USER SEAT. Codex records subagent and
-                # approval-reviewer sessions with the PARENT AGENT's instruction
-                # as the "user" turn. Measured 2026-09-28: 45 such sessions
-                # (41 thread_spawn, 3 guardian approval reviews, 1 review) had
-                # put 257 agent-written prompts into the founder's prompt index.
-                # Reported by a peer session; provenance, not phrasing.
-                _src = payload.get("source")
-                if (isinstance(_src, dict) and _src.get("subagent")) or \
-                        payload.get("thread_source") in ("subagent", "guardian_review"):
-                    agent_authored = True
-                session_id = payload.get("id") or session_id
-                cwd = payload.get("cwd") or cwd
-                cli_version = payload.get("cli_version") or cli_version
-                model_provider = payload.get("model_provider") or model_provider
-                originator = payload.get("originator") or originator
-            elif entry_type == "turn_context":
-                # `turn_context` is running state: it announces the model AND
-                # the reasoning effort in force from here on. Counted over the
-                # live corpus 2026-07-31 (1,656 rollouts): 3,856 turn_context
-                # payloads, every `effort` in the corpus on one of them, and
-                # payload.effort present, non-empty and EQUAL to
-                # payload.collaboration_mode.settings.reasoning_effort on all
-                # 3,856 (xhigh 2,288 / high 1,104 / medium 463 / max 1). The
-                # nested copy is read too so a rollout that carries only it
-                # still lands — no such rollout exists today, so that branch is
-                # covered by a fixture, not by the corpus.
-                model = payload.get("model") or model
-                collab = _as_dict(payload.get("collaboration_mode")).get("settings")
-                nested = _as_dict(collab).get("reasoning_effort")
-                candidate_effort = payload.get("effort") or nested
-                if isinstance(candidate_effort, str) and candidate_effort:
-                    effort = candidate_effort
-            elif entry_type == "response_item":
-                payload_type = payload.get("type")
-                if payload_type == "message":
-                    role = payload.get("role")
-                    if role == "developer":
-                        role = "system"
-                    if role not in ("user", "assistant", "system"):
-                        continue
-                    text = _message_text(payload.get("content"))
-                    messages.append(
-                        SessionMessage(
-                            role=role,
-                            text=text,
-                            timestamp=ts,
-                            model=model if role == "assistant" else None,
-                            effort=effort if role == "assistant" else None,
-                            raw_type=payload_type,
-                        )
-                    )
-                elif payload_type == "reasoning":
-                    summary = payload.get("summary")
-                    text = ""
-                    if isinstance(summary, list):
-                        text = "\n".join(
-                            item.get("text", "") for item in summary if isinstance(item, dict)
-                        ).strip()
-                    messages.append(
-                        SessionMessage(
-                            role="assistant",
-                            text=text,
-                            timestamp=ts,
-                            model=model,
-                            effort=effort,
-                            raw_type=payload_type,
-                        )
-                    )
-                elif payload_type == "function_call":
-                    args = payload.get("arguments")
-                    try:
-                        parsed_args = json.loads(args) if isinstance(args, str) else {}
-                    except json.JSONDecodeError:
-                        parsed_args = {"_raw": args}
-                    messages.append(
-                        SessionMessage(
-                            role="assistant",
-                            text="",
-                            timestamp=ts,
-                            model=model,
-                            effort=effort,
-                            raw_type=payload_type,
-                            tool_calls=[
-                                {
-                                    "id": payload.get("call_id"),
-                                    "name": payload.get("name"),
-                                    "args": parsed_args if isinstance(parsed_args, dict) else {},
-                                    "result": [],
-                                }
-                            ],
-                        )
-                    )
-                elif payload_type == "function_call_output":
-                    messages.append(
-                        SessionMessage(
-                            role="tool",
-                            text=str(payload.get("output") or ""),
-                            timestamp=ts,
-                            raw_type=payload_type,
-                        )
-                    )
+    for entry in rows:
+        entry_type = entry.get("type")
+        payload = _as_dict(entry.get("payload"))
+        if payload.get("type") == "agent_message" and \
+                str(payload.get("message") or "").strip() == _IMPORT_MARKER:
+            imported_marker_seen = True
+        if entry_type == "session_meta":
+            # AN AGENT IN THE USER SEAT. Codex records subagent and
+            # approval-reviewer sessions with the PARENT AGENT's instruction
+            # as the "user" turn. Measured 2026-09-28: 45 such sessions
+            # (41 thread_spawn, 3 guardian approval reviews, 1 review) had
+            # put 257 agent-written prompts into the founder's prompt index.
+            # Reported by a peer session; provenance, not phrasing.
+            if _as_dict(payload.get("source")).get("subagent") or \
+                    payload.get("thread_source") in ("subagent", "guardian_review"):
+                agent_authored = True
+            named = payload.get("id")
+            session_id = named if named and isinstance(named, str) else session_id
+            originator = payload.get("originator") or originator
+        elif entry_type == "turn_context":
+            # `turn_context` is running state: it announces the model AND
+            # the reasoning effort in force from here on. Counted over the
+            # live corpus 2026-07-31 (1,656 rollouts): 3,856 turn_context
+            # payloads, every `effort` in the corpus on one of them, and
+            # payload.effort present, non-empty and EQUAL to
+            # payload.collaboration_mode.settings.reasoning_effort on all
+            # 3,856 (xhigh 2,288 / high 1,104 / medium 463 / max 1). The
+            # nested copy is read too so a rollout that carries only it
+            # still lands — no such rollout exists today, so that branch is
+            # covered by a fixture, not by the corpus.
+            if (named := payload.get("model")) and named != model:
+                model, effort = named, None         # another model does not think as hard as the one before it did
+            settings = _as_dict(_as_dict(payload.get("collaboration_mode")).get("settings"))
+            candidate_effort = payload.get("effort") or settings.get("reasoning_effort")
+            if isinstance(candidate_effort, str) and candidate_effort:
+                effort = candidate_effort
+        # Its "reasoning" items are not read: they come before the answer and would be taken for it.
+        elif entry_type == "response_item" and payload.get("type") == "message" and payload.get("role") in ("user", "assistant"):
+            answered = payload["role"] == "assistant"
+            messages.append(SessionMessage(role=payload["role"], text=_message_text(payload.get("content")), timestamp=entry.get("timestamp"),
+                                           model=model if answered else None, effort=effort if answered else None,
+                                           extra={"is_commentary": True} if payload.get("phase") == "commentary" else {}))
 
     # A mirrored Claude session is not Codex usage (see _codex_imported_thread_ids).
     # EXACT match only. The first version also accepted
@@ -529,29 +268,14 @@ def parse_codex_session(path: Path) -> SessionRecord | None:
         return None
 
     return SessionRecord(
-        provider="codex",
-        session_id=session_id,
-        source_path=str(path),
-        native_id=session_id,
-        started_at=started_at,
-        ended_at=ended_at,
-        cwd=cwd,
-        project_hint=cwd,
-        title=None,
-        model=model,
-        effort=effort,
-        cli_name="codex",
-        cli_version=cli_version,
-        source_format="codex_rollout_jsonl",
-        source_format_version="1",
-        metadata={"model_provider": model_provider, "originator": originator},
-        messages=messages,
+        provider="codex", session_id=session_id, source_path=str(path), model=model, effort=effort, messages=messages,
         # codex_exec is a headless run; subagent sessions never reach here (skipped above)
         origin=(None if originator is None else "headless" if originator == "codex_exec" else "interactive"),
     )
 
 
-_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+# To the last closing tag: the user can write one too, and a question about it was cut there.
+_AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*)\s*</USER_REQUEST>", re.DOTALL)
 
 # agy records no model field anywhere in the transcript — the ONLY place the
 # model appears is a `<USER_SETTINGS_CHANGE>` notice the harness injects into
@@ -571,8 +295,9 @@ _AGY_MODEL_CHANGE_RE = re.compile(
 
 
 def _antigravity_model_notice(content: str) -> str | None:
-    """Model string from an agy `<USER_SETTINGS_CHANGE>` notice, or None."""
-    m = _AGY_MODEL_CHANGE_RE.search(content)
+    """Model string from an agy `<USER_SETTINGS_CHANGE>` notice, or None. It stands beside the request; the same words
+    inside it are the user's, who quoted a notice."""
+    m = _AGY_MODEL_CHANGE_RE.search(_AGY_USER_REQUEST_RE.sub("", content))
     if not m:
         return None
     value = m.group(1).strip()
@@ -610,40 +335,13 @@ def parse_antigravity_session(path: Path) -> SessionRecord | None:
     content wrapped in `<USER_REQUEST>`), `PLANNER_RESPONSE` (the agent's
     reply), plus CONVERSATION_HISTORY / ERROR_MESSAGE / tool steps we skip.
     """
-    try:
-        # errors="replace": a single non-UTF8 byte must NOT drop the whole multi-turn
-        # conversation (it raises UnicodeDecodeError, uncaught by `except OSError`, so
-        # _safe_parse would lose every turn) — recover the good lines, same lossless
-        # behavior as the claude/codex/cowork parsers. (antigravity was added in #268
-        # after the resilience pass and missed this.)
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    rows = _json_lines(path)
+    if rows is None:
         return None
 
-    # conv_id = the brain/<id>/ dir (path = …/<id>/.system_generated/logs/transcript.jsonl)
-    try:
-        conv_id = path.parents[2].name
-    except IndexError:
-        conv_id = path.stem
-
     messages: list[SessionMessage] = []
-    started_at: str | None = None
-    ended_at: str | None = None
     model: str | None = None
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            o = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(o, dict):
-            continue
-        ts = o.get("created_at")
-        if isinstance(ts, str) and ts:
-            started_at = started_at or ts
-            ended_at = ts
+    for o in rows:
         kind = o.get("type")
         content = o.get("content")
         if kind == "USER_INPUT" and isinstance(content, str):
@@ -653,42 +351,16 @@ def parse_antigravity_session(path: Path) -> SessionRecord | None:
             model = _antigravity_model_notice(content) or model
             text = _antigravity_user_text(content)
             if text:
-                messages.append(
-                    SessionMessage(role="user", text=text, timestamp=ts, raw_type=kind)
-                )
+                messages.append(SessionMessage(role="user", text=text, timestamp=o.get("created_at")))
         elif kind == "PLANNER_RESPONSE" and isinstance(content, str) and content.strip():
-            messages.append(
-                SessionMessage(
-                    role="assistant",
-                    text=content.strip(),
-                    timestamp=ts,
-                    # The effort rides inside the model string ("... (High)").
-                    model=model,
-                    raw_type=kind,
-                )
-            )
-
+            # The effort rides inside the model string ("... (High)").
+            messages.append(SessionMessage(role="assistant", text=content.strip(), timestamp=o.get("created_at"), model=model))
     if not messages:
         return None
 
-    return SessionRecord(
-        provider="antigravity",
-        session_id=conv_id,
-        source_path=str(path),
-        native_id=conv_id,
-        started_at=started_at,
-        ended_at=ended_at,
-        cwd=None,
-        project_hint=None,
-        title=None,
-        model=model,
-        cli_name="antigravity",
-        cli_version=None,
-        source_format="antigravity_transcript_jsonl",
-        source_format_version="1",
-        metadata={},
-        messages=messages,
-    )
+    # the brain/<id>/ dir (path = …/<id>/.system_generated/logs/transcript.jsonl)
+    conv_id = path.parents[2].name if len(path.parents) > 2 else path.stem
+    return SessionRecord(provider="antigravity", session_id=conv_id, source_path=str(path), model=model, messages=messages)
 
 
 # Where agy keeps one transcript per conversation. Owned here and read by
@@ -703,125 +375,29 @@ def antigravity_brain_root() -> Path:
 
 
 def parse_cowork_session(meta_path: Path) -> SessionRecord | None:
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(meta, dict):
-        return None
-
+    meta = _as_dict(_json(meta_path))
     session_id = meta.get("sessionId")
     if not isinstance(session_id, str) or not session_id:
         return None
-    session_dir = meta_path.with_suffix("")
-    audit_candidates = [session_dir / "audit.jsonl", session_dir / "audit1.jsonl"]
-    audit_path = next((candidate for candidate in audit_candidates if candidate.exists()), None)
-    if audit_path is None:
+    # A long session goes on in a new audit.jsonl, and what came before it is moved to audit1.jsonl.
+    parts = [p for p in (meta_path.with_suffix("") / n for n in ("audit1.jsonl", "audit.jsonl")) if p.exists()]
+    read = [rows for p in parts if (rows := _json_lines(p)) is not None]
+    if not read or len(read) < len(parts):
         return None
 
     messages: list[SessionMessage] = []
     model = meta.get("model")
-    started_at: str | None = None
-    ended_at: str | None = None
-    try:
-        fh = audit_path.open("r", encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # A valid-JSON-but-wrong-type line (a bare list/str/number) would
-            # crash `.get` (guard_shape_not_just_parse). Skip it, keep the file.
-            if not isinstance(entry, dict):
-                continue
-            ts = entry.get("timestamp")
-            if ts:
-                started_at = started_at or ts
-                ended_at = ts
-            entry_type = entry.get("type")
-            if entry_type == "user":
-                content = _as_dict(entry.get("message")).get("content")
-                text = content if isinstance(content, str) else _message_text(content)
-                messages.append(SessionMessage(role="user", text=text, timestamp=ts, raw_type=entry_type))
-            elif entry_type == "assistant":
-                message = _as_dict(entry.get("message"))
-                model = message.get("model") or model
-                text = _message_text(message.get("content"))
-                tool_calls: list[dict[str, Any]] = []
-                content = message.get("content")
-                if isinstance(content, list):
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") == "tool_use":
-                            tool_calls.append(
-                                {
-                                    "id": block.get("id"),
-                                    "name": block.get("name"),
-                                    "args": block.get("input") if isinstance(block.get("input"), dict) else {},
-                                    "result": [],
-                                }
-                            )
-                usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-                tokens = {
-                    "input": usage.get("input_tokens", 0),
-                    "output": usage.get("output_tokens", 0),
-                    "cached": (usage.get("cache_read_input_tokens", 0) or 0)
-                    + (usage.get("cache_creation_input_tokens", 0) or 0),
-                }
-                messages.append(
-                    SessionMessage(
-                        role="assistant",
-                        text=text,
-                        timestamp=ts,
-                        model=message.get("model"),
-                        tokens=tokens,
-                        tool_calls=tool_calls,
-                        raw_type=entry_type,
-                    )
-                )
-            elif entry_type == "system":
-                text = _message_text(_as_dict(entry.get("message")).get("content"))
-                messages.append(SessionMessage(role="system", text=text, timestamp=ts, raw_type=entry_type))
-
-    mcp_servers = []
-    for item in meta.get("remoteMcpServersConfig") or []:
-        if isinstance(item, dict) and item.get("name"):
-            mcp_servers.append(item["name"])
-
-    return SessionRecord(
-        provider="cowork",
-        session_id=session_id,
-        source_path=str(audit_path),
-        native_id=session_id,
-        started_at=started_at,
-        ended_at=ended_at,
-        cwd=meta.get("cwd"),
-        project_hint=meta.get("cwd"),
-        title=meta.get("title"),
-        model=model,
-        cli_name="claude-desktop-agent-mode",
-        cli_version=None,
-        source_format="cowork_audit_jsonl",
-        source_format_version="1",
-        metadata={
-            "slash_commands": meta.get("slashCommands") if isinstance(meta.get("slashCommands"), list) else [],
-            "mcp_servers": mcp_servers,
-            "host_loop_mode": meta.get("hostLoopMode"),
-            "web_fetch_allowed_urls": meta.get("webFetchAllowedUrls") if isinstance(meta.get("webFetchAllowedUrls"), list) else [],
-            "user_selected_folders": meta.get("userSelectedFolders") if isinstance(meta.get("userSelectedFolders"), list) else [],
-            "initial_message": meta.get("initialMessage"),
-            "process_name": meta.get("processName"),
-            "cli_session_id": meta.get("cliSessionId"),
-        },
-        messages=messages,
-    )
+    seen: set[str] = set()
+    for entry in chain(*read):
+        # Cowork writes a prompt down when it is typed, and again when the model takes it: with the same id.
+        uuid = entry.get("uuid")
+        if entry.get("isReplay") and isinstance(uuid, str) and uuid in seen:
+            continue
+        seen.add(str(uuid))
+        if message := _claude_message(entry):
+            messages.append(message)
+            model = message.model or model
+    return SessionRecord(provider="cowork", session_id=session_id, source_path=str(parts[-1]), model=model, messages=messages)
 
 
 # Provider names appearing as a SPEAKER label — the tell that the founder pasted one
@@ -830,7 +406,7 @@ def parse_cowork_session(meta_path: Path) -> SessionRecord | None:
 # (not "Model's keynote") plus a paste-sized body.
 _PROVIDER_NAME = r"(claude|chat ?gpt|gpt-?\d[\w.]*|gpt|gemini|grok|deepseek|sonnet|opus|llama|mistral|qwen|perplexity)"
 _CROSS_PROVIDER_PASTE_RE = re.compile(
-    rf"(?:^|\n)\s*{_PROVIDER_NAME}\s*:"                                                   # "Gemini:" speaker label
+    rf"(?:^|\n)[^\S\n]*{_PROVIDER_NAME}\s*:"                                              # "Gemini:" speaker label
     rf"|{_PROVIDER_NAME}\s+(?:says?|said|responded|replied|wrote)(?:\s+th(?:is|at))?\s*:"  # "Gemini says this:"
     rf"|\bfeedback\s+(?:for|on|to|from)\s+{_PROVIDER_NAME}\b"                              # "feedback for Gemini"
     rf"|\b(?:what|here'?s\s+what)\s+{_PROVIDER_NAME}\s+(?:said|says|thinks?|responded|wrote)\b"  # "what Gemini said"
@@ -883,7 +459,7 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     text = (message.text or "").strip()
     if not text:
         return False
-    if message.extra.get("is_sidechain"):
+    if message.extra.get("is_sidechain") or message.extra.get("is_synthetic"):
         return False
     # Drop tool-scaffolding prompts that Trinity (or another agent harness)
     # fired through the user's CLI: extractor calls, "You are ..." system
@@ -954,7 +530,7 @@ def _is_user_facing_prompt(message: SessionMessage, *, apply_dispatch_ledger: bo
     # `agy`'s transcript captures every prompt Trinity sends it, so these would
     # otherwise land in the user's lens as if the user typed them (#268).
     if "trinity_agy_e2e" in lowered or lowered.startswith(
-        ("reply with exactly:", "respond with exactly:", "respond with the word")
+        ("reply with exactly:", "respond with exactly:")
     ):
         return False
     # Agent-harness instruction files + environment-context blocks captured as
@@ -1144,8 +720,6 @@ def _is_substantive_assistant(message: SessionMessage) -> bool:
         return False
     if message.extra.get("is_sidechain") or message.extra.get("is_api_error") or message.extra.get("is_synthetic"):
         return False
-    if message.raw_type == "reasoning":      # Codex's summary of its thinking, written before its answer
-        return False
     return bool(message.text and message.text.strip()) and quota_banner_kind(message.text) is None
 
 
@@ -1197,18 +771,17 @@ def iter_prompt_turns(session: SessionRecord) -> Iterator[PromptTurn]:
     """
     messages = session.messages
     user_indices = [i for i, m in enumerate(messages) if _is_user_facing_prompt(m)]
-    for turn_index, (msg_idx, until) in enumerate(zip(user_indices, [*user_indices[1:], len(messages)])):
+
+    def said(places: range) -> str:
+        """The first answer there. Codex also says what it is about to do: that is the answer only when no other came."""
+        answers = [messages[j] for j in places if _is_substantive_assistant(messages[j])]
+        return next((m for m in answers if not m.extra.get("is_commentary")), answers[0]).text if answers else ""
+    for turn_index, (msg_idx, until) in enumerate(zip(user_indices, [*user_indices[1:], len(messages)], strict=False)):
         msg = messages[msg_idx]
-        preceding = ""
-        for j in range(msg_idx - 1, -1, -1):
-            if _is_substantive_assistant(messages[j]):
-                preceding = messages[j].text
-                break
-        following = ""
-        for j in range(msg_idx + 1, until):      # past the next prompt it answers that one
-            if _is_substantive_assistant(messages[j]):
-                following = messages[j].text
-                break
+        since = user_indices[turn_index - 1] if turn_index else -1
+        # Between this prompt and the ones beside it: an answer further back is not what the user replied to.
+        preceding = said(range(msg_idx - 1, since, -1))
+        following = said(range(msg_idx + 1, until))
         model, effort = _attributed_identity(session, messages, msg_idx, until)
         yield PromptTurn(
             transcript_id=session.session_id,
@@ -1265,115 +838,41 @@ def _claude_ai_effort(conv: dict[str, Any]) -> str | None:
     return None
 
 
-def _claude_conversation_dict_to_session(
-    conv: dict[str, Any],
-    *,
-    source_path: str,
-    source_format: str,
-) -> SessionRecord | None:
-    """Shared shape: one claude.ai conversation dict → SessionRecord.
-
-    Used by both ``parse_claude_ai_export`` (bulk export — array of these)
-    and ``parse_captured_claude_conversation`` (v1.6 browser capture — one
-    per file). The wire shape is identical because v1.6 captures the same
-    canonical endpoint Anthropic's export tool uses.
-    """
+def _claude_conversation_dict_to_session(conv: dict[str, Any], path: Path) -> SessionRecord | None:
+    """One claude.ai conversation: an element of the bulk export, or a file the old browser extension saved from
+    ``GET /api/organizations/<org>/chat_conversations/<conv_id>``. The shape is the same."""
     session_id = conv.get("uuid")
     if not isinstance(session_id, str) or not session_id:
         return None
-    conv_model = conv.get("model") if isinstance(conv.get("model"), str) else None
-    conv_effort = _claude_ai_effort(conv)
+    # claude.ai records model + effort ONCE per conversation, not per message (verified 2026-07-31: no chat_message
+    # carries a model key on any of 152 live captures), so the pair is stamped onto each assistant turn.
+    model, effort = conv.get("model"), _claude_ai_effort(conv)
     messages: list[SessionMessage] = []
-    for msg in conv.get("chat_messages", []):
-        if not isinstance(msg, dict):
-            continue
-        sender = msg.get("sender")
-        role = "user" if sender == "human" else "assistant"
-        text = _message_text(msg.get("content")) or (
-            msg.get("text") if isinstance(msg.get("text"), str) else ""
-        )
+    for msg in _rows(conv.get("chat_messages")):
+        asked = msg.get("sender") == "human"
+        typed = msg.get("text")
         messages.append(SessionMessage(
-            role=role,
-            text=text,
+            role="user" if asked else "assistant",
+            text=_message_text(msg.get("content")) or (typed if isinstance(typed, str) else ""),
             timestamp=msg.get("created_at"),
-            # claude.ai records model + effort ONCE per conversation, not per
-            # message (verified 2026-07-31: no chat_message carries a model
-            # key on any of 152 live captures), so the conversation-level pair
-            # is stamped onto each assistant turn.
-            model=conv_model if role == "assistant" else None,
-            effort=conv_effort if role == "assistant" else None,
-            raw_type=sender or "assistant",
+            model=None if asked else model,
+            effort=None if asked else effort,
         ))
-    return SessionRecord(
-        provider="claude_ai",
-        session_id=session_id,
-        source_path=source_path,
-        native_id=session_id,
-        started_at=conv.get("created_at"),
-        ended_at=conv.get("updated_at"),
-        cwd=None,
-        project_hint=None,
-        title=(conv.get("name") or conv.get("summary") or "").strip() or None,
-        model=conv_model,
-        effort=conv_effort,
-        cli_name="claude_ai_webapp",
-        cli_version=None,
-        source_format=source_format,
-        source_format_version="1",
-        metadata={},
-        messages=messages,
-    )
+    return SessionRecord(provider="claude_ai", session_id=session_id, source_path=str(path), model=model, effort=effort, messages=messages)
 
 
 def parse_claude_ai_export(path: Path) -> Iterator[SessionRecord]:
-    """Parse a Claude.ai webapp export (conversations.json).
-
-    Yields one SessionRecord per conversation. Multi-turn structure preserved.
-    """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return
-    if not isinstance(raw, list):
-        return
-
-    source_path = str(path)
-    for conv in raw:
-        if not isinstance(conv, dict):
-            continue
-        rec = _claude_conversation_dict_to_session(
-            conv, source_path=source_path, source_format="claude_ai_export_json"
-        )
-        if rec is not None:
+    """Parse a Claude.ai webapp export (conversations.json): one record per conversation."""
+    for conv in _rows(_json(path)):
+        if rec := _claude_conversation_dict_to_session(conv, path):
             yield rec
 
 
 def parse_captured_claude_conversation(path: Path) -> SessionRecord | None:
-    """Parse a v1.6 browser-captured claude.ai conversation file.
-
-    Wire shape matches one element of the bulk export — the capture host
-    writes the response from
-    ``GET /api/organizations/<org>/chat_conversations/<conv_id>``
-    as-is. Returns None for the ``.stream.json`` adapter outputs
-    (those don't contain a ``chat_messages`` array — they're keyed by
-    ``conv_id`` + ``assistant_text`` from the SSE accumulator).
-    """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    # Skip adapter_stream payloads — they don't have chat_messages, so
-    # iter_prompt_turns has nothing to yield. The canonical fetch
-    # (sibling file at <conv_id>.json) is preferred. Adapter outputs
-    # become relevant only when the canonical never arrives (e.g. the
-    # user never reloaded the conversation page).
-    if "chat_messages" not in raw:
-        return None
-    return _claude_conversation_dict_to_session(
-        raw, source_path=str(path), source_format="claude_browser_capture"
-    )
+    """Parse a claude.ai conversation the old browser extension saved. None for its ``.stream.json`` files: they
+    hold no ``chat_messages``."""
+    raw = _as_dict(_json(path))
+    return _claude_conversation_dict_to_session(raw, path) if "chat_messages" in raw else None
 
 
 # ---------------------------------------------------------------------------
@@ -1407,20 +906,9 @@ def _chatgpt_extract_text(content: Any) -> str:
     return "\n".join(chunks).strip()
 
 
-def _chatgpt_conversation_dict_to_session(
-    conv: dict[str, Any],
-    *,
-    source_path: str,
-    source_format: str,
-) -> SessionRecord | None:
-    """Shared shape: one chatgpt conversation dict → SessionRecord.
-
-    Used by both ``parse_chatgpt_export`` (bulk export — array of these)
-    and ``parse_captured_chatgpt_conversation`` (v1.6 browser capture —
-    one per file). Wire shape is identical because v1.6 captures the
-    same ``GET /backend-api/conversation/<id>`` endpoint OpenAI's bulk
-    export reads from.
-    """
+def _chatgpt_conversation_dict_to_session(conv: dict[str, Any], path: Path) -> SessionRecord | None:
+    """One ChatGPT conversation: an element of the bulk export, or a file the old browser extension saved from
+    ``GET /backend-api/conversation/<id>``. The shape is the same."""
     conv_id = conv.get("conversation_id") or conv.get("id")
     if not isinstance(conv_id, str) or not conv_id:
         return None
@@ -1434,8 +922,8 @@ def _chatgpt_conversation_dict_to_session(
     else:
         ordered_ids = []
         seen: set[str] = set()
-        cursor = current_id
-        while cursor and cursor in mapping and cursor not in seen:
+        cursor: Any = current_id
+        while isinstance(cursor, str) and cursor in mapping and cursor not in seen:
             seen.add(cursor)
             ordered_ids.append(cursor)
             node = mapping[cursor]
@@ -1452,11 +940,10 @@ def _chatgpt_conversation_dict_to_session(
         msg = node.get("message")
         if not isinstance(msg, dict):
             continue
-        author = msg.get("author") if isinstance(msg.get("author"), dict) else {}
-        role = author.get("role")
-        if role not in ("user", "assistant", "system", "tool"):
+        role = _as_dict(msg.get("author")).get("role")
+        if role not in ("user", "assistant"):
             continue
-        metadata = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+        metadata = _as_dict(msg.get("metadata"))
         # Skip context the user never typed. ChatGPT injects custom instructions,
         # memory, and system setup as mapping nodes its OWN UI hides
         # (`is_visually_hidden_from_conversation`) — and crucially many carry
@@ -1487,98 +974,28 @@ def _chatgpt_conversation_dict_to_session(
         msg_effort = raw_effort if isinstance(raw_effort, str) and is_known_effort(raw_effort) else None
         if msg_effort and not effort:
             effort = msg_effort
-        create_time = msg.get("create_time")
-        timestamp = None
-        if isinstance(create_time, (int, float)):
-            timestamp = datetime.fromtimestamp(create_time, tz=timezone.utc).isoformat()
         messages.append(SessionMessage(
             role=role,
             text=text,
-            timestamp=timestamp,
-            model=model_slug if isinstance(model_slug, str) else None,
+            timestamp=msg.get("create_time"),
+            model=model_slug,
             effort=msg_effort,
-            raw_type=role,
         ))
-
-    create_time = conv.get("create_time")
-    update_time = conv.get("update_time")
-    started_at = (
-        datetime.fromtimestamp(create_time, tz=timezone.utc).isoformat()
-        if isinstance(create_time, (int, float))
-        else None
-    )
-    ended_at = (
-        datetime.fromtimestamp(update_time, tz=timezone.utc).isoformat()
-        if isinstance(update_time, (int, float))
-        else None
-    )
-    return SessionRecord(
-        provider="chatgpt",
-        session_id=conv_id,
-        source_path=source_path,
-        native_id=conv_id,
-        started_at=started_at,
-        ended_at=ended_at,
-        cwd=None,
-        project_hint=None,
-        title=(conv.get("title") or "").strip() or None,
-        model=model or conv.get("default_model_slug"),
-        effort=effort,
-        cli_name="chatgpt_webapp",
-        cli_version=None,
-        source_format=source_format,
-        source_format_version="1",
-        metadata={},
-        messages=messages,
-    )
+    return SessionRecord(provider="chatgpt", session_id=conv_id, source_path=str(path), model=model or conv.get("default_model_slug"),
+                         effort=effort, messages=messages)
 
 
 def parse_chatgpt_export(path: Path) -> Iterator[SessionRecord]:
-    """Parse a ChatGPT webapp export (conversations*.json).
-
-    Yields one SessionRecord per conversation. Walks the node tree from
-    current_node back to root via parent links, then reverses for linear order.
-    """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return
-    if not isinstance(raw, list):
-        return
-
-    source_path = str(path)
-    for conv in raw:
-        if not isinstance(conv, dict):
-            continue
-        rec = _chatgpt_conversation_dict_to_session(
-            conv, source_path=source_path, source_format="chatgpt_export_json"
-        )
-        if rec is not None:
+    """Parse a ChatGPT webapp export (conversations*.json): one record per conversation."""
+    for conv in _rows(_json(path)):
+        if rec := _chatgpt_conversation_dict_to_session(conv, path):
             yield rec
 
 
 def parse_captured_chatgpt_conversation(path: Path) -> SessionRecord | None:
-    """Parse a v1.6 browser-captured chatgpt.com conversation file.
-
-    Wire shape matches one element of the bulk export — the capture host
-    writes the response from
-    ``GET /backend-api/conversation/<conv_id>`` as-is. Returns None for
-    the ``.stream.json`` adapter outputs (those don't contain a
-    ``mapping`` graph — they're keyed by ``conv_id`` + ``assistant_text``
-    from the SSE accumulator).
-    """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    # Skip adapter_stream payloads — they don't have mapping graph.
-    if "mapping" not in raw:
-        return None
-    return _chatgpt_conversation_dict_to_session(
-        raw, source_path=str(path), source_format="chatgpt_browser_capture"
-    )
+    """Parse a ChatGPT conversation the old browser extension saved. None for its ``.stream.json`` files: they hold no
+    ``mapping``."""
+    return _chatgpt_conversation_dict_to_session(_as_dict(_json(path)), path)
 
 
 # ---------------------------------------------------------------------------
@@ -1589,20 +1006,19 @@ def parse_captured_chatgpt_conversation(path: Path) -> SessionRecord | None:
 # one becomes a 2-message session (user prompt + assistant response).
 
 
-import re as _re
 
 
-_GEMINI_OUTER_RE = _re.compile(
+_GEMINI_OUTER_RE = re.compile(
     r'<div class="outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp">(.*?)</div></div></div>',
-    _re.DOTALL,
+    re.DOTALL,
 )
-_GEMINI_CONTENT_CELL_RE = _re.compile(
+_GEMINI_CONTENT_CELL_RE = re.compile(
     r'<div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1">(.*?)</div>',
-    _re.DOTALL,
+    re.DOTALL,
 )
-_GEMINI_TAG_RE = _re.compile(r"<[^>]+>")
-_GEMINI_WS_RE = _re.compile(r"\s+")
-_GEMINI_TS_RE = _re.compile(
+_GEMINI_TAG_RE = re.compile(r"<[^>]+>")
+_GEMINI_WS_RE = re.compile(r"\s+")
+_GEMINI_TS_RE = re.compile(
     r"([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4},\s+\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M(?:\s+[A-Z]{2,4})?)"
 )
 _GEMINI_TZ_OFFSETS = {
@@ -1628,8 +1044,7 @@ def _gemini_parse_takeout_timestamp(s: str) -> str | None:
             break
     for fmt in ("%b %d, %Y, %I:%M:%S %p", "%b %d, %Y, %I:%M %p"):
         try:
-            dt = datetime.strptime(s, fmt)
-            dt = dt.replace(tzinfo=timezone.utc) - timedelta(hours=tz_offset)
+            dt = datetime.strptime(s, fmt).replace(tzinfo=timezone.utc) - timedelta(hours=tz_offset)
             return dt.isoformat().replace("+00:00", "Z")
         except ValueError:
             continue
@@ -1654,9 +1069,9 @@ def _gemini_strip_html(s: str) -> str:
 GEMINI_TAKEOUT_SESSION_GAP_SECONDS = 30 * 60  # 30 minutes
 
 
-def _parse_gemini_takeout_cells(raw: str) -> list[dict]:
+def _parse_gemini_takeout_cells(raw: str) -> list[dict[str, Any]]:
     """Extract every outer-cell as a dict: {prompt, response, ts_iso, native_id}."""
-    cells: list[dict] = []
+    cells: list[dict[str, Any]] = []
     for match in _GEMINI_OUTER_RE.finditer(raw):
         cell_html = match.group(1)
         content_cells = _GEMINI_CONTENT_CELL_RE.findall(cell_html)
@@ -1682,7 +1097,7 @@ def _parse_gemini_takeout_cells(raw: str) -> list[dict]:
             response_text = _gemini_strip_html(main[ts_match.end():])
         else:
             # No timestamp — fall back to the <p>-based split (legacy shape).
-            p_matches = list(_re.finditer(r"<p>(.*?)</p>", main, _re.DOTALL))
+            p_matches = list(re.finditer(r"<p>(.*?)</p>", main, re.DOTALL))
             response_text = (
                 _gemini_strip_html(" ".join(m.group(1) for m in p_matches))
                 if p_matches else ""
@@ -1702,7 +1117,7 @@ def _parse_gemini_takeout_cells(raw: str) -> list[dict]:
         if not prompt_text and not response_text:
             continue
 
-        native_id_match = _re.search(r'href="https?://[^"]+/([^/"]+)"', head)
+        native_id_match = re.search(r'href="https?://[^"]+/([^/"]+)"', head)
         native_id = native_id_match.group(1) if native_id_match else (ts_iso or "")
         if not native_id:
             continue
@@ -1722,10 +1137,8 @@ _TAKEOUT_LAST = datetime.max.replace(tzinfo=timezone.utc)   # a cell with no tim
 def _parse_cell_ts(value: str | None) -> datetime | None:
     """A Takeout cell's time as an aware UTC datetime, or None when it has none.
 
-    _gemini_parse_takeout_timestamp writes `...Z`, which 3.10's fromisoformat refuses (requires-python is
-    >=3.10): on 3.10 every cell read as undated and became its own session. And on 3.11+ an aware time sorted
-    against the naive datetime.max an undated cell stood in for raised TypeError, so one undated cell crashed
-    the grouping (both reproduced 2026-10-26). A naive value is read as UTC so every time compares."""
+    An aware time sorted against the naive datetime.max an undated cell stood in for raised TypeError, so one
+    undated cell crashed the grouping (reproduced 2026-10-26). A naive value is read as UTC so every time compares."""
     if not value:
         return None
     try:
@@ -1735,7 +1148,7 @@ def _parse_cell_ts(value: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _group_cells_into_sessions(cells: list[dict]) -> list[list[dict]]:
+def _group_cells_into_sessions(cells: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Group time-adjacent cells into sessions.
 
     Cells in the Takeout HTML are in reverse-chronological order. Sort
@@ -1746,9 +1159,9 @@ def _group_cells_into_sessions(cells: list[dict]) -> list[list[dict]]:
     timed = [(_parse_cell_ts(c["ts_iso"]), c) for c in cells]
     timed.sort(key=lambda pair: pair[0] or _TAKEOUT_LAST)
 
-    groups: list[list[dict]] = []
-    current: list[dict] = []
-    last_ts: object = None
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    last_ts: datetime | None = None
     for ts, cell in timed:
         if not current:
             current = [cell]
@@ -1789,9 +1202,6 @@ def parse_gemini_takeout_html(path: Path) -> Iterator[SessionRecord]:
             continue
         first_native_id = group[0]["native_id"]
         session_id = f"gemini_takeout_{first_native_id}"
-        first_ts = group[0]["ts_iso"]
-        last_ts = group[-1]["ts_iso"]
-        title_source = group[0]["prompt"] or group[0]["response"] or ""
 
         messages: list[SessionMessage] = []
         for cell in group:
@@ -1800,37 +1210,17 @@ def parse_gemini_takeout_html(path: Path) -> Iterator[SessionRecord]:
                     role="user",
                     text=cell["prompt"],
                     timestamp=cell["ts_iso"],
-                    raw_type="user",
                 ))
             if cell["response"]:
                 messages.append(SessionMessage(
                     role="assistant",
                     text=cell["response"],
                     timestamp=cell["ts_iso"],
-                    raw_type="assistant",
                 ))
         if not messages:
             continue
 
-        metadata: dict[str, Any] = {"cell_count": len(group), "reconstruction": "time_proximity"}
-        yield SessionRecord(
-            provider="gemini",
-            session_id=session_id,
-            source_path=source_path,
-            native_id=first_native_id,
-            started_at=first_ts,
-            ended_at=last_ts,
-            cwd=None,
-            project_hint=None,
-            title=(title_source[:80] if title_source else None),
-            model=None,
-            cli_name="gemini_takeout",
-            cli_version=None,
-            source_format="gemini_takeout_html",
-            source_format_version="2",
-            metadata=metadata,
-            messages=messages,
-        )
+        yield SessionRecord(provider="gemini", session_id=session_id, source_path=source_path, messages=messages)
 
 
 # ---------------------------------------------------------------------------
@@ -1898,12 +1288,7 @@ def parse_captured_gemini_conversation_classified(
     no ``assistant_text`` is the NORMAL majority case, not breakage —
     hence PARSE_EMPTY rather than PARSE_UNREADABLE for that branch.
     """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return None, PARSE_UNREADABLE
-    if not isinstance(raw, dict):
-        return None, PARSE_UNREADABLE
+    raw = _as_dict(_json(path))
     if raw.get("provider") != "gemini":
         return None, PARSE_UNREADABLE
     conv_id = raw.get("conv_id")
@@ -1918,9 +1303,8 @@ def parse_captured_gemini_conversation_classified(
         # stays on disk so a future run with an updated extractor can pick
         # it up.
         return None, PARSE_EMPTY
-    captured_at = raw.get("captured_at") if isinstance(raw.get("captured_at"), str) else None
-    message_id = raw.get("message_id") if isinstance(raw.get("message_id"), str) else None
-    user_text = raw.get("user_text") if isinstance(raw.get("user_text"), str) else None
+    captured_at = raw.get("captured_at")
+    user_text = raw.get("user_text")
 
     messages: list[SessionMessage] = []
     # User turn — only present when the adapter could extract it from the
@@ -1931,40 +1315,16 @@ def parse_captured_gemini_conversation_classified(
     # this field; the assistant turn alone is still recorded as context
     # but yields no PromptTurn — that's the documented gemini reply-only
     # limitation.
-    if user_text and user_text.strip():
+    if isinstance(user_text, str) and user_text.strip():
         messages.append(SessionMessage(
             role="user",
             text=user_text.strip(),
             timestamp=captured_at,
-            raw_type="user",
         ))
     messages.append(SessionMessage(
         role="assistant",
         text=assistant_text.strip(),
         timestamp=captured_at,
-        raw_type="assistant",
     ))
 
-    return SessionRecord(
-        provider="gemini",
-        session_id=conv_id,
-        source_path=str(path),
-        native_id=message_id or conv_id,
-        started_at=captured_at,
-        ended_at=captured_at,
-        cwd=None,
-        project_hint=None,
-        # First ~80 chars of the user prompt (or assistant text fallback)
-        # as a stand-in title — the batchexecute RPC doesn't carry one.
-        title=((user_text.strip()[:80] if user_text and user_text.strip() else assistant_text.strip()[:80]) or None),
-        model=None,
-        cli_name="gemini_webapp",
-        cli_version=None,
-        source_format="gemini_browser_capture",
-        source_format_version="1",
-        metadata={
-            "frames_count": raw.get("frames_count") if isinstance(raw.get("frames_count"), int) else None,
-            "events_count": raw.get("events_count") if isinstance(raw.get("events_count"), int) else None,
-        },
-        messages=messages,
-    ), PARSE_OK
+    return SessionRecord(provider="gemini", session_id=conv_id, source_path=str(path), messages=messages), PARSE_OK

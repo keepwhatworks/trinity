@@ -41,8 +41,8 @@ class TestResolveWinner:
         from trinity_local.council_runner import _resolve_winner
 
         result = _resolve_winner(
-            routing_label=SimpleNamespace(winner="Codex"),
-            sequence=["claude", "antigravity", "codex"],
+            SimpleNamespace(winner="Codex"),
+            ["claude", "antigravity", "codex"],
         )
         assert result == "codex"
 
@@ -54,8 +54,8 @@ class TestResolveWinner:
         from trinity_local.council_runner import _resolve_winner
 
         assert _resolve_winner(
-            routing_label=None,
-            sequence=["claude", "antigravity", "codex"],
+            None,
+            ["claude", "antigravity", "codex"],
         ) is None
 
 

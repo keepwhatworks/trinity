@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .utils import counted
+
 # Provider slug -> lab. Three labs is the whole design; a fourth member from
 # an existing lab does not make a fourth vote.
 # One bucket for every provider whose lab is not declared. Three unknown
@@ -71,7 +73,7 @@ class Panel:
     gated: bool = True
     # provider -> lab for a provider whose NAME does not say it: a second Claude called `claude-work`.
     lab_by_provider: dict[str, str] = field(default_factory=dict)
-    asked: bool = False         # readers were started; `ran` is that at least one of them voted
+    asked: int = 0              # how many readers were asked; `ran` is that at least one of them voted
 
     @classmethod
     def not_run(cls) -> "Panel":
@@ -93,8 +95,13 @@ class Panel:
         earns its own identity by being added to LAB_OF, which is a deliberate
         act rather than a naming accident.
         """
-        known = {p: lab for p, lab in self.lab_by_provider.items() if lab in LAB_OF.values()}
-        return {known.get(p) or LAB_OF.get(p, _UNKNOWN_LAB) for p in self.votes}
+        return {self._lab_of(p) for p in self.votes}
+
+    def _lab_of(self, provider: str) -> str:
+        if provider in self.lab_by_provider:        # what the settings say it starts, whatever it is called
+            lab = self.lab_by_provider[provider]
+            return lab if lab in LAB_OF.values() else _UNKNOWN_LAB
+        return LAB_OF.get(provider, _UNKNOWN_LAB)
 
     def known_labs(self) -> int:
         return len(self.labs() - {_UNKNOWN_LAB})
@@ -104,6 +111,17 @@ class Panel:
         one more way to start one of the three, so it is not counted as a third."""
         return (self.ran and not self.partial and self.known_labs() >= MIN_LABS
                 and bool(self.votes) and all(self.votes.values()))
+
+    def one_way(self) -> str:
+        """What votes that are all the same come to. "Agreed" is a word for three labs, with no reader missing; anything
+        less says how many voted."""
+        passed, voted = all(self.votes.values()), len(self.votes)
+        if voted >= self.asked and self.known_labs() >= MIN_LABS:
+            return "panel agreed" if passed else f"all {self.known_labs()} reviewing labs objected"
+        unknown = sum(1 for p in self.votes if self._lab_of(p) == _UNKNOWN_LAB)
+        return (f"{voted} of {counted(max(voted, self.asked), 'reader')} voted and {'passed it' if passed else 'objected'}, "
+                + (f"from {counted(known, 'lab')} and {unknown} whose lab is not known" if (known := self.known_labs()) and unknown else
+                   f"from only {counted(known or 1, 'lab')}"))
 
     def split(self) -> bool:
         return self.ran and bool(self.votes) and not all(self.votes.values()) \
@@ -169,11 +187,8 @@ def _triage(kernel: Kernel, panel: Panel) -> Triage:
         return Triage("READ", "no test ran and " + ("every reader failed" if panel.asked else "no panel ran")
                       + "; nothing vouched for this")
     if relevant_kernel and kernel.green is True:
-        # THREE causes, not two. "No consensus" was read as split-or-not-run,
-        # so a panel that ran and AGREED with fewer than three labs -- which is
-        # every review with exclude_lab set, the recommended way to review your
-        # own change -- printed "(panel not run)" above "2 of 2 reviewers
-        # voted". Found on verify's first real use, 2026-09-27.
+        # Every cause has its own words: a panel that ran and passed the change with fewer than three labs printed
+        # "(panel not run)" above "2 of 2 reviewers voted" (verify's first real use, 2026-09-27).
         if panel.split():
             why = " (panel split)"
         elif not panel.ran:
@@ -182,31 +197,28 @@ def _triage(kernel: Kernel, panel: Panel) -> Triage:
             # 2026-10-26: two readers voted PASS on every item and this line said "all 2
             # reviewing labs objected", because none of the items was blocking.
             why = f" ({_UNGATED})"
-        elif panel.votes and not any(panel.votes.values()):
-            # Unanimous OBJECTION is not agreement to pass. The three-cause fix
-            # of 2026-09-27 read every non-split, ran panel as "agreed", so three
-            # FAIL votes printed "panel agreed, but only 3 labs read it; consensus
-            # needs three". Reported by a peer session the next day.
-            n = panel.known_labs() or 1
-            why = f" (all {n} reviewing lab{'s' if n != 1 else ''} objected)"
+        elif not all(panel.votes.values()):
+            why = f" ({panel.one_way()})"
         elif panel.partial:
-            why = " (panel agreed, on part of the diff)"
+            why = f" ({panel.one_way()}, on part of the diff)"
         elif panel.consensus_pass():
             why = ""            # what is missing is a blocking test's result, which `no_result` names
         else:
-            n = panel.known_labs() or 1
             # Informational, not a missed step: with exclude_lab set, which is the
             # recommended way to review your own change, two labs is the most possible.
-            why = f" (panel agreed; only {n} lab{'s' if n != 1 else ''} read it, so a person still reads)"
+            why = f" ({panel.one_way()}, so a person still reads)"
         return Triage("READ", ("three labs agree, but not every blocking test gave a result" if not why else
                                "test green but no three-lab consensus" + why))
     if kernel.ran and kernel.green is None:
         return Triage("READ", (kernel.why or "no blocking test ran to a result (only non-blocking tests ran, or a "
-                               "blocking command could not run)") + "; nothing vouched for this change")
+                               "blocking command could not run)") + "; nothing vouched for this change"
+                      + (f"; {_said(panel)}" if panel.ran else ""))
     if kernel.ran and not kernel.relevant:
-        return Triage("READ", "a test ran, but no blocking test was seen to depend on this change")
-    return Triage("READ", "no relevant test; "
-                  + ("panel split" if panel.split()
-                     else _UNGATED if not panel.gated
-                     else "every reviewing lab objected" if not any(panel.votes.values())
-                     else "panel agreed, but consensus without a kernel is not a skip"))
+        return Triage("READ", "a test ran, but no blocking test was seen to depend on this change" + (f"; {_said(panel)}" if panel.ran else ""))
+    return Triage("READ", f"no relevant test; {_said(panel)}")
+
+
+def _said(panel: Panel) -> str:
+    """What the readers came to, where no test stands behind it."""
+    return ("panel split" if panel.split() else _UNGATED if not panel.gated
+            else panel.one_way() + (", which does not replace a test" if all(panel.votes.values()) else ""))

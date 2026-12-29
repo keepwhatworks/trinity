@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Privacy · Keep What Works</title>
-<meta name="description" content="What Trinity Local reads, what it stores, and what leaves your machine: nothing but categorical labels, and only if you leave telemetry on.">
+<meta name="description" content="What Trinity Local reads, what it stores, and what leaves your machine: what you ask, check or build a lens from, with the answers and a little of that lens, to the labs you signed in to, and anonymous counts you can switch off.">
 <link rel="canonical" href="https://keepwhatworks.com/privacy.html">
 <link rel="icon" type="image/png" href="favicon.png">
 <link rel="stylesheet" href="style.css">
@@ -41,7 +41,7 @@ them in <code>~/.trinity/</code> on your machine and builds a lens of how you de
 API key. A model reads your text only when you or your agent ask, through the CLI tools you already
 authenticated, under your own accounts: a council sends your question, and to the
 lab that chairs it also the answers and, once you have a lens, its one-paragraph portrait of you and up to six of
-the trade-offs in it; a verify sends your diff, what you say it should do and any context given with it; and <code>trinity-local lens</code> sends a sample of what you typed: 80 prompts
+the trade-offs in it (when that lab gives no verdict that can be read, the next one gets the same); a verify sends your diff, what you say it should do and any context given with it; and <code>trinity-local lens</code> sends a sample of what you typed: 80 prompts
 (<code>--sample-size</code> changes that) and up to 200 replies, each reply with the start of the model
 answer before it. A lens call goes to one of your labs, and to the next one when that lab gives no answer,
 so one lens can be read by more than one. The one thing Trinity itself sends is telemetry, and
@@ -90,7 +90,7 @@ command and costs you no functionality at all.</p>
 
 <h2>What the models see</h2>
 <p>When you run a council, your question goes to the models you chose, and with their answers to the
-one that chairs, through
+one that chairs, or to the next when that one gives no verdict, through
 their official CLIs, under the accounts you hold with them. Their handling of
 it is governed by their terms, not ours. Trinity adds no middleman: there is no
 Trinity server between you and them. Each of those tools also keeps its own record of the exchange on your machine, as it
@@ -99,13 +99,15 @@ does of any session, and deleting <code>~/.trinity/</code> leaves that record.</
 <h2>Your data, your folder</h2>
 <p><code>~/.trinity/</code>, or the folder you set in <code>TRINITY_HOME</code>, holds Markdown and JSON files you
 can read, back up or delete at any time. Deleting it deletes
-every prompt, answer and lens Trinity holds. Outside it Trinity leaves only the program itself and what connects it to your tools:
+every prompt, answer and lens Trinity holds; close your agents first, because a Trinity one of them has open goes on
+reading your transcripts into it. Outside it Trinity leaves only the program itself and what connects it to your tools:
 its entry in each CLI's settings, a <code>.bak</code> copy of a settings file beside the one it changed,
 the <code>/trinity</code> skill in <code>~/.claude/skills/trinity</code>, the marked block that
 <code>trinity-local install-reflex</code> adds to your agents' instruction files if you run it,
 and, in a repository whose guard tests you trusted, a small token inside <code>.git</code>.
 <code>trinity-local uninstall</code> lists the entries, <code>--yes</code> takes them out, and it names the command
-that removes the program. An entry you made for one project goes with <code>--scope project</code>, run in its folder.</p>
+that removes the program. An entry you made for one project goes with <code>--scope project</code>, run in its folder.
+The token it leaves: that is the file <code>.git/trinity-guards-token</code>, yours to delete.</p>
 
 <h2>This website</h2>
 <p>keepwhatworks.com is a static site on GitHub Pages. It sets no cookies,

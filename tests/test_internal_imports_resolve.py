@@ -64,7 +64,7 @@ def _unresolved(paths, root: Path = REPO) -> list[str]:
             where = f"{path.relative_to(root)}:{lineno}"
             try:
                 mod = importlib.import_module(module)
-            except Exception as exc:  # noqa: BLE001 - report, don't crash the scan
+            except Exception as exc:      # report, don't crash the scan
                 bad.append(f"{where} cannot import {module}: {type(exc).__name__}")
                 continue
             for name in names:
@@ -72,7 +72,7 @@ def _unresolved(paths, root: Path = REPO) -> list[str]:
                     continue
                 try:
                     importlib.import_module(f"{module}.{name}")
-                except Exception:  # noqa: BLE001
+                except Exception:
                     bad.append(f"{where} from {module} import {name}: no such name")
     return bad
 

@@ -27,8 +27,8 @@ def _home(patch_trinity_home):
 
 
 def _cfg(name="codex", type="codex", command=("codex", "exec"), model="gpt-6-astra", **k):
-    return ProviderConfig(**{**dict(name=name, type=type, enabled=True, label=name, command=list(command), args=[],
-                                    task_types=set(), model=model), **k})
+    return ProviderConfig(**{**dict(name=name, type=type, enabled=True, command=list(command), args=[],
+                                    model=model), **k})
 
 
 def _res(out="I pick B.", err="", rc=0, echo=None, provider="codex"):
@@ -43,6 +43,11 @@ def _reason(res, cfg=None):
 @pytest.mark.parametrize("res,reason", [
     (_res(), None),
     (_res("You're out of usage credits. Switch to another model."), "quota_banner"),
+    # With exit 0 what it printed is its answer, whatever stands on stderr: a page it read, its own words again, a wait it came
+    # back from. A rule for "it had only begun" threw such answers away and left the lab out for 45 minutes (2026-12-28).
+    (_res("Yes. Use SQLite.", "ERROR: You've hit your usage limit. Try again in 2 hours."), None),
+    (_res('{"votes": {"a": "PASS"}}', "ERROR: You've hit your usage limit. Try again in 2 hours."), None),
+    (_res("I pick B.", "I read limits.md: it says how a usage limit is told."), None),
     # What it printed before it failed is a fragment, or the failure itself.
     (_res("I recommend shipping", "ERROR: You've hit your usage limit", rc=1), "nonzero_exit"),
     (_res("Please log in to continue", rc=1), "nonzero_exit"),
@@ -50,7 +55,7 @@ def _reason(res, cfg=None):
     (_res("   "), "empty_answer"),
     (_res("", "no output produced: headless mode cannot prompt for permission"), "headless_tool_denied"),
     (_res(echo="gpt-5.6-sol"), "model_substitution"),
-    (_res(echo="GPT-6"), None),
+    (_res(echo="GPT-6"), "model_substitution"),        # no program shortens the name it was given
 ])
 def test_what_is_no_answer(res, reason):
     assert _reason(res, _cfg()) == reason
@@ -87,7 +92,7 @@ def test_the_errors_beside_a_partial_result_are_kept():
     text = P.parse_claude_json(json.dumps({**FAILED, "result": "Partial analysis",
                                            "errors": ["You've hit your usage limit"]}))["text"]
     assert text.startswith("Partial analysis") and "usage limit" in text
-    assert classify_dispatch_failure(provider="claude", returncode=1, stderr=text).kind is K.RATE_LIMITED
+    assert classify_dispatch_failure(provider="claude", stderr=text).kind is K.RATE_LIMITED
 
 
 def test_an_example_an_answer_quotes_is_not_the_answer():
@@ -133,7 +138,7 @@ def test_an_answer_about_limits_is_an_answer(text):
     ("I read middleware.py: the rate limit is applied per IP\nERROR: stream disconnected before completion", K.UNKNOWN),
 ])
 def test_only_what_stopped_the_run_is_a_limit(stderr, kind):
-    assert classify_dispatch_failure(provider="codex", returncode=1, stderr=stderr).kind is kind
+    assert classify_dispatch_failure(provider="codex", stderr=stderr).kind is kind
 
 
 NOON = datetime(2026, 12, 26, 12, 0)
@@ -147,7 +152,7 @@ def test_a_lab_is_asked_again_when_its_limit_lifts(said, minutes):
 
 
 def test_new_settings_are_worth_asking_again(patch_trinity_home):
-    provider_quota.mark_exhausted("codex", kind="rate_limited", now=datetime.now() - timedelta(minutes=1))
+    provider_quota.mark_exhausted("codex", kind="rate_limited", now=datetime.now().astimezone() - timedelta(minutes=1))
     assert provider_quota.is_exhausted("codex")
     (Path(patch_trinity_home) / "config.json").write_text("{}")
     assert not provider_quota.is_exhausted("codex")
@@ -218,7 +223,7 @@ def _chairs(answers, **k):
 
 
 def test_a_chair_without_a_verdict_is_followed_by_the_next():
-    unreadable = lambda text: None if "verdict" in text else "none found"   # noqa: E731
+    unreadable = lambda text: None if "verdict" in text else "none found"
     (res, used, error), asked = _chairs({"claude": _res("well,"), "codex": _res("the verdict")}, unreadable=unreadable)
     assert (res.stdout, used, error, asked) == ("the verdict", "codex", None, ["claude", "codex"])
 

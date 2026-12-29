@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 
+import pytest
+
 
 def _run(monkeypatch, tmp_path, verb="status"):
     monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
@@ -63,11 +65,11 @@ class TestItNeverCrashesACommand:
         M._record_verb_use(argparse.Namespace(command="status"))   # must not raise
 
 
-class TestItIsWired:
-    def test_main_records_before_dispatching(self):
-        import inspect
-        from trinity_local import main as M
-        src = inspect.getsource(M.main)
-        assert "_record_verb_use(args)" in src, "main() must record the verb"
-        assert src.index("_record_verb_use(args)") < src.index("rc = args.handler(args)"), (
-            "record BEFORE dispatch — a verb that crashes is still a verb that was used")
+def test_a_command_that_crashes_was_still_used(monkeypatch, tmp_path):
+    from trinity_local import main as M
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+    monkeypatch.setattr("trinity_local.disagreement_ledger.load_disagreements", lambda: 1 / 0)
+    monkeypatch.setattr("sys.argv", ["trinity-local", "trust"])
+    with pytest.raises(ZeroDivisionError):
+        M.main()
+    assert json.loads((tmp_path / "analytics" / "verb_uses.jsonl").read_text())["verb"] == "trust"

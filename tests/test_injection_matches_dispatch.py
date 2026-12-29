@@ -39,11 +39,10 @@ _TYPE = {"claude": "cli", "codex": "codex", "antigravity": "cli"}
 
 def _cfg(name: str) -> ProviderConfig:
     return ProviderConfig(
-        name=name, type=_TYPE[name], enabled=True, label=name,
+        name=name, type=_TYPE[name], enabled=True,
         command={"claude": ["claude", "-p"], "codex": ["codex", "exec"],
                  "antigravity": ["agy", "-p"]}[name],
-        args=[], model=f"test-model-for-{name}", effort="high",
-        task_types={"general"})
+        args=[], model=f"test-model-for-{name}", effort="high")
 
 
 def _built_argv(cfg, monkeypatch) -> list[str]:
@@ -111,9 +110,8 @@ class TestEverySeatIsAccountedFor:
 
     def test_a_non_cli_provider_does_not_claim_injection(self):
         assert injects_model_flag(_cfg("claude").__class__(
-            name="mlx", type="local", enabled=True, label="mlx",
-            command=["mlx_lm.generate"], args=[], model="m", effort=None,
-            task_types={"general"})) is False
+            name="mlx", type="local", enabled=True,
+            command=["mlx_lm.generate"], args=[], model="m", effort=None)) is False
 
     def test_none_is_handled(self):
         assert injects_model_flag(None) is False

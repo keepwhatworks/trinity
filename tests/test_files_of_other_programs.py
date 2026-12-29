@@ -7,10 +7,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import tomllib
 
 from trinity_local import health_checks, setup_check, telemetry
 from trinity_local.commands import install as I
@@ -74,6 +76,63 @@ def test_a_file_that_changed_meanwhile_is_not_overwritten(home):
     assert target.read_text() == '{"a": 2}'
 
 
+def test_of_two_changes_in_the_same_moment_none_is_lost_in_silence(home, monkeypatch):
+    """`config --set` twice at once, on a busy computer: the second wrote between the first one's look at the file and its
+    rename. Both said "set", and one setting was gone (found 2026-12-27 by the situation "two settings changed at once")."""
+    target, replace, second = home / "x.json", os.replace, []
+    target.write_text("start")
+
+    def write(new):
+        try:
+            I._change_user_file(target, b"start", new, backup=False)
+            second.append("written")
+        except I.JustChanged:
+            second.append("told to look again")
+
+    def in_the_gap(a, b):
+        monkeypatch.setattr(os, "replace", replace)
+        other = threading.Thread(target=write, args=("second",))
+        other.start()
+        other.join(0.5)
+        replace(a, b)
+        others.append(other)
+
+    others: list[threading.Thread] = []
+    monkeypatch.setattr(os, "replace", in_the_gap)
+    I._change_user_file(target, b"start", "first", backup=False)
+    others[0].join(20)
+    assert (target.read_text(), second) == ("first", ["told to look again"])
+    assert [f.name for f in home.iterdir() if "lock" in f.name] == []
+
+
+def test_a_file_is_deleted_only_while_no_other_of_ours_writes_it(home, monkeypatch):
+    target, unlink, second = home / "x.json", Path.unlink, []
+    target.write_text("start")
+
+    def in_the_gap(path, missing_ok=False):
+        if path == target:
+            monkeypatch.setattr(Path, "unlink", unlink)
+            other = threading.Thread(target=lambda: second.append(_refused(I._change_user_file, target, b"start", "second")))
+            other.start()
+            other.join(0.5)
+            others.append(other)
+        unlink(path, missing_ok)
+
+    others: list[threading.Thread] = []
+    monkeypatch.setattr(Path, "unlink", in_the_gap)
+    I._delete_user_file(target, b"start", backup=False)
+    others[0].join(20)
+    assert second == [True] and not target.exists()
+
+
+def _refused(change, *args) -> bool:
+    try:
+        change(*args, backup=False)
+    except I.JustChanged:
+        return True
+    return False
+
+
 def test_two_changes_in_one_second_keep_two_backups(home):
     target = home / "x.json"
     target.write_text("one")
@@ -111,14 +170,12 @@ def test_a_reinstall_keeps_what_the_user_gave_our_server_and_changes_nothing_els
     ('[mcp_servers.trinity-local]\nenabled = true\n', False, None),
     ("[mcp_servers.trinity-local\n", None, None)])
 def test_a_codex_registration_is_read_as_toml(home, text, registered, timeout):
-    pytest.importorskip("tomllib")
     (home / ".codex").mkdir()
     (home / ".codex" / "config.toml").write_text(text)
     assert setup_check.is_registered("codex") is registered and setup_check.codex_tool_timeout() == timeout
 
 
 def test_the_advice_for_a_closed_table_gives_a_config_that_parses(home, capsys):
-    tomllib = pytest.importorskip("tomllib")
     target = home / "config.toml"
     target.write_text('mcp_servers = { other = { command = "keep" } }\n')
     assert I._write_codex_toml_mcp_config(target, "/x", ["--mcp"]) is False
@@ -193,15 +250,71 @@ def test_a_folder_that_is_not_only_trinitys_is_never_deleted(home, monkeypatch, 
 
 def test_every_folder_trinity_makes_is_known_to_be_trinitys(home):
     from trinity_local import state_paths
-    made = [getattr(state_paths, n)() for n in dir(state_paths) if n.endswith("_dir") and not n.startswith("_") and n != "conversations_provider_dir"]
-    assert len(made) > 8 and {p.name for p in (home / ".trinity").iterdir()} <= I._OUR_ENTRIES
+    folders = [getattr(state_paths, n)() for n in dir(state_paths) if n.endswith("_dir") and not n.startswith("_") and n != "conversations_provider_dir"]
+    assert len(folders) > 8 and {p.relative_to(home / ".trinity").parts[0] for p in folders} <= set(I._OUR_FILES)
+
+
+CONFIGS = [("claude.json", '{"oauthAccount": {"id": "x"}, "mcpServers": {}, "big": 1.0}'), ("settings.json", "{}"), ("mcp.json", ""),
+           ("mcp.json", '{"mcpServers": {"other": {"command": "x"}}}\n\n'), ("config.toml", 'model = "x"\r\n\r\n[profiles.a]\r\nmodel = "y"\r\n\r\n'),
+           ("config.toml", "# mine\n"), ("config.toml", "")]
+
+
+def _add(target):
+    return I._write_codex_toml_mcp_config(target, SERVER["command"], ["--mcp"]) if target.suffix == ".toml" else I._write_json_mcp_config(target, SERVER)
+
+
+@pytest.mark.parametrize("name, text", [*CONFIGS, ("mcp.json", None), ("config.toml", None)])
+@pytest.mark.parametrize("linked", [False, True])
+def test_uninstall_gives_back_the_file_the_user_had(home, capsys, name, text, linked):
+    """An empty `mcpServers` of the user's went, the layout changed, and a file Trinity made stayed as `{}`. The copies
+    hold the user's settings, so they stay, and one line says where."""
+    target = home / {"claude.json": ".claude.json", "settings.json": ".gemini/settings.json", "mcp.json": ".cursor/mcp.json",
+                     "config.toml": ".codex/config.toml"}[name]
+    target.parent.mkdir(exist_ok=True)
+    if text is not None:
+        real = home / "dotfiles" if linked else target
+        real.write_bytes(text.encode())
+        if linked:
+            target.symlink_to(real)
+    assert _add(target) and _add(target) and b"trinity-local" in target.read_bytes()
+    assert _uninstall() == 0
+    assert (target.read_bytes().decode() if target.exists() else None) == text and target.is_symlink() == (linked and text is not None)
+    copies = [str(p) for p in target.parent.iterdir() if p.name.endswith(".bak")]
+    said = [line for line in capsys.readouterr().out.splitlines() if ".bak" in line]
+    assert len(copies) == (text is not None) == len(said) and all(c in said[0] for c in copies), (copies, said)
+
+
+def test_uninstall_keeps_what_the_user_changed_since(home):
+    """And the empty `mcpServers` that was there before."""
+    target = home / ".claude.json"
+    target.write_text('{"mcpServers": {}}')
+    assert _add(target)
+    held = json.loads(target.read_text())
+    target.write_text(json.dumps({**held, "theme": "dark"}))
+    assert _uninstall() == 0 and json.loads(target.read_text()) == {"mcpServers": {}, "theme": "dark"}
+
+
+@pytest.mark.parametrize("name, text", [CONFIGS[0], ("mcp.json", None), ("config.toml", None)])
+def test_a_setting_the_user_gave_our_entry_is_in_a_copy(home, name, text):
+    target = home / {"claude.json": ".claude.json", "mcp.json": ".cursor/mcp.json", "config.toml": ".codex/config.toml"}[name]
+    target.parent.mkdir(exist_ok=True)
+    if text:
+        target.write_text(text)
+    assert _add(target)
+    if name == "config.toml":
+        target.write_text(target.read_text() + 'env = { KEY = "mine" }\n')
+    else:
+        held = json.loads(target.read_text())
+        held["mcpServers"]["trinity-local"]["env"] = {"KEY": "mine"}
+        target.write_text(json.dumps(held))
+    assert _uninstall() == 0 and any("mine" in p.read_text() for p in target.parent.glob("*.bak"))
 
 
 def test_a_projects_own_file_is_left_unless_asked(home, capsys):
-    Path(".mcp.json").write_text(json.dumps({"mcpServers": {"trinity-local": SERVER}}))
+    Path(".mcp.json").write_text(json.dumps({"mcpServers": {"trinity-local": SERVER, "other": SERVER}}))
     _uninstall()
     assert "trinity-local" in Path(".mcp.json").read_text() and "uninstall --scope project" in capsys.readouterr().out
-    assert _uninstall(scope="project") == 0 and "trinity-local" not in Path(".mcp.json").read_text()
+    assert _uninstall(scope="project") == 0 and list(json.loads(Path(".mcp.json").read_text())["mcpServers"]) == ["other"]
 
 
 def test_markers_in_the_wrong_order_are_not_a_block(home):
@@ -243,7 +356,6 @@ def test_a_lab_turned_off_is_not_ready(home, monkeypatch):
     raw = json.loads(resources.files("trinity_local").joinpath("data/config.example.json").read_text())
     for p in raw["providers"].values():
         p["enabled"] = False
-        p["command"] = []
     (home / ".trinity").mkdir()
     (home / ".trinity" / "config.json").write_text(json.dumps(raw))
     monkeypatch.setattr(health_checks, "_check_provider", lambda p, c: health_checks.CheckResult(name=f"provider:{p}", ok=True))
@@ -333,10 +445,44 @@ def test_config_set_keeps_the_mode_and_takes_out_the_flag_that_would_win(home, c
     path.write_text(json.dumps({"providers": {"codex": {"type": "codex", "command": ["codex", "exec", "-m", "old"],
                                                         "args": ["-c", "model_reasoning_effort=low"]}}}))
     path.chmod(0o600)
-    run = lambda *a: handle_config(SimpleNamespace(assignments=list(a), config=None))  # noqa: E731
+    run = lambda *a: handle_config(SimpleNamespace(assignments=list(a), config=None))
     assert run("providers.codex.model=new", "providers.codex.effort=high") == 0
     codex = load_config().providers["codex"]
     assert (codex.model, codex.effort) == ("new", "high")
     assert {p.stat().st_mode & 0o777 for p in path.parent.glob("config.json*")} == {0o600}
     path.write_text("{oops")
-    assert run("max_turns=3") == 1 and path.read_text() == "{oops" and "config --init" in capsys.readouterr().out
+    assert run("default_primary_provider=codex") == 1 and path.read_text() == "{oops" and "config --init" in capsys.readouterr().out
+
+
+COMMANDS = {
+    "install-mcp": lambda: I.handle_install_mcp(SimpleNamespace(scope="user")),
+    "install-reflex": lambda: I.handle_install_reflex(SimpleNamespace(remove=False)),
+    "uninstall": _uninstall,
+}
+
+
+@pytest.mark.parametrize("verb,theirs", [("install-mcp", True), ("install-reflex", True), ("uninstall", True), ("uninstall", False)])
+def test_what_another_program_saves_in_the_same_moment_stays(home, monkeypatch, verb, theirs):
+    """Claude Code rewrites its settings while it runs. Every file is changed once between our reading and our writing.
+    `theirs`: the file was there before Trinity; one that Trinity made is deleted with it, unless it holds more by now."""
+    for name, held in ((".claude.json", "{}"), (".gemini/settings.json", "{}"), (".cursor/mcp.json", "{}"), (".codex/config.toml", "x = 1\n"),
+                       (".claude/CLAUDE.md", "mine\n"), (".codex/AGENTS.md", "mine\n"), (".gemini/GEMINI.md", "mine\n")):
+        (home / name).parent.mkdir(exist_ok=True)
+        if theirs:
+            (home / name).write_text(held)
+    if verb == "uninstall":
+        assert COMMANDS["install-mcp"]() == COMMANDS["install-reflex"]() == 0
+    real, changed = I._read_user_file, set()
+
+    def read(path):
+        got = real(path)
+        if got[0] is not None and path not in changed and path.suffix != ".bak":
+            changed.add(path)
+            path.write_text(json.dumps(json.loads(got[1]) | {"saved": "meanwhile"}) if path.suffix == ".json" else got[1] + "\n[meanwhile]\nsaved = true\n")
+        return got
+    monkeypatch.setattr(I, "_read_user_file", read)
+    assert COMMANDS[verb]() == 0
+    assert len(changed) == {"install-mcp": 4, "install-reflex": 3, "uninstall": 7}[verb], changed
+    for path in changed:
+        now = path.read_text()
+        assert "meanwhile" in now and ("trinity" in now.lower()) == (verb != "uninstall"), f"{path.name}: {now}"

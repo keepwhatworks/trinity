@@ -6,8 +6,11 @@ failing checks, and the first-run hint `trinity-local council "<question>"` exit
 from __future__ import annotations
 
 import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -67,9 +70,10 @@ def test_update_reruns_the_installer_on_a_uv_install_only(monkeypatch, capsys):
     from trinity_local.commands import update as U
     from trinity_local.facts import INSTALL_COMMAND
     ran = []
-    monkeypatch.setattr(U.subprocess, "run", lambda argv, check=False: ran.append(argv[-1]) or
+    monkeypatch.setattr(U.subprocess, "run", lambda argv, **_: ran.append(argv[-1]) or
                         SimpleNamespace(returncode=0))
     monkeypatch.setattr(U, "_uv_managed", lambda: True)
+    monkeypatch.setattr(U, "uv_places", dict)       # the usual ones
     assert U.handle_update(SimpleNamespace(check=True)) == 0 and not ran
     assert INSTALL_COMMAND in capsys.readouterr().out
     assert U.handle_update(SimpleNamespace(check=False)) == 0 and ran == [U._download_then_run(INSTALL_COMMAND)]
@@ -100,7 +104,7 @@ def test_plan_prints_the_decision_not_just_paths():
                                       flip_condition="If the migration slips past Friday.",
                                       first_check={"look_at": "The migration ticket", "go_on_if": "It is done", "otherwise": "Wait"},
                                       disagreed_claims=[{"claim": "The cache is safe to ship now."}]),
-        metadata={"member_failures": [{"provider": "codex", "reason": "quota_exhausted"}]})
+        member_results=[], metadata={"member_failures": [{"provider": "codex", "reason": "quota_exhausted"}]})
     text = format_verdict(outcome)
     for want in ("Ship after the migration.", "If the migration slips", "Look at: The migration ticket", "Otherwise: Wait", "safe to ship now",
                  "codex (quota_exhausted)"):
@@ -112,10 +116,35 @@ def test_the_positional_question_reaches_the_council(monkeypatch, patch_trinity_
     seen = {}
     monkeypatch.setattr(C, "run_council", lambda **k: seen.update(k) or SimpleNamespace(
         review_path=None, outcome_path=patch_trinity_home / "o.json",
-        outcome=SimpleNamespace(council_run_id="council_x")))
+        outcome=SimpleNamespace(council_run_id="council_x", member_results=[], metadata={})))
     monkeypatch.setattr(C, "load_config", lambda config: None)
     C.handle_council_launch(SimpleNamespace(
         task=None, task_positional="Ship now or after the migration?", goal="g", instructions="i",
         context_file=None, project_hint="", members=["claude", "codex"], primary_provider=None,
         cwd=".", config=None, open_browser=False))
     assert seen["bundle"].task_text == "Ship now or after the migration?"
+
+
+@pytest.mark.parametrize("moved", ["", "UV_TOOL_DIR", "XDG_DATA_HOME"])
+@pytest.mark.parametrize("then", ["", "UV_TOOL_DIR", "XDG_DATA_HOME"], ids=lambda t: f"then {t or 'nothing'}")
+def test_the_uninstall_command_finds_the_program_from_any_terminal(tmp_path, monkeypatch, moved, then):
+    """The command printed is run by a stand-in for uv, which looks where uv looks. `then` is what the terminal has set."""
+    from trinity_local.commands import install as I
+    home, places = tmp_path / "home", {"UV_TOOL_DIR": tmp_path / "my tools", "XDG_DATA_HOME": tmp_path / "data"}
+    usual = home / ".local" / "share" / "uv" / "tools"
+    tools = {"": usual, "UV_TOOL_DIR": places["UV_TOOL_DIR"], "XDG_DATA_HOME": places["XDG_DATA_HOME"] / "uv" / "tools"}[moved]
+    (tools / "trinity-local").mkdir(parents=True)
+    (tools / "trinity-local" / "uv-receipt.toml").write_text("")
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text('#!/bin/sh\ntest -d "${UV_TOOL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/uv/tools}/$3"\n')
+    uv.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    for name in places:
+        monkeypatch.delenv(name, raising=False)
+    if then:
+        monkeypatch.setenv(then, str(places[then]))
+    monkeypatch.setattr("sys.prefix", str(tools / "trinity-local"))
+    said = I._program_uninstall_command()
+    assert "uv tool uninstall" in said
+    assert subprocess.run(said, shell=True, env={"PATH": f"{uv.parent}:/usr/bin:/bin", "HOME": str(home)}).returncode == 0, said

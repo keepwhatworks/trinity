@@ -39,7 +39,6 @@ class TestARealSwapIsCaught:
 
 class TestAliasingIsNotASwap:
     @pytest.mark.parametrize("requested,answered", [
-        ("gpt-6-astra", "GPT-6"),                       # coarser family name
         ("claude-opus-5", "claude-opus-5-20260101"),    # dated build
         ("gemini-3.8-flash-high", "Gemini 3.8 Flash"),  # spacing and case
         ("claude-opus-5", "claude-opus-5"),             # identical

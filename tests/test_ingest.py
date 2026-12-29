@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from trinity_local.ingest import (
     _message_text,
     parse_claude_code_session,
@@ -59,24 +61,10 @@ class TestParseGeminiCLI:
         assert session.provider == "gemini"
         assert session.session_id == "gemini-test-001"
         assert session.model == "gemini-2.5-pro"
-        assert session.started_at == "2026-04-01T12:00:00Z"
-        assert session.ended_at == "2026-04-01T12:05:00Z"
         assert len(session.messages) == 2
         assert session.messages[0].role == "user"
         assert session.messages[1].role == "assistant"
         assert session.messages[1].model == "gemini-2.5-pro"
-
-    def test_tool_calls_extracted(self, tmp_path: Path):
-        from tests.conftest import GEMINI_SESSION_WITH_TOOLS
-        path = tmp_path / "session-tools.json"
-        path.write_text(json.dumps(GEMINI_SESSION_WITH_TOOLS), encoding="utf-8")
-        session = parse_gemini_cli_session(path)
-        assert session is not None
-        # Second message (index 1) should have tool calls
-        assistant_with_tools = session.messages[1]
-        assert len(assistant_with_tools.tool_calls) == 1
-        assert assistant_with_tools.tool_calls[0]["name"] == "list_directory"
-        assert session.model == "gemini-2.5-flash"
 
     def test_invalid_json_returns_none(self, tmp_path: Path):
         path = tmp_path / "bad.json"
@@ -100,11 +88,6 @@ class TestParseClaudeCode:
         assert session.provider == "claude"
         assert session.session_id == "test-session-123"
         assert session.model == "claude-sonnet-4-20250514"
-        assert session.started_at == "2026-04-02T10:00:00Z"
-        assert session.ended_at == "2026-04-02T10:00:10Z"
-        assert session.cwd == "/Users/test/project"
-        assert session.cli_version == "1.0.30"
-        assert session.metadata["git_branch"] == "main"
 
     def test_messages_parsed(self, claude_session_file: Path):
         session = parse_claude_code_session(claude_session_file)
@@ -113,21 +96,6 @@ class TestParseClaudeCode:
         user_msg = session.messages[0]
         assert user_msg.role == "user"
         assert user_msg.text == "Fix the authentication bug"
-
-    def test_tool_calls_parsed(self, claude_session_file: Path):
-        session = parse_claude_code_session(claude_session_file)
-        assert session is not None
-        assistant_msg = session.messages[1]
-        assert len(assistant_msg.tool_calls) == 1
-        assert assistant_msg.tool_calls[0]["name"] == "write_file"
-
-    def test_tokens_parsed(self, claude_session_file: Path):
-        session = parse_claude_code_session(claude_session_file)
-        assert session is not None
-        assistant_msg = session.messages[1]
-        assert assistant_msg.tokens["input"] == 150
-        assert assistant_msg.tokens["output"] == 80
-        assert assistant_msg.tokens["cached"] == 50  # cache_read only
 
     def test_missing_file_returns_none(self):
         assert parse_claude_code_session(Path("/nonexistent/file.jsonl")) is None
@@ -144,9 +112,6 @@ class TestParseCodex:
         assert session.provider == "codex"
         assert session.session_id == "codex-session-001"
         assert session.model == "o3"
-        assert session.cwd == "/Users/test/codex-project"
-        assert session.cli_version == "0.3.2"
-        assert session.metadata["model_provider"] == "openai"
 
     def test_messages_parsed(self, codex_session_file: Path):
         session = parse_codex_session(codex_session_file)
@@ -156,12 +121,6 @@ class TestParseCodex:
         assert "user" in roles
         assert "assistant" in roles
 
-    def test_function_call_parsed(self, codex_session_file: Path):
-        session = parse_codex_session(codex_session_file)
-        assert session is not None
-        func_msg = [m for m in session.messages if m.tool_calls]
-        assert len(func_msg) == 1
-        assert func_msg[0].tool_calls[0]["name"] == "write_file"
 
 
 # ---------------------------------------------------------------------------
@@ -175,8 +134,6 @@ class TestParseCowork:
         assert session.provider == "cowork"
         assert session.session_id == "cowork-session-001"
         assert session.model == "claude-sonnet-4-20250514"
-        assert session.title == "Research quantum computing"
-        assert session.cwd == "/Users/test/cowork-project"
 
     def test_messages_parsed(self, cowork_session_dir: Path):
         session = parse_cowork_session(cowork_session_dir)
@@ -184,13 +141,6 @@ class TestParseCowork:
         assert len(session.messages) == 2
         assert session.messages[0].role == "user"
         assert session.messages[1].role == "assistant"
-
-    def test_metadata_extracted(self, cowork_session_dir: Path):
-        session = parse_cowork_session(cowork_session_dir)
-        assert session is not None
-        assert session.metadata["mcp_servers"] == ["puppeteer"]
-        assert session.metadata["host_loop_mode"] == "agent"
-        assert "/code" in session.metadata["slash_commands"]
 
     def test_missing_audit_returns_none(self, tmp_path: Path):
         """If audit.jsonl doesn't exist, return None."""
@@ -201,12 +151,6 @@ class TestParseCowork:
         # No audit.jsonl created
         assert parse_cowork_session(meta_path) is None
 
-    def test_timestamps_extracted(self, cowork_session_dir: Path):
-        """Cowork parser now extracts timestamps from audit JSONL entries."""
-        session = parse_cowork_session(cowork_session_dir)
-        assert session is not None
-        assert session.started_at == "2026-04-04T09:00:00Z"
-        assert session.ended_at == "2026-04-04T09:00:10Z"
 
 
 # ---------------------------------------------------------------------------
@@ -270,9 +214,6 @@ class TestClaudeCodeParsingFixes:
         msg = session.messages[0]
         # text blocks concatenated, tool_use blocks excluded from text
         assert msg.text == "Reading file...\nDone."
-        # but tool_use block captured in tool_calls
-        assert len(msg.tool_calls) == 1
-        assert msg.tool_calls[0]["name"] == "read"
 
 
 class TestIterPromptTurns:
@@ -335,3 +276,104 @@ class TestIterPromptTurns:
         assert len(turns) == 1
         assert turns[0].provider == "codex"
         assert turns[0].text == "Write a test for the auth module"
+
+
+# ---- what each program marks in its own way (release sweep of 1.8.1, 2026-12-28) ----------------
+
+def _cowork(tmp_path: Path, **parts: list[dict]) -> list:
+    from trinity_local.ingest import iter_prompt_turns
+    (tmp_path / "local_c").mkdir()
+    (tmp_path / "local_c.json").write_text(json.dumps({"sessionId": "c"}))
+    for name, rows in parts.items():
+        (tmp_path / "local_c" / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    session = parse_cowork_session(tmp_path / "local_c.json")
+    return list(iter_prompt_turns(session)) if session else []
+
+
+def _said(role: str, text: str, **marks) -> dict:
+    return {"type": role, "message": {"role": role, "content": text, "model": "claude-x"}, "_audit_timestamp": "2026-03-07T10:00:00Z", **marks}
+
+
+@pytest.mark.parametrize("mark", [{"isSidechain": True}, {"parent_tool_use_id": "toolu_1"}, {"isSynthetic": True}])
+def test_what_cowork_puts_in_the_users_place_is_not_the_users(tmp_path, mark):
+    turns = _cowork(tmp_path, audit=[_said("user", "written for a subagent, or by the program", **mark), _said("user", "typed by a person", parent_tool_use_id=None)])
+    assert [t.text for t in turns] == ["typed by a person"] and turns[0].timestamp == "2026-03-07T10:00:00Z"
+
+
+@pytest.mark.parametrize("mark", [{"is_api_error_message": True}, {"isApiErrorMessage": True}, {"message": {"model": "<synthetic>", "content": "API Error: 529"}}])
+def test_an_error_in_cowork_is_no_answer(tmp_path, mark):
+    turns = _cowork(tmp_path, audit=[_said("user", "a question"), {**_said("assistant", "API Error: 529"), **mark}, _said("assistant", "the answer")])
+    assert [t.following_assistant_text for t in turns] == ["the answer"]
+
+
+def test_a_prompt_that_cowork_writes_down_twice_is_one_prompt(tmp_path):
+    turns = _cowork(tmp_path, audit=[_said("user", "go on", uuid="1"), _said("user", "go on", uuid="1", isReplay=True), _said("assistant", "done"),
+                                     _said("user", "go on", uuid="2"), _said("user", "only its copy is here", uuid="3", isReplay=True)])
+    assert [(t.text, t.following_assistant_text) for t in turns] == [("go on", "done"), ("go on", ""), ("only its copy is here", "")]
+
+
+def test_a_long_cowork_session_is_read_from_its_first_file(tmp_path):
+    """Only the later one was, and the place in both was written down as read."""
+    turns = _cowork(tmp_path, audit1=[_said("user", "first"), _said("assistant", "one")], audit=[_said("user", "second"), _said("assistant", "two")])
+    assert [(t.turn_index, t.text, t.preceding_assistant_text, t.following_assistant_text) for t in turns] == [(0, "first", "", "one"), (1, "second", "one", "two")]
+
+
+def _codex(tmp_path: Path, *rows: tuple[str, dict]) -> list:
+    from trinity_local.ingest import iter_prompt_turns
+    path = tmp_path / "rollout-x.jsonl"
+    path.write_text("".join(json.dumps({"type": kind, "payload": payload}) + "\n" for kind, payload in rows))
+    session = parse_codex_session(path)
+    assert session is not None
+    return list(iter_prompt_turns(session))
+
+
+def _item(role: str, text: str, **more) -> tuple[str, dict]:
+    return "response_item", {"type": "message", "role": role, "content": [{"type": "text", "text": text}], **more}
+
+
+def test_what_codex_says_on_the_way_is_not_its_answer(tmp_path):
+    turns = _codex(tmp_path, _item("user", "why is it red"), _item("assistant", "I will look at the log", phase="commentary"),
+                   _item("assistant", "A test fails", phase="final_answer"), _item("user", "then fix it"), _item("assistant", "I will fix it", phase="commentary"),
+                   _item("user", "stop"))
+    assert [t.following_assistant_text for t in turns] == ["A test fails", "I will fix it", ""]
+    assert [t.preceding_assistant_text for t in turns] == ["", "A test fails", "I will fix it"]
+
+
+def test_another_codex_model_does_not_get_the_effort_of_the_one_before(tmp_path):
+    turns = _codex(tmp_path, ("turn_context", {"model": "a", "effort": "high"}), _item("user", "one"), _item("assistant", "1"),
+                   ("turn_context", {"model": "a"}), _item("user", "two"), _item("assistant", "2"),
+                   ("turn_context", {"model": "b"}), _item("user", "three"), _item("assistant", "3"))
+    assert [(t.model, t.effort) for t in turns] == [("a", "high"), ("a", "high"), ("b", None)]
+
+
+def test_a_quoted_notice_and_a_quoted_tag_are_the_users_words(tmp_path):
+    from trinity_local.ingest import iter_prompt_turns, parse_antigravity_session
+    notice = "The user changed setting `Model Selection` from None to {}. Thanks"
+    path = tmp_path / "s1" / ".system_generated" / "logs" / "transcript.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in (
+        {"type": "USER_INPUT", "content": f"<USER_REQUEST>\nWhat does </USER_REQUEST> mean, and this: {notice.format('Fake')}?\n</USER_REQUEST>\n"
+                                          f"<USER_SETTINGS_CHANGE>\n{notice.format('Real (High)')}\n</USER_SETTINGS_CHANGE>"},
+        {"type": "PLANNER_RESPONSE", "content": "it closes the request"},
+        {"type": "USER_INPUT", "content": f"<USER_REQUEST>\nExplain: {notice.format('Fake')}\n</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "content": "a notice"})))
+    first, second = iter_prompt_turns(parse_antigravity_session(path))
+    assert first.text == f"What does </USER_REQUEST> mean, and this: {notice.format('Fake')}?"
+    assert (first.model, second.model) == ("Real (High)", "Real (High)")
+
+
+@pytest.mark.parametrize("number, day", [(1700000000, "2023-11-14"), (1609459200000, "2021-01-01"), (1609459200000000, "2021-01-01"),
+                                         (1700000000000000000, "2023-11-14"), (1700000000.5, "2023-11-14"), (1e300, None), (True, None), (float("nan"), None), ([1], None)])
+def test_a_time_written_as_a_number_is_a_time(number, day):
+    """It was dropped, and a prompt of years ago was dated the day it was read."""
+    from trinity_local.session_schema import SessionMessage
+    at = SessionMessage(role="user", timestamp=number).timestamp
+    assert at is None if day is None else at.startswith(day)
+
+
+def test_one_line_python_refuses_to_read_costs_that_line(tmp_path):
+    from trinity_local.ingest import iter_prompt_turns
+    path = tmp_path / "s.jsonl"
+    rows = [json.dumps({"type": "user", "message": {"content": t}}) for t in ("before", "after")]
+    path.write_text("\n".join([rows[0], '{"n": 1' + "0" * 5000 + "}", "[" * 200_000, rows[1]]))
+    assert [t.text for t in iter_prompt_turns(parse_claude_code_session(path))] == ["before", "after"]

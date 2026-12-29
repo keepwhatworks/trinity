@@ -93,7 +93,8 @@ def _adapter(installed=True, count=3):
 
 
 def _config(model="gemini-3.8-flash-high", enabled=True):
-    return SimpleNamespace(providers={"antigravity": SimpleNamespace(model=model, enabled=enabled)})
+    from trinity_local.config import AppConfig, ProviderConfig
+    return AppConfig(providers={"antigravity": ProviderConfig(name="antigravity", type="cli", enabled=enabled, command=["agy"], args=[], model=model)})
 
 
 class TestCheckMember:
@@ -131,7 +132,7 @@ class TestCheckMember:
         monkeypatch.setenv("CODEX_HOME", str(codex))
         monkeypatch.setattr(sc, "codex_features_listing", lambda: None)
         ensure_new_user_config(listed=[])
-        ask = lambda: sc.check_member("codex", "codex", "Codex CLI", adapter=_adapter(), config=load_config())  # noqa: E731
+        ask = lambda: sc.check_member("codex", "codex", "Codex CLI", adapter=_adapter(), config=load_config())
         now = ask().member_model
         for held in ("[]", "{}", '{"models": [1]}', "no json"):
             (codex / "models_cache.json").write_text(held)
@@ -159,7 +160,7 @@ class TestRunCheck:
         assert report["writes_nothing"] is True
         assert report["config_source"].startswith("bundled defaults")   # isolated home has no config.json
         assert len(report["members"]) == 3
-        assert any("council" in a for a in report["next"]["asks"]) and any("Verify" in a for a in report["next"]["asks"])
+        assert report["ready"] == [] == report["next"]["asks"], "both ask a lab, and none is ready"
 
     def test_council_ready_needs_two(self, home, monkeypatch):
         monkeypatch.setattr(sc, "agy_listed_models", lambda: [])
@@ -186,7 +187,8 @@ class TestRunCheck:
         assert [p for p in Path(os.environ["TRINITY_HOME"]).rglob("*") if p.is_file()] == []
 
 
-def test_with_every_member_off_status_names_one_that_is_installed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("installed,signed_in", [(["codex"], []), (["claude", "codex"], ["codex"]), (["claude", "codex", "agy"], ["codex"]), ([], ["codex"])])
+def test_with_every_member_off_status_names_one_that_can_answer(tmp_path, monkeypatch, installed, signed_in):
     """It named the first by the alphabet: enabling an absent CLI cleared the line and left `plan` with no member."""
     from trinity_local import health_checks, runtime_env
     monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
@@ -194,7 +196,8 @@ def test_with_every_member_off_status_names_one_that_is_installed(tmp_path, monk
     for p in cfg["providers"].values():
         p["enabled"] = False
     (tmp_path / "config.json").write_text(json.dumps(cfg))
-    monkeypatch.setattr(runtime_env, "which_on_runtime_path", lambda name: "/bin/codex" if name == "codex" else None)
+    monkeypatch.setattr(runtime_env, "which_on_runtime_path", lambda name: f"/bin/{name}" if name in installed else None)
+    monkeypatch.setattr(health_checks, "_signed_in", lambda name: name in signed_in)
     assert health_checks._check_config().fix == "trinity-local config --set providers.codex.enabled=true"
 
 
@@ -284,7 +287,7 @@ class TestAGeminiThatIsGone:
         raw = json.loads((tmp_path / "config.json").read_text())
         raw["providers"]["antigravity"]["model"] = "gemini-3.8-flash-high"
         (tmp_path / "config.json").write_text(json.dumps(raw))
-        ask = lambda: sc.check_member("antigravity", "agy", "agy", adapter=_adapter(), config=load_config(), listed=self.LISTED)  # noqa: E731
+        ask = lambda: sc.check_member("antigravity", "agy", "agy", adapter=_adapter(), config=load_config(), listed=self.LISTED)
         c = ask()
         assert not c.can_answer and any("no longer serves gemini-3.8-flash-high" in n for n in c.notes)
         (fix,) = [f for f in c.fixes if "--set" in f]
@@ -347,7 +350,38 @@ class TestUpdateOnUvInstall:
         (tmp_path / "uv-receipt.toml").write_text("[tool]\n")
         monkeypatch.setattr(sys, "prefix", str(tmp_path))
         assert upd.handle_update(SimpleNamespace(deps=False, check=True, json=False, skill_dir=None)) == 0
-        assert INSTALL_COMMAND in capsys.readouterr().out
+        assert INSTALL_COMMAND.rpartition(" | ")[0] in capsys.readouterr().out
+
+    @pytest.mark.parametrize("tools, bin_, shell, told", [
+        (".local/share/uv/tools", ".local/bin", {}, {}),
+        ("my tools", ".local/bin", {}, {"UV_TOOL_DIR": "my tools"}),
+        ("my tools", ".local/bin", {"UV_TOOL_DIR": "my tools"}, {"UV_TOOL_DIR": "my tools"}),       # the next terminal may not say so
+        (".local/share/uv/tools", ".local/bin", {"UV_TOOL_DIR": "other"}, {"UV_TOOL_DIR": ".local/share/uv/tools"}),
+        (".local/share/uv/tools", ".local/bin", {"XDG_DATA_HOME": "data"}, {"UV_TOOL_DIR": ".local/share/uv/tools", "UV_TOOL_BIN_DIR": ".local/bin"}),
+        (".local/share/uv/tools", "my bin", {}, {"UV_TOOL_BIN_DIR": "my bin"})])
+    def test_the_printed_update_changes_this_program_and_adds_none(self, tmp_path, monkeypatch, capsys, tools, bin_, shell, told):
+        """It left out the places the update itself uses, or took them from a terminal set up for others: a second Trinity
+        was installed beside the one that asked."""
+        import shlex
+        import subprocess
+
+        from trinity_local.commands import update as upd
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        for name in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "XDG_DATA_HOME", "XDG_BIN_HOME"):
+            monkeypatch.delenv(name, raising=False)
+        for name, place in shell.items():
+            monkeypatch.setenv(name, str(tmp_path / place))
+        env = tmp_path / tools / "trinity-local"
+        env.mkdir(parents=True)
+        (env / "uv-receipt.toml").write_text(f"[tool]\nentrypoints = [{{ name = 'trinity-local', install-path = '{tmp_path / bin_ / 'trinity-local'}' }}]\n")
+        monkeypatch.setattr(sys, "prefix", str(env))
+        want = {name: str(tmp_path / place) for name, place in told.items()}
+        assert upd.handle_update(SimpleNamespace(check=True)) == 0
+        printed = shlex.split(capsys.readouterr().out.split("re-running: ")[1].rpartition(" | ")[2])
+        assert printed == [*(f"{k}={v}" for k, v in want.items()), "sh"]
+        ran = []
+        monkeypatch.setattr(subprocess, "run", lambda a, **k: ran.append(k["env"]) or SimpleNamespace(returncode=0))
+        assert upd.handle_update(SimpleNamespace(check=False)) == 0 and want.items() <= ran[0].items()
 
     def test_update_reruns_the_installer(self, tmp_path, monkeypatch):
         import subprocess
@@ -385,7 +419,8 @@ def test_the_unreadable_config_fix_survives_a_home_a_shell_would_act_on(tmp_path
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: home)
     (home / ".claude.json").write_text("{not json")
-    cmd = sc.unreadable_config_fix("claude").split("   #")[0].replace("python3", shlex.quote(sys.executable), 1)
+    cmd = sc.unreadable_config_fix("claude").split("   #")[0]
+    assert shlex.split(cmd)[0] == sys.executable, "the one-line installer brings a Python, and there may be no other here"
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     r = subprocess.run(["sh", "-c", cmd], cwd=cwd, capture_output=True, text=True)
@@ -429,3 +464,213 @@ def test_a_lab_is_only_offered_when_enabling_it_gets_an_answer(tmp_path, monkeyp
     from trinity_local.config import load_config
     m = sc.check_member("codex", "codex", "Codex", adapter=_adapter(), config=load_config(), listed=[])
     assert not m.ready and any("names no codex member" in n for n in m.notes)
+
+
+# ── the sweep of 1.8.1 (2026-12-28) ─────────────────────────────────────────
+
+@pytest.fixture
+def three(home, monkeypatch, tmp_path):
+    """Claude Code, Codex and agy, installed, signed in and with Trinity registered in each."""
+    from trinity_local import adapters, config
+    bin_ = home / ".local" / "bin"
+    bin_.mkdir(parents=True)
+    for cli in ("claude", "codex", "agy"):
+        (bin_ / cli).write_text("#!/bin/sh\necho 9.9.9\n")
+        (bin_ / cli).chmod(0o755)
+    entry = {"command": sys.executable, "args": ["--mcp"]}
+    for d in (".codex", ".gemini/antigravity-cli"):
+        (home / d).mkdir(parents=True, exist_ok=True)
+    (home / ".codex" / "auth.json").write_text('{"tokens": {"access_token": "t"}}')
+    (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("t")
+    (home / ".claude.json").write_text(json.dumps({"oauthAccount": {"x": 1}, "mcpServers": {"trinity-local": entry}}))
+    (home / ".gemini" / "settings.json").write_text(json.dumps({"mcpServers": {"trinity-local": entry}}))
+    (home / ".codex" / "config.toml").write_text(f"[mcp_servers.trinity-local]\ncommand = '{sys.executable}'\nargs = ['--mcp']\ntool_timeout_sec = 1800\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(config, "project_root", lambda: tmp_path / "nowhere")
+    monkeypatch.setattr(sc, "agy_listed_models", lambda *a, **k: [])
+    monkeypatch.setattr(sc, "codex_features_listing", lambda: None)
+    adapters._ASKED.clear()
+    return home
+
+
+def _set(**providers):
+    from trinity_local.config import trinity_home
+    raw = json.loads((Path(sc.__file__).parent / "data" / "config.example.json").read_text())
+    for name, more in providers.items():
+        raw["providers"][name].update(more)
+    trinity_home().mkdir(parents=True, exist_ok=True)
+    (trinity_home() / "config.json").write_text(json.dumps(raw))
+
+
+def _of(report, provider):
+    return next(m for m in report["members"] if m["provider"] == provider)
+
+
+def test_three_ready_labs_are_ready(three):
+    report = sc.run_check()
+    assert report["ready"] == ["claude", "codex", "antigravity"] and report["next"]["asks"] and not [f for m in report["members"] for f in m["fixes"]]
+
+
+def test_the_lab_that_is_checked_is_the_one_a_council_starts(three):
+    """The usual `codex` was asked for its version, and the council started another one that was not there."""
+    from trinity_local import health_checks
+    _set(codex={"command": ["/missing/custom-codex", "exec"]})
+    report = sc.run_check()
+    codex = _of(report, "codex")
+    assert report["can_answer"] == ["claude", "antigravity"] and "/missing/custom-codex" in " ".join(codex["notes"])
+    row = health_checks._check_provider("codex", "/missing/custom-codex")
+    assert "npm install" not in row.fix + " ".join(codex["fixes"]) and "providers.codex.command" in row.detail and not row.fix, "no command corrects it"
+    other = three / "my codex"
+    other.write_text("#!/bin/sh\nexit 2\n")
+    other.chmod(0o755)
+    for command in ([str(other), "exec"], ["env", "-C", "/", "codex", "exec"]):
+        _set(codex={"command": command})
+        assert "codex" in sc.run_check()["can_answer"], "one of the user's own is as good, also when it knows no --version"
+        assert health_checks._check_provider("codex", command[0]).ok
+
+
+def test_a_sign_in_is_found_also_when_the_program_is_not(three):
+    from trinity_local import adapters
+    (three / ".local" / "bin" / "codex").write_text("#!/bin/sh\nexit 3\n")
+    adapters._ASKED.clear()
+    codex = _of(sc.run_check(), "codex")
+    assert codex["signed_in"] and codex["broken"] and "codex" not in sc.run_check()["can_answer"]
+    (three / ".codex" / "auth.json").unlink()
+    assert not _of(sc.run_check(), "codex")["signed_in"]
+
+
+def test_a_lab_without_a_command_is_not_offered_to_be_switched_on(three):
+    """`config --set` refuses it, and the same advice came again."""
+    from trinity_local import health_checks
+    _set(claude={"enabled": False, "command": []}, codex={"enabled": False})
+    claude, codex = _of(sc.run_check(), "claude"), _of(sc.run_check(), "codex")
+    assert not [f for f in claude["fixes"] if "enabled=true" in f] and "names no program" in " ".join(claude["notes"])
+    assert [f for f in codex["fixes"] if "providers.codex.enabled=true" in f]
+    assert "providers.codex.enabled=true" in health_checks._another_lab_fix()
+    _set(claude={"enabled": False, "command": []})
+    assert "providers.claude.enabled" not in health_checks._another_lab_fix()
+
+
+@pytest.mark.parametrize("args, there", [(["--config", "FILE", "--mcp"], True), (["--config", "FILE", "--mcp"], False), (42, None), (["--config"], None)])
+def test_an_entry_with_a_settings_file_that_is_gone_starts_nothing(three, args, there):
+    named = three / "settings.json"
+    if there:
+        named.write_text("{}")
+    entry = {"command": str(three / "trinity-local"), "args": [str(named) if a == "FILE" else a for a in args] if isinstance(args, list) else args}
+    (three / "trinity-local").write_text("#!/bin/sh\n")
+    (three / "trinity-local").chmod(0o755)
+    (three / ".gemini" / "settings.json").write_text(json.dumps({"mcpServers": {"trinity-local": entry}}))
+    agy = _of(sc.run_check(), "antigravity")
+    assert agy["registered"] is bool(there) and (there or "install-mcp" in " ".join(agy["fixes"]))
+    assert (str(named) in " ".join(agy["fixes"])) == (there is False)
+
+
+@pytest.mark.parametrize("seconds, asked", [("-inf", True), ("nan", True), ("-5", True), ("inf", False), ("1800", False)])
+def test_no_time_of_codexs_stops_the_check(three, seconds, asked):
+    path = three / ".codex" / "config.toml"
+    path.write_text(path.read_text().replace("1800", seconds))
+    assert bool(sc.codex_timeout_fix()) == asked and sc.run_check()
+
+
+def test_a_notice_is_no_list_of_features(three, monkeypatch):
+    """"You've hit your usage limit" had none of the features, so Codex had lost them all."""
+    from trinity_local.providers import CODEX_OFF_FEATURES, CODEX_TOOL_FREE_FEATURES
+    every = "".join(f"{f}  stable  true\n" for f in CODEX_OFF_FEATURES + CODEX_TOOL_FREE_FEATURES)
+    for listing, said in (("You've hit your usage limit.\n", False), (every, False), (every.replace("web_search", "x").replace("shell_tool", "shell_two"), True)):
+        monkeypatch.setattr(sc, "codex_features_listing", lambda listing=listing: listing)
+        assert any("no longer knows" in n for n in _of(sc.run_check(), "codex")["notes"]) == said, listing
+        assert "no tools at all" not in sc.format_check(sc.run_check())
+
+
+def test_a_level_agy_does_not_serve_is_named_before_verify_asks_for_it(three, monkeypatch):
+    from trinity_local.commands.config_cmd import change_settings
+    from trinity_local.config import trinity_home
+    listed = ["gemini-4-neon-high", "gemini-4-neon-medium"]
+    monkeypatch.setattr(sc, "agy_listed_models", lambda *a, **k: listed)
+    _set(antigravity={"model": "gemini-4-neon-high", "verify_effort": "medium"})
+    assert not _of(sc.run_check(), "antigravity")["fixes"]
+    _set(antigravity={"model": "gemini-4-neon-high", "verify_effort": "low"})
+    agy = _of(sc.run_check(), "antigravity")
+    (fix,) = agy["fixes"]
+    assert "gemini-4-neon-low" in " ".join(agy["notes"]) and agy["ready"], "a council still gets its answer"
+    change_settings(trinity_home() / "config.json", [part for part in fix.split() if "=" in part])
+    assert not _of(sc.run_check(), "antigravity")["fixes"]
+
+
+def test_a_gemini_chosen_while_another_is_put_in_is_kept(three, monkeypatch):
+    """The change was tried again after the user's, without a look at whether it was still wanted."""
+    from trinity_local.commands import config_cmd
+    from trinity_local.config import load_config, trinity_home
+    _set(antigravity={"model": "gemini-3.8-flash-high"})
+    write = config_cmd._change_user_file
+
+    def slow(path, before, text, **more):
+        monkeypatch.setattr(config_cmd, "_change_user_file", write)
+        path.write_text(path.read_text().replace("gemini-3.8-flash-high", "gemini-4-neon-high"))
+        return write(path, before, text, **more)
+    monkeypatch.setattr(config_cmd, "_change_user_file", slow)
+    assert sc.replace_gone_gemini(["gemini-4-neon-high", "gemini-4-neon-xhigh"]) is None
+    assert load_config().providers["antigravity"].model == "gemini-4-neon-high"
+    assert not list(trinity_home().glob(".config.json*")), "and nothing of the try that was given up"
+    _set(antigravity={"model": "gemini-3.8-flash-high"})
+    (trinity_home() / "config.json.bak").unlink(missing_ok=True)
+    (trinity_home() / "config.json.bak").mkdir()
+    said = sc.replace_gone_gemini(["gemini-4-neon-xhigh"])
+    copy = trinity_home() / said.partition("previous version at ")[2].partition(")")[0]
+    assert "gemini-3.8-flash-high" in copy.read_text(), "it names the place the copy is in"
+
+
+def test_the_last_line_speaks_of_fixes_only_when_there_are_some(three):
+    from trinity_local.commands import install
+    for path in (three / ".claude.json", three / ".gemini" / "settings.json"):
+        held = json.loads(path.read_text())
+        held["mcpServers"]["trinity-local"]["disabled"] = True
+        path.write_text(json.dumps(held))
+    codex = three / ".codex" / "config.toml"
+    codex.write_text(codex.read_text() + "enabled = false\n")
+    report = sc.run_check()
+    said = sc.format_check(report)
+    assert report["ready"] == [] == report["next"]["asks"] and "fix:" not in said and "fixes above" not in said and "see the notes above" in said
+    codex.write_text("")
+    assert "do one of the fixes above" in sc.format_check(sc.run_check()) and install
+
+
+def test_broken_settings_stop_what_asks_a_lab_and_not_a_test(three):
+    from trinity_local.config import trinity_home
+    trinity_home().mkdir(parents=True, exist_ok=True)
+    (trinity_home() / "config.json").write_text("{oops")
+    said = sc.format_check(sc.run_check())
+    assert "so no council starts, and no verify that asks a lab" in said
+    from trinity_local.health_checks import _check_council_breadth
+    row = _check_council_breadth()
+    assert not row.ok and "no council starts" in row.detail and "config --init" in row.fix, "three signed-in labs were a full council"
+    assert "config.json.broken" not in row.fix, "the name it gets is not always that one"
+
+
+@pytest.mark.parametrize("provider, name, held, there", [
+    ("codex", ".codex/auth.json", '{"auth_mode": "chatgpt", "tokens": null}', False), ("codex", ".codex/auth.json", '{"last_refresh": "today", "tokens": null, "OPENAI_API_KEY": null}', False),
+    ("codex", ".codex/auth.json", '{"is_error": true, "error": "expired"}', False), ("codex", ".codex/auth.json", '{"OPENAI_API_KEY": "sk"}', True),
+    ("codex", ".codex/auth.json", '{"auth_mode": "chatgpt", "tokens": {"access_token": "t"}}', True),
+    ("claude", ".claude/.credentials.json", '{"claudeAiOauth": {"accessToken": "", "scopes": ["a"]}}', False), ("claude", ".claude/.credentials.json", '{"claudeAiOauth": {"accessToken": "t"}}', True),
+    ("claude", ".claude/settings.json", '{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}', True), ("claude", ".claude/settings.json", '{"apiKeyHelper": "/bin/key"}', True),
+    ("claude", ".claude/settings.json", '{"env": {"EDITOR": "vi"}}', False), ("claude", ".claude/settings.json", '{"env": 3}', False)])
+def test_a_sign_in_is_a_credential_and_not_what_is_left_of_one(three, provider, name, held, there):
+    from trinity_local.health_checks import _signed_in
+    for left in (".codex/auth.json", ".claude.json"):
+        (three / left).unlink()
+    (three / name).parent.mkdir(exist_ok=True)
+    (three / name).write_text(held)
+    assert _signed_in(provider) is there
+
+
+@pytest.mark.parametrize("name", ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_AUTH_TOKEN"])
+def test_claude_code_on_another_account_is_signed_in(three, monkeypatch, name):
+    from trinity_local.health_checks import _signed_in
+    (three / ".claude.json").unlink()
+    assert not _signed_in("claude")
+    monkeypatch.setenv(name, "1")
+    assert _signed_in("claude")

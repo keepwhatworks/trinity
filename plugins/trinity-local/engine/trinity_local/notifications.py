@@ -17,10 +17,10 @@ def open_path(path: str | Path) -> bool:
     target = Path(path).expanduser().resolve()
     try:
         opener = _OPENERS.get(platform.system().lower())
-        if opener and shutil.which(opener):
-            done = subprocess.run([opener, str(target)], capture_output=True, text=True, check=False, timeout=15)
+        if opener and shutil.which(opener):  # noqa: TID251 -- a program of the system
+            done = subprocess.run([opener, str(target)], capture_output=True, text=True, check=False, timeout=15)  # noqa: TID251 -- what it opens stays open
             if done.returncode == 0:
                 return True
         return webbrowser.open(target.as_uri())
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False

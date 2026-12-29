@@ -7,15 +7,23 @@ Google Takeout. A folder is searched for all three. Re-importing adds only what 
 """
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import sys
 from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+from ..config import trinity_command
+from ..utils import counted, in_words
+
+if TYPE_CHECKING:
+    from ..session_schema import SessionRecord
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser(
         "import-export",
         help="Bulk-import a Takeout / web-export at any path. Auto-detects ChatGPT / Claude.ai / Gemini-Takeout (#148).",
@@ -56,9 +64,9 @@ def register(subparsers):
 
     ex = subparsers.add_parser(
         "export",
-        help="Zip your lens (memories/, me/, core.md) for backup. Your prompts (prompts/, conversations/) are left "
-             "out because they are large. Copy them yourself: a CLI deletes its old transcripts, so for many "
-             "prompts Trinity holds the only copy. Restore by unzipping into ~/.trinity.",
+        help="Zip your lens (memories/, me/, core.md) for backup. Your prompts are left out because they are large, and "
+             "its answer says which folders they are in. Copy those yourself: a CLI deletes its old transcripts, so for many "
+             "prompts Trinity holds the only copy. Restore by unzipping into Trinity's folder.",
     )
     ex.add_argument(
         "--out", default=None,
@@ -156,7 +164,7 @@ def _bounded_walk(root: Path, *, max_depth: int) -> Iterator[Path]:
         return
 
 
-def _parse_for_source(source: str, path: Path):
+def _parse_for_source(source: str, path: Path) -> Iterator[SessionRecord]:
     """Dispatch to the right parser from ingest.py based on detected source."""
     from ..ingest import parse_chatgpt_export, parse_claude_ai_export, parse_gemini_takeout_html
 
@@ -214,16 +222,17 @@ def _zero_yield_warnings(
         warnings.append({
             "source": "all",
             "message": (
-                f"Parsed {total_seen} session(s) but indexed 0 prompts — "
+                f"Parsed {counted(total_seen, 'session')} but indexed 0 prompts — "
                 "either everything here is already in the index (a re-import "
-                "adds nothing new) or these threads carry no user prompts to "
-                "stage. Nothing new was imported."
+                "adds nothing new), or there are no prompts of yours in it that "
+                "Trinity keeps: it leaves out what a program or a test sends, such "
+                "as \"Reply with exactly: ...\". Nothing new was imported."
             ),
         })
     return warnings
 
 
-def handle_import_export(args):
+def handle_import_export(args: argparse.Namespace) -> None:
     path_arg = args.path or getattr(args, "path_flag", None)
     if not path_arg:
         print(json.dumps({"ok": False, "error": "path is required (pass as positional or --path)"}, indent=2))
@@ -280,7 +289,7 @@ def handle_import_export(args):
             prompts_indexed += added
             sessions_indexed += bool(added)
             if args.progress and sum(seen.values()) % 100 == 0:
-                print(f"  read {sum(seen.values())} sessions, {prompts_indexed} new prompts", file=sys.stderr, flush=True)
+                print(f"  read {counted(sum(seen.values()), 'session')}, {counted(prompts_indexed, 'new prompt')}", file=sys.stderr, flush=True)
 
     result: dict[str, Any] = {
         "ok": True,
@@ -294,8 +303,8 @@ def handle_import_export(args):
     }
     if prompts_indexed > 0:
         result["next_steps"] = [
-            "trinity-local lens         — build your lens from your history",
-            "trinity-local lens-show    — read it",
+            f"{trinity_command()} lens         — build your lens from your history",
+            f"{trinity_command()} lens-show    — read it",
         ]
     warnings = _zero_yield_warnings(detected, seen, args.limit, prompts_indexed)
     if warnings:
@@ -303,9 +312,10 @@ def handle_import_export(args):
     print(json.dumps(result, indent=2))
 
 
-def _write_zip(files: list[tuple[Path, str]], out: Path | None) -> Path:
+def _write_zip(files: list[tuple[Path, str]], out: Path | None) -> tuple[Path, int]:
     """Write the archive beside its place and move it there whole: a run that fails leaves an earlier backup as it
-    was. Only the user may read it. Without `out` it gets a name nobody has yet, also when two runs start at once."""
+    was. Only the user may read it. Without `out` it gets a name nobody has yet, also when two runs start at once.
+    Returns where it is and how much it holds."""
     import os
     import tempfile
     import zipfile
@@ -313,9 +323,10 @@ def _write_zip(files: list[tuple[Path, str]], out: Path | None) -> Path:
 
     fd, tmp = tempfile.mkstemp(dir=out.parent if out else Path.cwd(), prefix=".trinity-export-")      # 0600
     try:
-        with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
-            for path, name in files:
+        with os.fdopen(fd, "wb") as f, zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+            for path, name in files:        # a file from before 1980 gets the first date a zip can hold
                 z.write(path, name)
+            held = sum(info.file_size for info in z.infolist())
         name, n = f"trinity-lens-export-{now_iso().replace(':', '').replace('+0000', 'Z')}", 1
         while out is None:
             place = Path.cwd() / (f"{name}.zip" if n == 1 else f"{name}-{n}.zip")
@@ -328,39 +339,56 @@ def _write_zip(files: list[tuple[Path, str]], out: Path | None) -> Path:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
-    return out
+    return out, held
 
 
-def handle_export(args):
+def _no_place_for_a_zip(out: Path) -> str | None:
+    """A file that is there and no archive was not made by an earlier export. `backup.zip` was a link to core.md, and the
+    user's portrait became the archive of itself."""
+    import zipfile
+    if not out.exists() or out.is_file() and (out.stat().st_size == 0 or zipfile.is_zipfile(out)):
+        return None
+    return f"{out} is there and is no zip archive, so it was left as it is; give --out another name"
+
+
+def handle_export(args: argparse.Namespace) -> int:
     """Zip what is made from the prompts, not the prompts themselves (`help` above says why)."""
-    from ..state_paths import trinity_home
+    from ..config import trinity_home
+    from ..state_paths import prompts_dir
 
     home = trinity_home()
-    folders, single_files = ["memories", "me"], ["core.md"]
+    folders, single_files = ["memories", "me"], ["core.md", *(["me.md"] if (home / "me.md").is_file() else [])]      # the lens, before launch
     real = home.resolve()
     found = [(f, real / folder) for folder in folders for f in sorted((home / folder).rglob("*"))]
     found += [(home / name, real / name) for name in single_files]
     # A link can lead to the prompts, or to any other file: what is behind it is not the lens.
     links = [f for f, base in found if f.is_file() and not f.resolve().is_relative_to(base)]
-    files = [(f, f.relative_to(home).as_posix()) for f, _ in found if f.is_file() and f not in links]
-    out_path = None
+    # What a lens that is being written now has not put in its place yet is no part of it.
+    files = [(f, f.relative_to(home).as_posix()) for f, _ in found if f.is_file() and f not in links and not re.search(r"\.tmp\.\d+\.\d+$", f.name)]
+    out_path, held = None, 0
     if files:
+        out = Path(args.out).expanduser().resolve() if args.out else None
         try:
-            out_path = _write_zip(files, Path(args.out).expanduser().resolve() if args.out else None)
+            if out and (wrong := _no_place_for_a_zip(out)):
+                print(f"trinity-local export: {wrong}", file=sys.stderr)
+                return 1
+            out_path, held = _write_zip(files, out)
         except OSError as exc:
-            print(f"trinity-local export: could not write the archive ({exc})", file=sys.stderr)
+            print(f"trinity-local export: could not write the archive ({in_words(exc)})", file=sys.stderr)
             return 1
+    prompts = [str(p) for p in (prompts_dir(), home / "conversations") if p.is_dir()]
     print(json.dumps({
         "ok": bool(files),
         "path": str(out_path) if out_path else None,
         "files": len(files),
-        "bytes_uncompressed": sum(f.stat().st_size for f, _ in files),
-        "included": folders + single_files,
-        "excluded": ["prompts/", "conversations/", "council_outcomes/"],
+        "bytes_uncompressed": held,
+        "included": sorted({name.partition("/")[0] for _, name in files}),
+        "excluded": [f"{prompts_dir().name}/", "conversations/", "council_outcomes/"],
+        "copy_these_yourself": prompts,
         "links_left_out": [f.relative_to(home).as_posix() for f in links],
-        "restore": "unzip into ~/.trinity (files land under the same relative paths)",
+        "restore": f"unzip into {home} (files land under the same relative paths)",
     }, indent=2))
     if not files:
-        print("  Nothing to export yet, so no file was written. Build the lens first (`trinity-local lens`).", file=sys.stderr)
+        print(f"  Nothing to export yet, so no file was written. Build the lens first (`{trinity_command()} lens`).", file=sys.stderr)
         return 1
     return 0

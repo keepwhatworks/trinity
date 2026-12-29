@@ -1,13 +1,14 @@
 """`ingest-recent`: read new transcripts now. Trinity also does this once a day by itself (stale_pass.py)."""
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 
 from ..registry import INGEST_SOURCES
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     ip = subparsers.add_parser(
         "ingest-recent",
         help="Read what is new in your transcripts now (Trinity also does this once a day by itself).",
@@ -18,7 +19,7 @@ def register(subparsers):
     ip.set_defaults(handler=handle_ingest_recent)
 
 
-def handle_ingest_recent(args):
+def handle_ingest_recent(args: argparse.Namespace) -> int:
     from ..stale_pass import run_stale_pass
     result = run_stale_pass(wait_s=args.deadline, sources=args.sources, deadline_s=args.deadline)
     if result is None:

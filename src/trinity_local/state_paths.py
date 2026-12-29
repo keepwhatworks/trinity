@@ -61,137 +61,92 @@ def prune_store_to_cap(directory: Path) -> int:
 SCHEMA_VERSION = "1"
 
 
-def state_dir() -> Path:
+def made(folder: Path) -> Path:
+    """`folder`, made when it is not there. Everything that writes a file asks for its folder here, and the functions
+    below only say where a thing is: looking makes nothing.
+
+    The state folder itself is made for this account only: it holds prompts, diffs and council texts. One an earlier
+    version made readable for others is closed; a TRINITY_HOME the user set up is theirs."""
     home = trinity_home()
-    # Lazily anchor the schema version. Written once; future bumps go through
-    # an explicit migration script that updates this file under a transaction.
-    _ensure_schema_version(home)
-    return home
+    if folder == home or home in folder.parents:
+        if not os.path.isdir(home):     # `Path.is_dir` raises under a folder that may not be searched, up to Python 3.13
+            home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            if not os.environ.get("TRINITY_HOME") and os.name == "posix" and not home.is_symlink() and home.stat().st_mode & 0o077:
+                home.chmod(0o700)
+            if not os.path.exists(home / "SCHEMA_VERSION"):
+                (home / "SCHEMA_VERSION").write_text(SCHEMA_VERSION + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    # Also in a TRINITY_HOME others may look into: what is in here is what the user typed.
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700 if home in folder.parents else 0o777)
+    return folder
 
 
-def _ensure_schema_version(home: Path) -> None:
-    schema_path = home / "SCHEMA_VERSION"
-    if os.path.exists(schema_path):
-        return
-    try:
-        home.mkdir(parents=True, exist_ok=True)
-        schema_path.write_text(SCHEMA_VERSION + "\n", encoding="utf-8")
-    except OSError:
-        pass
+def _here_or(path: Path, before: Path) -> Path:
+    """`path`, or where it was before launch when only that is there."""
+    return before if not os.path.exists(path) and os.path.exists(before) else path
 
 
 def prompt_bundles_dir() -> Path:
-    path = state_dir() / "prompt_bundles"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return trinity_home() / "prompt_bundles"
 
 
 def council_outcomes_dir() -> Path:
-    path = state_dir() / "council_outcomes"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return trinity_home() / "council_outcomes"
 
 
 def review_pages_dir() -> Path:
-    path = state_dir() / "review_pages"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def portal_pages_dir() -> Path:
-    # The run-state JSON lives in portal_pages/status/. The name is from the launchpad
-    # (removed 2026-12-22) and stays so a council running across an upgrade is still found.
-    path = state_dir() / "portal_pages"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return trinity_home() / "review_pages"
 
 
 def council_status_dir() -> Path:
-    path = portal_pages_dir() / "status"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    # The run-state JSON. The name is from the launchpad (removed 2026-12-22) and stays so a council running across an
+    # upgrade is still found.
+    return trinity_home() / "portal_pages" / "status"
 
 
 def council_status_json_path(status_token: str) -> Path:
     return council_status_dir() / f"council_status_{status_token}.json"
 
 
-def _rename_legacy_dir(legacy: Path, new: Path) -> None:
-    """Best-effort one-time rename of a legacy state dir to its new name.
-    Idempotent (no-op when `new` already exists or `legacy` is absent) and NEVER
-    mkdir (callers create the dir themselves), so it is safe to run eagerly at
-    startup without surfacing empty ghost dirs."""
-    if new.exists() or not legacy.exists():
-        return
-    try:
-        legacy.rename(new)
-    except OSError:
-        # Cross-device / permission edge — leave legacy in place; the accessor
-        # will create the new dir empty so forward writes still land.
-        pass
-
-
 def telemetry_settings_dir() -> Path:
-    path = state_dir() / "settings"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return trinity_home() / "settings"
 
 
 def analytics_dir() -> Path:
-    path = state_dir() / "analytics"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return trinity_home() / "analytics"
 
 
 def concerns_path() -> Path:
     """verify's local ledger of reader concerns (council_4d1588a7251a43c5). It holds diff text and the readers'
     own words, so it sits beside council_outcomes/, never in analytics/ (counts only), and is never uploaded."""
-    return state_dir() / "verify_concerns.jsonl"
-
-
-def conversations_dir() -> Path:
-    """Web chats the browser extension saved under ``~/.trinity/conversations/<provider>/``
-    before it was removed (2026-12-22). Ingest still reads them (``watch_runtime``); nothing
-    writes here, and the directory is not created: absence means there are none."""
-    return state_dir() / "conversations"
+    return trinity_home() / "verify_concerns.jsonl"
 
 
 def conversations_provider_dir(provider: str) -> Path:
-    """One provider's saved web chats, e.g. ``~/.trinity/conversations/claude/``."""
-    return conversations_dir() / provider
-
-
-def _made(path: Path) -> Path:
-    """`path`, made when it can be. In a folder that cannot be written to a reader finds no file, and `status` can say
-    why; whoever writes there gets the error."""
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-    except OSError:             # not allowed, or the disk is read-only
-        pass
-    return path
+    """Web chats the browser extension saved under ``~/.trinity/conversations/<provider>/``
+    before it was removed (2026-12-22). Ingest still reads them (``watch_runtime``); nothing
+    writes here: absence means there are none."""
+    return trinity_home() / "conversations" / provider
 
 
 def prompts_dir() -> Path:
-    """The prompts the user typed and the cursors of what has been read (prompt_store.py). It was
-    called memory/ before launch, and is renamed on first use."""
-    path = state_dir() / "prompts"
-    _rename_legacy_dir(state_dir() / "memory", path)
-    return _made(path)
+    """The prompts the user typed and the cursors of what has been read (prompt_store.py)."""
+    return _here_or(trinity_home() / "prompts", trinity_home() / "memory")
 
 
 def memories_dir() -> Path:
-    return _made(state_dir() / "memories")
+    return trinity_home() / "memories"
 
 
 def lens_path() -> Path:
-    path = memories_dir() / "lens.md"
-    _rename_legacy_dir(state_dir() / "me.md", path)      # where it was before launch
-    return path
+    return _here_or(memories_dir() / "lens.md", trinity_home() / "me.md")
 
 
 def core_path() -> Path:
     """The lens in one paragraph. A council's chairman reads it first."""
-    return state_dir() / "core.md"
+    return trinity_home() / "core.md"
 
 
 def prompt_nodes_path() -> Path:
@@ -202,7 +157,7 @@ def ingest_cursors_path() -> Path:
     return prompts_dir() / "cursors.json"
 
 
-def neutral_dispatch_dir():
+def neutral_dispatch_dir() -> Path:
     """An empty directory for DATA-PRODUCING provider dispatches (res_090).
 
     A `claude -p` spawned with cwd inside the project inherits that project's
@@ -221,6 +176,4 @@ def neutral_dispatch_dir():
     that dictated the exact output ("reply with exactly this"), which suppresses
     the formatting behaviour under test. Open-ended prompts are the control.
     """
-    d = trinity_home() / "dispatch_neutral"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    return made(trinity_home() / "dispatch_neutral")

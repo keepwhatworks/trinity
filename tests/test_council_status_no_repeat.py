@@ -32,9 +32,8 @@ def test_unparsed_fence_is_kept_as_the_only_record():
 
 # ---- one builder, every path (council_10e38944ddbdb84c, amd_0266) ----------
 
-import asyncio  # noqa: E402
+import asyncio
 
-  # noqa: E402
 
 
 def _fake_council(monkeypatch):

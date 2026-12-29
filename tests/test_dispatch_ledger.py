@@ -153,8 +153,8 @@ class TestProviderWireIn:
         from trinity_local.dispatch_ledger import is_trinity_dispatched
 
         providers = self._patch_dispatch(monkeypatch)
-        cfg = ProviderConfig(name="claude", type="cli", enabled=True, label="Claude",
-                             command=["claude", "-p"], args=[], task_types=set(),
+        cfg = ProviderConfig(name="claude", type="cli", enabled=True,
+                             command=["claude", "-p"], args=[], 
                              model=None, effort=None)
         providers.CLIProvider(cfg).run(LONG, Path("."))
         assert is_trinity_dispatched(LONG), (
@@ -169,8 +169,8 @@ class TestProviderWireIn:
         from trinity_local.dispatch_ledger import is_trinity_dispatched
 
         providers = self._patch_dispatch(monkeypatch)
-        cfg = ProviderConfig(name="codex", type="codex", enabled=True, label="Codex",
-                             command=["codex", "exec"], args=[], task_types=set(),
+        cfg = ProviderConfig(name="codex", type="codex", enabled=True,
+                             command=["codex", "exec"], args=[], 
                              model=None, effort=None)
         providers.CodexProvider(cfg).run(LONG, Path("."))
         assert is_trinity_dispatched(LONG)
@@ -180,6 +180,7 @@ def test_a_byte_that_is_no_text_costs_one_line_and_the_window_ends_while_a_serve
     """An exception in here made every transcript of that pass unreadable, and passed it over."""
     import trinity_local.dispatch_ledger as dl
 
+    dl.ledger_path().parent.mkdir()
     dl.ledger_path().write_bytes(b"\xff\xfe\n")
     assert dl.record_dispatched_prompt(LONG) and dl.is_trinity_dispatched(LONG)
     now = dl.time.time()

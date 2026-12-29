@@ -71,9 +71,20 @@ def test_the_card_marks_quality_concerns_advisory(panel):
 
 
 def test_a_reader_that_skips_the_advisory_votes_still_counts():
-    """MUTATION: drop `optional` from _parse_votes and a reader answering only the acceptance
+    """MUTATION: drop `optional` from _parse_read and a reader answering only the acceptance
     criterion is thrown away as unparseable."""
     adv = frozenset({"q_reuse", "q_root", "q_dead"})
-    out = V._parse_votes('{"votes": {"j": "FAIL"}, "why": "w"}', ["j", "q_reuse", "q_root", "q_dead"], optional=adv)
-    assert out == ({"j": False}, "w")
-    assert V._parse_votes('{"votes": {"q_reuse": "PASS"}}', ["j", "q_reuse"], optional=adv) is None
+    out = V._parse_read('{"votes": {"j": "FAIL"}, "why": "w"}', ["j", "q_reuse", "q_root", "q_dead"], optional=adv)
+    assert out == ({"j": False}, "w", {})
+    assert V._parse_read('{"votes": {"q_reuse": "PASS"}}', ["j", "q_reuse"], optional=adv) is None
+
+
+@pytest.mark.parametrize("odd", [None, "x", 3, [], {}], ids=str)
+def test_the_quality_switch_changes_nothing_in_what_is_refused(tmp_path, odd):
+    """An entry that is no criterion gets the same words with the switch on; it was a crash."""
+    said = []
+    for quality in (False, True):
+        with pytest.raises(ValueError) as e:
+            V.verify([J, odd], "+x\n", "", tmp_path, run_panel=True, quality=quality)
+        said.append(str(e.value))
+    assert said[0] == said[1] and "criterion" in said[0]

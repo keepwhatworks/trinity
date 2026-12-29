@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections.abc import Collection
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -11,10 +16,8 @@ class ProviderConfig:
     name: str
     type: str
     enabled: bool
-    label: str
     command: list[str]
     args: list[str]
-    task_types: set[str]
     model: str | None = None
     # Reasoning/thinking level — standardized across providers. The CLIs
     # each spell it differently (claude `--effort low|medium|high|xhigh|max`;
@@ -34,7 +37,11 @@ class ProviderConfig:
     fallback_model: str | None = None
 
 
-def _cli_of(config: ProviderConfig) -> str:
+# From the least to the most. Each program takes some of these; one that is none of them is a slip of the pen.
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _cli_of(config: ProviderConfig | SimpleNamespace) -> str:
     """Which CLI this provider runs, for the flags that keep it from acting: by its command, or else, for a
     wrapper script, by its name. Keyed on the name alone, a second Claude configured as `claude-work` got no read-only flags
     and no JSON answer (release sweep, 2026-12-26)."""
@@ -50,6 +57,11 @@ def _cli_of(config: ProviderConfig) -> str:
     return ran or str(getattr(config, "name", "") or "").lower()
 
 
+def knows_program(config: ProviderConfig | SimpleNamespace) -> bool:
+    """Does Trinity know which flags this provider's program takes?"""
+    return config.type != "cli" or _cli_of(config) in _CLI_OF_BINARY.values()
+
+
 _CLI_OF_BINARY = {"claude": "claude", "claude-code": "claude", "codex": "codex", "agy": "antigravity"}
 
 
@@ -60,10 +72,7 @@ def _binary(part: str) -> str:
 
 @dataclass(frozen=True)
 class AppConfig:
-    max_turns: int
-    notifications: bool
     providers: dict[str, ProviderConfig]
-    task_preferences: dict[str, list[str]]
     # Who chairs when the caller names nobody. None keeps the historic
     # behaviour (the built-in default). Set it when you want every council to
     # land on one provider without passing primary_provider on every call --
@@ -76,7 +85,8 @@ def project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _home_path() -> Path:
+def trinity_home() -> Path:
+    """Where Trinity keeps its state: `TRINITY_HOME`, or ~/.trinity. Whatever writes there makes it (state_paths.made)."""
     env = os.environ.get("TRINITY_HOME")
     return Path(env).expanduser().resolve() if env else Path.home() / ".trinity"
 
@@ -98,28 +108,6 @@ def trinity_command() -> str:
     return "trinity-local" + (f" --config {shlex.quote(str(chosen_config()))}" if _CHOSEN else "")
 
 
-def trinity_home() -> Path:
-    """Return the Trinity state directory.
-
-    Defaults to ``~/.trinity/``. Override with ``TRINITY_HOME`` env var.
-    The directory is created on first access, for this account only: it holds prompts, diffs and council texts.
-    One an earlier version made readable for others is closed; a TRINITY_HOME the user set up is theirs.
-    Where it cannot be made a reader finds nothing, and `status` can say why; whoever writes there gets the error.
-    """
-    path = _home_path()
-    if not os.path.isdir(path):         # `Path.is_dir` raises under a folder that may not be searched, up to Python 3.13
-        try:
-            path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        except OSError:
-            pass
-    elif not os.environ.get("TRINITY_HOME") and os.name == "posix" and not path.is_symlink() and path.stat().st_mode & 0o077:
-        try:
-            path.chmod(0o700)
-        except OSError:
-            pass
-    return path
-
-
 _CHOSEN: str | None = None
 
 
@@ -128,6 +116,18 @@ def choose_config(path: str | None) -> None:
     checks and the MCP server had each read the user's usual config instead."""
     global _CHOSEN
     _CHOSEN = path
+
+
+def is_there(path: Path) -> bool:
+    """Also a link that leads nowhere, and what a closed folder may hold: `os.path.lexists` says no to that up to Python
+    3.13. The settings that turn a lab off then counted as absent, and the lab got the question."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def config_path(explicit: str | None = None) -> Path:
@@ -147,8 +147,8 @@ def config_path(explicit: str | None = None) -> Path:
     explicit = explicit or _CHOSEN
     if explicit:
         return Path(explicit).expanduser().resolve()
-    home_cfg = _home_path() / "config.json"          # reading a config creates no folder
-    if home_cfg.exists():
+    home_cfg = trinity_home() / "config.json"
+    if is_there(home_cfg):        # a link that leads nowhere is still where the user keeps it
         return home_cfg
     # An explicit TRINITY_HOME is an isolation contract: tests and scratch
     # runs set it precisely so nothing reaches the real machine. Falling
@@ -158,13 +158,13 @@ def config_path(explicit: str | None = None) -> Path:
     if os.environ.get("TRINITY_HOME"):
         return home_cfg
     repo_cfg = project_root() / "config.json"
-    if repo_cfg.exists():
+    if os.path.lexists(repo_cfg):
         return repo_cfg
     # A linked git worktree has no config.json of its own (it is gitignored), so a script run from one
     # fell through to the bundled models: in Nov 2026 Gemini 3.8 Flash where the user had chosen Gemini 4
     # Argon High. Its main checkout's config.json is the user's, so read (and `config --set` writes) that.
     main = _main_checkout(project_root())
-    if main is not None and (main / "config.json").exists():
+    if main is not None and os.path.lexists(main / "config.json"):
         return main / "config.json"
     return home_cfg
 
@@ -192,7 +192,7 @@ def _main_checkout(root: Path) -> Path | None:
     return common.parent if common.name == ".git" and common.is_dir() else None
 
 
-def _reconcile_effort_arg(args: list, effort):
+def _reconcile_effort_arg(args: list[Any], effort: Any) -> tuple[Any, list[Any]]:
     """Lift an inline `-c model_reasoning_effort=X` (Codex) or `--effort X` (Claude) out of args into the effort
     field (the dispatched value wins — args override the field at dispatch, so
     load-time reconciliation makes them agree). Returns (effort, args)."""
@@ -234,7 +234,7 @@ _EFFORT_FLAG_PROVIDERS = frozenset({"claude", "codex"})
 
 
 def _reconcile_model_arg(
-    command: list[str], args: list[str], model: str | None
+    command: list[str], args: list[str], model: str | None, codex: bool = False
 ) -> tuple[str | None, list[str], list[str]]:
     """Lift an inline `--model X` (or `--model=X`) out of command/args into the
     authoritative `model` field and strip it from the token lists.
@@ -246,7 +246,8 @@ def _reconcile_model_arg(
     what actually ran. Returns (model, cleaned_command, cleaned_args)."""
 
     # `-m` selects a model for codex only; in `python -m mlx_lm.generate` it names the program.
-    short = any(_binary(tok) == "codex" for tok in command)
+    # `codex`: a wrapper script that the user's settings call Codex. One that Python starts has its `-m` in front.
+    short = any(_binary(tok) == "codex" for tok in command) or codex and not any(re.match(r"py(?:thon[\w.]*)?$", Path(tok).name.lower()) for tok in command)
 
     def _extract(tokens: list[str]) -> tuple[str | None, list[str]]:
         out: list[str] = []
@@ -291,6 +292,48 @@ def _reconcile_model_arg(
     return effective, command, args
 
 
+class ConfigError(ValueError):
+    """The settings file cannot be used. `what` is wrong; the whole message also names the file and the repair."""
+
+    def __init__(self, path: Path, what: str) -> None:
+        self.what = what
+        super().__init__(f"{path} cannot be used: {what}. Correct that, or run `{trinity_command()} config --init`, "
+                         "which starts again from the defaults and keeps this file")
+
+
+_KINDS: dict[type, str] = {dict: "an object, in { }", list: "a list of texts, in [ ]", str: "a text, in quotes"}
+
+
+def _it_is(value: Any) -> str:
+    """What stands there instead, by its kind and never by its words: the message goes to an agent, and a command written
+    as one text can hold a key."""
+    kinds = {dict: "an object", list: "a list with something else in it" if value else "an empty list", str: "a text", bool: "true or false", type(None): "null"}
+    return kinds.get(type(value), "a number")
+
+
+def _field(raw: dict[str, Any], key: str, kind: type, *, inside: str = "", needed: bool = False) -> Any:
+    """The value of `key`, None when it is left out or null, or `false` for a text. ValueError when it is of another kind."""
+    value = raw.get(key)
+    if (value is None or (value is False and kind is str)) and not needed:
+        return None
+    if not isinstance(value, kind) or (isinstance(value, list) and not all(isinstance(v, str) for v in value)):
+        is_now = f"it is {_it_is(value)}" if key in raw else "it is not there"
+        raise ValueError(f"`{inside}{key}` must be {_KINDS[kind]}, and {is_now}")
+    return value
+
+
+def read_config(path: Path) -> tuple[dict[str, Any], AppConfig]:
+    """The settings file at `path`, as it is written and as Trinity reads it. ConfigError when it cannot be used."""
+    try:
+        return _parsed(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigError(path, f"it cannot be read ({exc.strerror or exc})") from None
+    except UnicodeDecodeError:
+        raise ConfigError(path, "it is not text in UTF-8") from None
+    except ValueError as exc:
+        raise ConfigError(path, str(exc)) from None
+
+
 def load_config(explicit: str | None = None, *, required: bool = True) -> AppConfig:
     """Load configuration from disk.
 
@@ -301,47 +344,46 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
             — useful for read-only CLI commands that only inspect state.
     """
     path = config_path(explicit)
-    raw_text: str | None = None
-    if path.exists():
-        raw_text = path.read_text(encoding="utf-8")
-    elif explicit or _CHOSEN:      # a mistyped --config ran the council on the bundled defaults
+    if is_there(path):
+        return read_config(path)[1]
+    if explicit or _CHOSEN:      # a mistyped --config ran the council on the bundled defaults
         raise FileNotFoundError(f"no config file at {path}")
-    else:
-        # 100-persona audit D1 fix: a fresh wheel install has no
-        # `config.json` next to project_root(), so the README's first
-        # command (`council-launch --task "hello"`) used to crash with a
-        # FileNotFoundError pointing at a site-packages path the user
-        # neither owns nor knows about — the tweet-screenshot failure
-        # mode. Fall through to the bundled `data/config.example.json`
-        # so the hero command works on a clean pip install.
-        try:
-            from importlib import resources
-            raw_text = (
-                resources.files("trinity_local")
-                .joinpath("data/config.example.json")
-                .read_text(encoding="utf-8")
-            )
-        except (FileNotFoundError, ModuleNotFoundError, AttributeError):
-            raw_text = None
-        if raw_text is None:
-            if not required:
-                return _empty_config()
-            raise FileNotFoundError(
-                f"Missing config file at {path} and no bundled fallback found. "
-                "This install lacks its bundled default config; reinstall with "
-                "`curl -LsSf https://keepwhatworks.com/install.sh | sh`."
-            )
-
+    # 100-persona audit D1 fix: a fresh wheel install has no
+    # `config.json` next to project_root(), so the README's first
+    # command (`council-launch --task "hello"`) used to crash with a
+    # FileNotFoundError pointing at a site-packages path the user
+    # neither owns nor knows about — the tweet-screenshot failure
+    # mode. Fall through to the bundled `data/config.example.json`
+    # so the hero command works on a clean pip install.
     try:
-        raw = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"config at {path} is not valid JSON: {exc}") from None
+        from importlib import resources
+        bundled = resources.files("trinity_local").joinpath("data/config.example.json").read_text(encoding="utf-8")
+    except (FileNotFoundError, ModuleNotFoundError, AttributeError):
+        if not required:
+            return _empty_config()
+        raise FileNotFoundError(
+            f"Missing config file at {path} and no bundled fallback found. "
+            "This install lacks its bundled default config; reinstall with "
+            "`curl -LsSf https://keepwhatworks.com/install.sh | sh`."
+        ) from None
+    return _parsed(bundled)[1]
+
+
+def _parsed(text: str) -> tuple[dict[str, Any], AppConfig]:
+    """The text of a config.json as it is written and as Trinity reads it. ValueError says what is wrong with it."""
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"it is not valid JSON ({exc})") from None
     if not isinstance(raw, dict):
-        raise ValueError(f"config at {path} is not a JSON object")
+        raise ValueError(f"it must hold {_KINDS[dict]}, and it holds {_it_is(raw)}")
     providers: dict[str, ProviderConfig] = {}
-    for name, provider in raw["providers"].items():
-        command = list(provider["command"])
-        args = list(provider.get("args", []))
+    entries: dict[str, Any] = _field(raw, "providers", dict, needed=True)
+    for name in entries:
+        provider: dict[str, Any] = _field(entries, name, dict, inside="providers.", needed=True)
+        own = partial(_field, provider, inside=f"providers.{name}.")
+        command = list(own("command", list, needed=True))
+        args = list(own("args", list) or [])
         # Make `model` authoritative. A `--model X` baked into command/args
         # is what the CLI actually dispatches, but the recording path reads
         # `config.model` — so if they disagree (the shipped config does this:
@@ -350,8 +392,9 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
         # and every "Model X scored Y on your taste" claim. Lift the inline
         # --model into config.model (the dispatched value wins) and strip it,
         # so there is exactly one source of truth and dispatch is unchanged.
-        model, command, args = _reconcile_model_arg(
-            command, args, provider.get("model")
+        # A program Trinity does not know keeps them where they are: nothing else would pass them.
+        model, bare, bare_args = _reconcile_model_arg(
+            command, args, own("model", str), codex=own("type", str) == "codex"
         )
         # Same one-source-of-truth rule for EFFORT (Ousterhout closure,
         # 2026-07-05): an inline `-c model_reasoning_effort=X` in args WINS at
@@ -359,41 +402,35 @@ def load_config(explicit: str | None = None, *, required: bool = True) -> AppCon
         # both mechanisms dispatched X while surfaces read `effort` — the
         # 2026-07-04 stamp bug. Lift the inline value into config.effort and
         # strip it, so downstream sees exactly one mechanism.
-        effort, command = _reconcile_effort_arg(command, provider.get("effort"))
-        effort, args = _reconcile_effort_arg(args, effort)
+        effort, bare = _reconcile_effort_arg(bare, own("effort", str))
+        effort, bare_args = _reconcile_effort_arg(bare_args, effort)
         made = ProviderConfig(
             name=name,
-            type=provider["type"],
+            type=own("type", str, needed=True),
             enabled=_switch(provider, "enabled", True),
-            label=provider.get("label", name),
             command=command,
             args=args,
-            task_types=set(provider.get("task_types", [])),
             model=model,
             effort=effort,
-            verify_model=(provider.get("verify_model") or None),
-            verify_effort=(provider.get("verify_effort") or None),
-            fallback_model=(provider.get("fallback_model") or None),
+            verify_model=own("verify_model", str) or None,
+            verify_effort=own("verify_effort", str) or None,
+            fallback_model=own("fallback_model", str) or None,
         )
-        if effort is None and _cli_of(made) in _EFFORT_FLAG_PROVIDERS:
+        if made.enabled and not command:
+            raise ValueError(f"`providers.{name}.command` names no program, and {name} is switched on")
+        if knows_program(made):
+            made = replace(made, command=bare, args=bare_args)
+        if effort is None and provider.get("effort") is not False and _cli_of(made) in _EFFORT_FLAG_PROVIDERS:
             made = replace(made, effort=DEFAULT_EFFORT)
         providers[name] = made
 
-    return AppConfig(
-        max_turns=int(raw.get("max_turns", 4)),
-        notifications=_switch(raw, "notifications", True),
+    return raw, AppConfig(
         providers=providers,
-        task_preferences={
-            key: list(value) for key, value in raw.get("task_preferences", {}).items()
-        },
-        default_primary_provider=(
-            str(raw["default_primary_provider"]).strip()
-            if raw.get("default_primary_provider") else None
-        ),
+        default_primary_provider=(_field(raw, "default_primary_provider", str) or "").strip() or None,
     )
 
 
-def _switch(raw: dict, key: str, default: bool) -> bool:
+def _switch(raw: dict[str, Any], key: str, default: bool) -> bool:
     """A hand-edited on/off value. bool("false") is True, so a provider switched off
     as the string "false" kept receiving the user's prompts. Read the words
     `config --set` accepts; anything else reads as off, since an unreadable switch
@@ -408,12 +445,7 @@ def _switch(raw: dict, key: str, default: bool) -> bool:
 
 def _empty_config() -> AppConfig:
     """Return a minimal config with no providers — used when config is optional."""
-    return AppConfig(
-        max_turns=4,
-        notifications=False,
-        providers={},
-        task_preferences={},
-    )
+    return AppConfig(providers={})
 
 
 # Canonical 3-provider lineup for parallel councils, in display order.
@@ -484,7 +516,7 @@ def installed_council_providers(explicit: str | None = None) -> list[str]:
     return available
 
 
-def default_primary_provider(config: "AppConfig | None" = None, among=None) -> str | None:
+def default_primary_provider(config: "AppConfig | None" = None, among: Collection[str] | None = None) -> str | None:
     """The configured default chair, if it is usable, else None. `among` is the lineup the user named: a lab they left out
     does not get the question by way of the chair.
 

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from trinity_local.utils import atomic_write_text, autoscan_disabled, now_iso, stable_id
+from trinity_local.utils import append_private_line, atomic_write_text, autoscan_disabled, file_lock, now_iso, parsed_json, stable_id
 
 
 @pytest.mark.parametrize(
@@ -121,32 +121,14 @@ class TestAtomicWriteText:
             "share the same tmp file and clobber each other"
         )
 
-    def test_partial_write_doesnt_leave_corrupt_target(self, tmp_path, monkeypatch):
-        """The core invariant: if the write fails mid-stream, the
-        canonical path must NOT exist in a half-written state. With
-        atomic_write_text, this means tmp.write_text raising leaves
-        the target untouched (no rename happened)."""
+    def test_partial_write_doesnt_leave_corrupt_target(self, tmp_path):
+        """The core invariant: if the write fails mid-stream, the canonical path keeps what it held, and nothing half
+        done is left beside it. A real failure, not a stand-in for one call: half of a character cannot be written."""
         target = tmp_path / "out.txt"
         target.write_text("OLD_CONTENT")
-
-        # Force tmp.write_text to fail. Simulate disk full / kill.
-        def boom(self, content, encoding="utf-8"):
-            # Write half then raise — mimics a real partial write
-            # interrupting an OS-level write syscall.
-            raise OSError("simulated disk full mid-write")
-
-        monkeypatch.setattr(Path, "write_text", boom)
-
-        try:
-            atomic_write_text(target, "NEW_CONTENT_LARGER")
-        except OSError:
-            pass
-
-        # The canonical path still holds the OLD content — atomic.
-        assert target.read_text() == "OLD_CONTENT", (
-            "atomic_write_text left the canonical path corrupted "
-            "after a failed write — atomicity violated"
-        )
+        with pytest.raises(UnicodeEncodeError):
+            atomic_write_text(target, "NEW_CONTENT_LARGER" * 9999 + "\ud800")
+        assert target.read_text() == "OLD_CONTENT" and [p.name for p in tmp_path.iterdir()] == ["out.txt"]
 
 
 class TestNoInlineAtomicWritePattern:
@@ -186,3 +168,86 @@ class TestNoInlineAtomicWritePattern:
             "dir creation, PID-stamping for cross-process safety, and "
             "tmp cleanup on success."
         )
+
+
+@pytest.mark.parametrize("why", ["ENOTSUP", "ENOLCK"])
+def test_a_drive_without_locks_turns_nobody_away(tmp_path, monkeypatch, why):
+    """"Another one is building" was said forever on a drive that has no locks. A network drive says so with ENOLCK."""
+    import errno
+    import fcntl
+
+    def none_here(*_):
+        raise OSError(getattr(errno, why), "no locks here")
+    monkeypatch.setattr(fcntl, "flock", none_here)
+    with file_lock(tmp_path / "x.lock") as ours:
+        assert ours
+
+
+@pytest.mark.parametrize("on_a_folder", [False, True])
+def test_one_at_a_time_holds_a_lock(tmp_path, on_a_folder):
+    path = tmp_path if on_a_folder else tmp_path / "x.lock"
+    with file_lock(path) as first, file_lock(path) as second:
+        assert (first, second) == (True, False)
+    with file_lock(path) as again:
+        assert again
+
+
+@pytest.mark.skipif(os.name != "posix", reason="modes")
+def test_what_trinity_writes_in_its_own_folder_is_for_this_account_only(tmp_path, monkeypatch):
+    """A state folder that was there before, open to others, showed them every council's question and answers."""
+    home, umask = tmp_path / "state", os.umask(0o022)
+    home.mkdir(mode=0o755)
+    monkeypatch.setenv("TRINITY_HOME", str(home))
+    try:
+        atomic_write_text(home / "council_outcomes" / "a.json", "{}")
+        append_private_line(home / "analytics" / "b.jsonl", "{}")
+        with file_lock(home / "settings" / "c.lock"):
+            pass
+        made = [home / "council_outcomes" / "a.json", home / "analytics" / "b.jsonl", home / "settings" / "c.lock"]
+        assert [f.stat().st_mode & 0o777 for f in made] == [0o600] * 3
+        for f in made:
+            f.chmod(0o644)          # as an earlier version made it
+        atomic_write_text(made[0], "{}")
+        append_private_line(made[1], "{}")
+        with file_lock(made[2]):
+            pass
+        assert [f.stat().st_mode & 0o777 for f in made] == [0o600] * 3
+        theirs = tmp_path / "notes.txt"
+        theirs.write_text("a file of the user's")
+        theirs.chmod(0o640)
+        atomic_write_text(theirs, "rewritten")
+        assert theirs.stat().st_mode & 0o777 == 0o640
+    finally:
+        os.umask(umask)
+
+
+def test_a_line_after_one_that_was_cut_short_is_a_line_of_its_own(tmp_path):
+    """Both were lost: the half one, and the good one that was written onto its end."""
+    ledger = tmp_path / "runs.jsonl"
+    append_private_line(ledger, '{"n": 1}')
+    with ledger.open("a") as f:
+        f.write('{"n":')
+    append_private_line(ledger, '{"n": 2}')
+    append_private_line(ledger, '{"n": 3}')
+    assert ledger.read_text().splitlines() == ['{"n": 1}', '{"n":', '{"n": 2}', '{"n": 3}']
+
+
+@pytest.mark.parametrize("text, held", [("[" * 200_000, None), ("1" + "0" * 5000, None), ("{oops", None), ("", None), ('{"a": [1]}', {"a": [1]}),
+                                        ("1" + "0" * 400, 10 ** 400)], ids=["deep nesting", "long number", "broken", "empty", "an object", "a large number"])
+def test_json_that_python_refuses_is_no_json(text, held):
+    assert parsed_json(text) == held
+
+
+@pytest.mark.skipif(os.name != "posix", reason="links as POSIX has them")
+@pytest.mark.parametrize("write", ["atomic_write_text", "write_new"])
+def test_nothing_is_written_through_a_link_that_lies_where_the_half_done_file_goes(write, tmp_path, patch_trinity_home):
+    import threading
+
+    from trinity_local import utils
+    other, path = tmp_path / "other.txt", patch_trinity_home / "made.json"
+    other.write_text("the user's")
+    patch_trinity_home.mkdir(exist_ok=True)
+    for name in (f".made.json.{os.getpid()}.{threading.get_ident()}", f"made.json.tmp.{os.getpid()}.{threading.get_ident()}"):
+        (patch_trinity_home / name).symlink_to(other)
+    getattr(utils, write)(path, "ours")
+    assert other.read_text() == "the user's" and path.read_text() == "ours"

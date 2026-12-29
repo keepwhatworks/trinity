@@ -93,8 +93,8 @@ class TestBannersAreNotSyntheses:
             a, 0, stdout=json.dumps(envelope), stderr=""))
         monkeypatch.setattr(CLIProvider, "_ensure_binary", lambda self: None)
         from trinity_local.config import ProviderConfig
-        cfg = ProviderConfig(name="claude", type="cli", enabled=True, label="Claude",
-                             command=["claude", "-p"], args=[], task_types=set())
+        cfg = ProviderConfig(name="claude", type="cli", enabled=True,
+                             command=["claude", "-p"], args=[])
         return CLIProvider(cfg)._run_command(["claude", "-p", "x"], Path("."))
 
     def test_claude_is_error_is_a_failed_run(self, monkeypatch):

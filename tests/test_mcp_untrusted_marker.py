@@ -30,7 +30,7 @@ def test_a_successful_result_is_marked(patch_trinity_home):
 
 
 def test_an_error_result_is_marked_too(patch_trinity_home):
-    res = _call("verify", {"criteria": [], "diff": "x"})
+    res = _call("verify", {"criteria": [], "diff": "x", "cwd": "/"})
     assert res.isError and _marked(res), "a refusal can carry model text as well"
     assert '"ok": false' in res.content[0].text
 

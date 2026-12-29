@@ -463,7 +463,7 @@ def test_antigravity_notice_still_stripped_from_the_prompt_text(tmp_path):
 
 def _session(messages, **kw):
     return SessionRecord(
-        provider="claude", session_id="s1", source_path="/tmp/s1", native_id="s1",
+        provider="claude", session_id="s1", source_path="/tmp/s1",
         messages=messages, **kw,
     )
 
@@ -554,16 +554,15 @@ def test_an_unanswered_prompt_does_not_get_the_next_ones_answer(tmp_path):
     assert [(t.following_assistant_text, t.model) for t in turns] == [("", None), ("the second answer", "m2")]
 
 
-def test_a_summary_of_thinking_and_a_limit_notice_are_no_answers(tmp_path):
+def test_a_limit_notice_is_no_answer(tmp_path):
     turns = list(iter_prompt_turns(_session([
         SessionMessage(role="user", text="first question"),
-        SessionMessage(role="assistant", text="Thinking about it", raw_type="reasoning", model="m"),
         SessionMessage(role="assistant", text="the answer", model="m"),
         SessionMessage(role="user", text="second question"),
         SessionMessage(role="assistant", text="You've hit your session limit \u00b7 resets 2:10pm (America/New_York)", model="m"),
         SessionMessage(role="user", text="try that again please")])))
     assert [t.following_assistant_text for t in turns] == ["the answer", "", ""]
-    assert turns[2].preceding_assistant_text == "the answer"
+    assert turns[2].preceding_assistant_text == "", "nor is the answer before the notice what they replied to"
 
 
 def test_an_error_entry_does_not_name_the_model(tmp_path):

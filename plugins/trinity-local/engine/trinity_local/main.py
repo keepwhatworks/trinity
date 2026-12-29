@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from collections.abc import Callable, Coroutine
 from collections.abc import Iterable
+from pathlib import Path
 from types import ModuleType
+from typing import Any, TextIO, cast
 
 
 CORE_COMMAND_MODULES = (
@@ -48,12 +51,13 @@ def _iter_command_modules() -> Iterable[ModuleType]:
             yield module
 
 
-def _load_mcp_runner():
+def _load_mcp_runner() -> Callable[[], Coroutine[Any, Any, None]]:
     module_path = _module_path("mcp_server")
     module = _import_optional(module_path)
     if module is None:
         raise SystemExit("error: MCP server support is not available in this checkout.")
-    return module.run_stdio_server
+    runner: Callable[[], Coroutine[Any, Any, None]] = module.run_stdio_server
+    return runner
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -93,7 +97,7 @@ USER_FACING_COMMANDS = (
 )
 
 
-def _hide_non_canonical_from_help(subparsers: argparse._SubParsersAction) -> None:
+def _hide_non_canonical_from_help(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Suppress non-canonical subparsers from `--help` output without
     dropping them from the live argparse surface.
 
@@ -147,7 +151,7 @@ def _retired_notice(argv: list[str]) -> str | None:
     return None
 
 
-def _record_verb_use(args) -> None:
+def _record_verb_use(args: argparse.Namespace) -> None:
     """Append one line to ~/.trinity/analytics/verb_uses.jsonl per CLI invocation.
 
     WHY THIS EXISTS. 61 subcommands are registered and 6 are advertised. Deciding
@@ -165,22 +169,53 @@ def _record_verb_use(args) -> None:
     """
     try:
         import json as _json
-        from .config import _home_path, trinity_home
-        from .utils import now_iso
+        from .config import trinity_home
+        from .state_paths import analytics_dir
+        from .utils import append_private_line, now_iso
         verb = getattr(args, "command", None)
-        # `install --check` says it changes nothing, and `uninstall` must not make the folder it finds missing.
-        if not verb or getattr(args, "check", False) or (verb == "uninstall" and not _home_path().is_dir()):
+        # `install --check` and `uninstall` without --yes say that they change nothing, and `uninstall --yes` must not
+        # make the folder it finds missing.
+        if not verb or getattr(args, "check", False) or (
+                verb == "uninstall" and not (getattr(args, "yes", False) and trinity_home().is_dir())):
             return
-        d = trinity_home() / "analytics"
-        d.mkdir(parents=True, exist_ok=True)
-        with (d / "verb_uses.jsonl").open("a", encoding="utf-8") as f:
-            f.write(_json.dumps({"at": now_iso(), "verb": str(verb)}) + "\n")
+        append_private_line(analytics_dir() / "verb_uses.jsonl", _json.dumps({"at": now_iso(), "verb": str(verb)}))
     except Exception:
         pass
 
 
+class _Shown:
+    """Where a command prints. Trinity uses no terminal code of its own, so one in the text is a model's, a transcript's
+    or a file's, and is left out here for every command: a lab can write it as \\u001b in its JSON, past any cleaning
+    of what it sent."""
+
+    def __init__(self, to: TextIO) -> None:
+        self._to = to
+
+    def write(self, text: str) -> int:
+        from .utils import for_terminal
+        return self._to.write(for_terminal(text))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._to, name)
+
+
 def main() -> None:
+    import contextlib
     import sys
+    out, err = (cast(TextIO, _Shown(s)) if s else s for s in (sys.stdout, sys.stderr))      # None where a program was started without one
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        _main()
+
+
+def _main() -> None:
+    import io
+    import sys
+
+    # A character the terminal cannot show (LANG=C, a Windows code page) is written as its code. The encoding stays as it
+    # is, and MCP opens its own streams.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, _Shown) and isinstance(stream._to, io.TextIOWrapper):
+            stream._to.reconfigure(errors="backslashreplace")
 
     # Intercept a retired CLI verb BEFORE argparse: a stale scheduler still invoking it should exit 0 with a
     # pointer to the replacement, not crash-loop under a KeepAlive agent.
@@ -205,8 +240,13 @@ def main() -> None:
         from .telemetry import _resolve_app_version
         print(f"trinity-local {_resolve_app_version()}")
         return
-    from .config import choose_config
-    choose_config(getattr(args, "config", None))
+    from .config import ConfigError, choose_config
+    named = getattr(args, "config", None)
+    # `config --init` makes it. The MCP server starts all the same and says so in its answers: an agent sees no stderr.
+    if named and args.command != "config" and not args.mcp and not Path(named).expanduser().is_file():
+        sys.stderr.write(f"trinity-local: --config names {named}, and there is no such file\n")
+        raise SystemExit(2)
+    choose_config(named)
 
     from .children import stop_on_signals
     stop_on_signals(die=bool(args.mcp))
@@ -234,8 +274,9 @@ def main() -> None:
     _record_verb_use(args)
     try:
         rc = args.handler(args)
-    except OSError as exc:    # a missing file, a home that cannot be written: the message names the path
-        sys.stderr.write(f"trinity-local {args.command}: {exc}\n")
+    except (OSError, ConfigError) as exc:    # a missing file, a home that cannot be written: the message names the path
+        from .utils import in_words
+        sys.stderr.write(f"trinity-local {args.command}: {in_words(exc)}\n")
         raise SystemExit(1) from None
     except KeyboardInterrupt:
         raise SystemExit(130) from None

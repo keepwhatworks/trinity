@@ -7,6 +7,7 @@ reruns are the production path, not mocks.
 """
 from __future__ import annotations
 
+import itertools
 import subprocess
 import sys
 from pathlib import Path
@@ -75,7 +76,7 @@ def test_a_red_test_still_stops_whatever_the_measurement(repo):
     assert out["triage"] == "STOP" and out["kernel"]["relevant"] is True
 
 
-def test_relevance_stays_declared_when_nothing_can_be_measured(repo):
+def test_relevance_stays_declared_when_nothing_can_be_measured(repo, monkeypatch):
     cwd, diff = repo
     tests_only = "".join("diff --git " + s for s in diff.split("diff --git ")[1:] if s.startswith("a/tests/"))
     out = verify([_crit("t_old", "test_old.py")], tests_only, "", cwd, run_panel=False)
@@ -88,6 +89,8 @@ def test_relevance_stays_declared_when_nothing_can_be_measured(repo):
     assert out["kernel"]["relevance_basis"] == "declared" and out["unverified"] == ["t_none"]
     bare = "".join(ln for ln in diff.splitlines(keepends=True) if not ln.startswith("diff --git "))
     assert verify([_crit("t_none", "test_none.py")], bare, "", cwd, run_panel=False)["unverified"] == ["t_none"]
+    monkeypatch.setattr("trinity_local.differential.which_on_runtime_path", lambda name: None)
+    assert "git" in verify([_crit("t_none", "test_none.py")], stale, "", cwd, run_panel=False)["differential"]["reason"]
 
 
 def test_switched_off_it_does_not_run(repo):
@@ -200,3 +203,27 @@ def test_outside_git_the_copy_is_made_again(tmp_path):
                               ("t", f"{PY} -c 'import calc; assert calc.add(None, 3) == 3'")], diff, tmp_path)
     assert m["status"] == {"made": "not_loaded", "t": "detects"}, m
     assert not (tmp_path / "flag").exists()
+
+
+@pytest.mark.parametrize("ends", itertools.product(("green", "failed", "timeout"), repeat=2))
+def test_a_run_that_was_cut_off_settles_nothing(repo, monkeypatch, ends):
+    """The test runs with the change, without it, and without the changed file. What is said of it rests only on runs
+    that came to an end: a cut-off one says "timeout", whichever it was."""
+    runs = iter(("green", *ends))
+    monkeypatch.setattr(differential, "_run", lambda *a, **k: next(runs))
+    cwd, diff = repo
+    said = differential.measure([("t", "true")], diff, cwd)["status"]["t"]
+    rests_on = ends[:1] if ends[0] != "green" else ends         # green without the change: is the file read at all?
+    assert (said == "timeout") == ("timeout" in rests_on), (ends, said)
+    if "timeout" not in rests_on:
+        assert said == {("failed",): "detects", ("green", "failed"): "vacuous", ("green", "green"): "not_loaded"}[rests_on]
+
+
+@pytest.mark.parametrize("statuses", [c for n in (1, 2, 3) for c in itertools.combinations(("detects", "no_load", "vacuous", "not_loaded", "timeout", "not_reproduced"), n)],
+                         ids="+".join)
+def test_what_the_undone_runs_say_about_relevance(statuses):
+    """One test that depends on the change is enough. Without one, a test seen not to depend on it says no; a run that
+    settled nothing leaves what the caller declared."""
+    ids = [str(i) for i in range(len(statuses))]
+    got = differential.relevance([{"id": i, "green": True} for i in ids], set(ids), {"ran": True, "status": dict(zip(ids, statuses, strict=True))})
+    assert got is (True if {"detects", "no_load"} & {*statuses} else False if {"vacuous", "not_loaded"} & {*statuses} else None)

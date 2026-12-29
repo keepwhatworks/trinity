@@ -70,7 +70,7 @@ def triggers(diff: str) -> dict[str, list[str]]:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["--range"] and len(argv) == 2 and not argv[1].startswith("-"):
-        r = subprocess.run(["git", "diff", argv[1]], capture_output=True, text=True)
+        r = subprocess.run(["git", "diff", argv[1]], capture_output=True, text=True, check=False)
         if r.returncode != 0:
             print(f"security gate: git diff {argv[1]} failed: {r.stderr.strip()[:200]}")
             return 2

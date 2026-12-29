@@ -19,6 +19,8 @@ from trinity_local import mcp_server
 
 
 def _call(monkeypatch, exc) -> str:
+    """What a call that fails with `exc` says. What any call adds when the code on disk has changed is tested below, on its own."""
+    monkeypatch.setattr(mcp_server, "_running_stale_notice", lambda: None)
     async def boom(name, arguments):
         raise exc
     monkeypatch.setattr(mcp_server, "_dispatch_tool", boom)

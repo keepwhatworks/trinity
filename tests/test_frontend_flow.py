@@ -78,7 +78,8 @@ class TestPlanCommand:
         opened = []
         monkeypatch.setattr("trinity_local.commands.council.open_path", lambda p: opened.append(p) or True)
         monkeypatch.setattr("trinity_local.commands.council.run_council", lambda **k: seen.update(k) or SimpleNamespace(
-            review_path=page, outcome_path=patch_trinity_home / "o.json", outcome=SimpleNamespace(council_run_id="council_x")))
+            review_path=page, outcome_path=patch_trinity_home / "o.json", outcome=SimpleNamespace(council_run_id="council_x",
+                                                                                                        member_results=[], metadata={})))
         handle_council_launch(_args(open_browser=True))
         raw = json.loads((patch_trinity_home / "prompt_bundles" / f"{seen['bundle'].bundle_id}.json").read_text())
         assert raw["task_text"] == "Compare launch announcement drafts"
@@ -132,38 +133,29 @@ class TestCouncilFailureMetadata:
     ):
         # The chairman succeeds, so the outcome can be saved; this pins the members' failures.
         config = AppConfig(
-            max_turns=4,
-            notifications=False,
             providers={
                 "claude": ProviderConfig(
                     name="claude",
                     type="cli",
                     enabled=True,
-                    label="Claude",
                     command=["claude"],
                     args=[],
-                    task_types=set(),
                 ),
                 "antigravity": ProviderConfig(
                     name="antigravity",
                     type="cli",
                     enabled=True,
-                    label="Gemini",
                     command=["antigravity"],
                     args=[],
-                    task_types=set(),
                 ),
                 "codex": ProviderConfig(
                     name="codex",
                     type="codex",
                     enabled=True,
-                    label="Codex",
                     command=["codex"],
                     args=[],
-                    task_types=set(),
                 ),
             },
-            task_preferences={},
         )
         bundle = create_prompt_bundle(
             task_cluster_id="cluster_failure_case",

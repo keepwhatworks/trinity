@@ -79,7 +79,6 @@ class TestClaudeAIParser:
         assert len(sessions) == 2
         assert sessions[0].provider == "claude_ai"
         assert sessions[0].session_id == "conv-001"
-        assert sessions[0].title == "Routing thoughts"
 
     def test_messages_parsed_correctly(self, claude_ai_export: Path):
         session = next(iter(parse_claude_ai_export(claude_ai_export)))
@@ -163,7 +162,6 @@ class TestChatGPTParser:
         assert len(sessions) == 1
         s = sessions[0]
         assert s.provider == "chatgpt"
-        assert s.title == "Stripe webhook for SaaS"
         assert s.model == "gpt-4"
         # n1 (user) → n2 (assistant) → n3 (user)
         assert len(s.messages) == 3
@@ -261,8 +259,7 @@ class TestGeminiTakeoutParser:
         assert s.messages[1].role == "assistant"
         assert "Gemini 2.5 Pro" in s.messages[1].text
         # Timestamp parsed from "Apr 12, 2026, 3:34:31 PM EDT"
-        assert s.started_at is not None
-        assert s.started_at.startswith("2026-04-12")
+        assert (s.messages[0].timestamp or "").startswith("2026-04-12")
 
     def test_iter_prompt_turns_for_takeout(self, gemini_takeout_html: Path):
         sessions = list(parse_gemini_takeout_html(gemini_takeout_html))

@@ -22,6 +22,8 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | env UV_PRINT_QUIET=1 sh   # its own PATH notes would read as a to-do; we set PATH below
   # where uv's installer puts it, in its order
   PATH="${UV_INSTALL_DIR:+$UV_INSTALL_DIR:}${XDG_BIN_HOME:+$XDG_BIN_HOME:}${XDG_DATA_HOME:+$XDG_DATA_HOME/../bin:}$HOME/.local/bin:$PATH"; export PATH
+  command -v uv >/dev/null 2>&1 \
+    || { echo "could not install uv, which installs Trinity (see the error above). Install it from https://docs.astral.sh/uv, then run this again" >&2; exit 1; }
 fi
 
 if [ -n "${TRINITY_SOURCE:-}" ]; then
@@ -31,7 +33,7 @@ else
   if [ -z "$REF" ]; then
     # Fetch first, parse second: in a pipeline a failed curl would be masked and
     # reported as "no tag" instead of the real network / rate-limit error.
-    TAGS="$(curl -fsSL "https://api.github.com/repos/$REPO/tags")" \
+    TAGS="$(curl -fsSL "https://api.github.com/repos/$REPO/tags?per_page=100")" \
       || { echo "could not reach GitHub to find the newest Trinity release (see the error above); set TRINITY_REF=vX.Y.Z to skip the lookup" >&2; exit 1; }
     # Newest vMAJOR.MINOR.PATCH by numeric fields (plain POSIX sort; no `sort -V`).
     # One field a line first: a reply without line breaks gave only its last tag.
@@ -50,7 +52,7 @@ else
 fi
 
 echo "-> installing trinity-local (${REF:-local checkout})"
-uv tool install --quiet --force --python ">=3.10" "$SOURCE"
+uv tool install --quiet --force --python ">=3.11" "$SOURCE"
 
 BIN="$(uv tool dir --bin)"
 case ":$YOURS:" in

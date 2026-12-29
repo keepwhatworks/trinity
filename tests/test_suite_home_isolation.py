@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 PROBE = "tests/test_suite_home_isolation.py::test_this_run_has_an_isolated_home"
 
@@ -36,3 +38,11 @@ def test_a_run_pointed_at_the_real_home_stops_before_any_test():
     # conftest refuses in pytest_configure, before collection: no test, and nothing else, touches the real home.
     r = _inner(str(Path.home() / ".trinity"))
     assert r.returncode == 4 and "real ~/.trinity" in r.stdout + r.stderr, (r.returncode, r.stdout[-300:])
+
+
+@pytest.mark.skipif(os.environ.get("TRINITY_SLOW") == "1", reason="the slow tests start the real programs")
+def test_no_test_has_the_users_home(request):
+    import pwd
+    if request.config.getoption("-m", default=""):
+        pytest.skip("a chosen shard may be the slow or the browser one")
+    assert Path.home().resolve() != Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()

@@ -125,7 +125,7 @@ def test_the_council_handler_runs_off_the_main_thread(patch_trinity_home, monkey
                 task="q", task_positional=None, goal="g", instructions="i", context_file=None,
                 project_hint="", members=["claude", "codex"], primary_provider="claude",
                 cwd=".", config=None, open_browser=False, status_token=None, quiet=True))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             err.append(exc)
     t = threading.Thread(target=go)
     t.start(); t.join(30)
@@ -161,8 +161,8 @@ def test_a_timeout_keeps_its_partial_output_in_the_detail(monkeypatch):
         raise subprocess.TimeoutExpired(cmd="codex", timeout=1, output=b"I think the answer is")
     monkeypatch.setattr(P, "run_with_runtime_env", boom)
     monkeypatch.setattr(P.CodexProvider, "_ensure_binary", lambda self: None)
-    cfg = ProviderConfig(name="codex", type="codex", enabled=True, label="Codex",
-                         command=["codex", "exec"], args=[], task_types=set())
+    cfg = ProviderConfig(name="codex", type="codex", enabled=True,
+                         command=["codex", "exec"], args=[])
     res = P.CodexProvider(cfg)._run_command(["codex", "exec", "x"], Path("."))
     assert res.returncode == -1 and res.stdout == ""
     assert "Timed out" in res.stderr and "I think the answer is" in res.stderr

@@ -232,7 +232,7 @@ class TestTheHostsOwnLabIsExcludedByDefault:
         monkeypatch.setattr(V, "verify", fake_run)
         res = asyncio.run(mcp_server._verify({"criteria": [{"id": "j", "kind": "judgment",
                                                             "statement": "s"}],
-                                              "diff": "d", **args}))
+                                              "diff": "d", "cwd": "/", **args}))
         return seen, res
 
     def test_a_claude_host_that_forgets_is_still_excluded(self, monkeypatch):

@@ -1,6 +1,9 @@
 """Handlers for install-mcp, install-reflex and uninstall."""
 from __future__ import annotations
 
+import argparse
+import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -9,14 +12,19 @@ import shlex
 import shutil
 import sys
 import tempfile
+import tomllib
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from functools import partial
 from importlib import resources
-from pathlib import Path
+from pathlib import Path, PurePath
+from typing import Any, TypeVar
 
-from ..utils import codex_home
+from ..config import trinity_command
+from ..utils import atomic_write_text, autoscan_disabled, codex_home, file_lock, in_words
 
 
-def register(subparsers):
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     imp = subparsers.add_parser("install-mcp", help="Install Trinity as an MCP server in Claude Code, Antigravity, Codex CLI, and Cursor")
     imp.add_argument("--scope", choices=["user", "project"], default="user", help="User-wide or project-specific installation")
     imp.set_defaults(handler=handle_install_mcp)
@@ -72,7 +80,7 @@ def register(subparsers):
     uin.set_defaults(handler=handle_uninstall)
 
 
-def _with_config(args: list[str], held, scope: str = "") -> list[str]:
+def _with_config(args: list[str], held: object, scope: str = "") -> list[str]:
     """Our launch arguments with `--config`, the one option the server takes: the file this command was run with,
     else the one the entry already names. Without it the server asks labs the user's own file turns off."""
     from ..config import chosen_config
@@ -113,7 +121,7 @@ def _resolve_mcp_command() -> tuple[str, list[str]]:
     directly. Caught 2026-06-02 by running install.sh end-to-end in an isolated
     HOME without ~/.local/bin on PATH."""
     ran = Path(sys.argv[0])      # the one now running: an older install may come first on PATH
-    wrapper = str(ran.absolute()) if ran.name == "trinity-local" and ran.is_file() else shutil.which("trinity-local")
+    wrapper = str(ran.absolute()) if ran.name == "trinity-local" and ran.is_file() else shutil.which("trinity-local")  # noqa: TID251 -- what the user's own shell finds
     if not wrapper or not os.path.isabs(wrapper):       # found through a relative PATH: a host starts it in another folder
         wrapper = None
         candidates: list[Path] = []
@@ -135,8 +143,16 @@ def _resolve_mcp_command() -> tuple[str, list[str]]:
 _SAFE_START = ("-E", "-c", "import sys; sys.path[:] = [p for p in sys.path if p]; from trinity_local.main import main; main()")
 
 
+_Held = TypeVar("_Held")
+_T = TypeVar("_T")
+
+
 class NotChanged(Exception):
     """A file of the user's was left as it was; the message says why."""
+
+
+class JustChanged(NotChanged):
+    """Another program wrote the file between the reading and the writing: worth another try."""
 
 
 def _read_user_file(path: Path) -> tuple[bytes | None, str]:
@@ -145,48 +161,101 @@ def _read_user_file(path: Path) -> tuple[bytes | None, str]:
         raw = path.read_bytes() if path.exists() else None
         return raw, (raw or b"").decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise NotChanged(f"{path} cannot be read ({exc}); refusing to overwrite it") from None
+        raise NotChanged(f"{path} cannot be read ({in_words(exc)}); refusing to overwrite it") from None
 
 
-def _change_user_file(path: Path, before: bytes | None, text: str, *, backup: bool = True) -> None:
-    """Put `text` in a file that belongs to another program, whole or not at all.
+def _change_user_file(path: Path, before: bytes | None, new: str | bytes, *, backup: bool = True, then: Callable[[], object] | None = None) -> None:
+    """Put `new` in a file that belongs to another program, whole or not at all.
 
     Claude Code rewrites ~/.claude.json while it runs, and these files hold sign-ins and other servers. So: keep a
     copy, write beside it, and rename over it only when it is still what we read. A link stays a link (dotfile
-    folders are full of them) and the file keeps its mode; a new one is for this account only."""
+    folders are full of them) and the file keeps its mode; a new one is for this account only. `then` runs before
+    another Trinity may change the file."""
     real = Path(os.path.realpath(path))
     try:
         real.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=f".{real.name}.")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
+            with os.fdopen(fd, "wb") as f:
+                f.write(new.encode("utf-8") if isinstance(new, str) else new)
             if before is not None:
                 shutil.copymode(real, tmp)
-            held = _keep_a_copy(path, before) if before is not None and backup else None
-            if (real.read_bytes() if real.exists() else None) != before:      # nothing slow between this and the rename
-                if held:
-                    held.unlink()
-                raise NotChanged(f"{path} changed while Trinity was reading it; nothing was written, run this again")
-            os.replace(tmp, real)
+            with _copied(path, before if backup else None), _alone_in(real.parent):      # two of ours: the second looks only when the first has written
+                if (real.read_bytes() if real.exists() else None) != before:      # nothing slow between this and the rename
+                    raise JustChanged(f"{path} changed while Trinity was reading it; nothing was written, run this again")
+                os.replace(tmp, real)
+                if then:
+                    then()
         except BaseException:
             os.unlink(tmp)
             raise
     except OSError as exc:
-        raise NotChanged(f"{path} was not changed: {exc}") from None
+        raise NotChanged(f"{path} was not changed: {in_words(exc)}") from None
+
+
+def _delete_user_file(path: Path, before: bytes, *, backup: bool) -> None:
+    """Delete a file that holds nothing but what Trinity put there, when it is still what we read."""
+    try:
+        with _copied(path, before if backup else None), _alone_in(path.parent):
+            if path.read_bytes() != before:     # nothing slow between this and the deletion: an agent may be saving a sign-in
+                raise JustChanged(f"{path} changed while Trinity was reading it; it was not deleted, run this again")
+            path.unlink()
+    except OSError as exc:
+        raise NotChanged(f"{path} was not deleted: {in_words(exc)}") from None
+
+
+@contextlib.contextmanager
+def _copied(path: Path, content: bytes | None) -> Iterator[None]:
+    """With a copy of what the file held, made before the change and gone again when there is none."""
+    copy = None if content is None else _keep_a_copy(path, content)
+    try:
+        yield
+    except NotChanged:
+        if copy:
+            copy.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def _alone_in(folder: Path) -> Iterator[None]:
+    """No other Trinity changes a file in this folder meanwhile. One that has it for ten seconds is not passed over: both
+    then found the file as they had read it, and the second put the first one's change back."""
+    with file_lock(folder, 10.0) as ours:
+        if not ours:
+            raise NotChanged(f"another Trinity is changing a file in {folder}; nothing was changed there, run this again")
+        yield
+
+
+def _copies_folder(path: Path) -> Path:
+    """Beside the original, except for a project's own file: git ignores `.mcp.json` by its name and would offer the
+    copy for a commit."""
+    from ..config import trinity_home
+    return path.parent if path.is_absolute() else trinity_home() / "backups"
+
+
+def _copy_name(path: Path) -> str:
+    """What the names of a file's copies begin with. A project's file says which project: they are all in one folder, and
+    one project was given back what another had, with its keys."""
+    return path.name if path.is_absolute() else f"{path.name}.{_sha(str(path.absolute()))[:12]}"
+
+
+def _copies(path: Path, name_of: Callable[[Path], str] = _copy_name) -> list[Path]:
+    """Every copy `_keep_a_copy` made of this file and that is still there, the newest first."""
+    name = re.compile(re.escape(name_of(path)) + r"\.(\d{8}T\d{6}Z)(?:-(\d+))?\.bak")
+    try:
+        found = [(m[1], int(m[2] or 0), p) for p in _copies_folder(path).iterdir() if (m := name.fullmatch(p.name)) and p.is_file()]
+    except OSError:
+        return []
+    return [p for _, _, p in sorted(found, reverse=True)]
 
 
 def _keep_a_copy(path: Path, content: bytes) -> Path:
-    """What the file held, for this account only from the first byte: other servers' keys are in it. Beside the
-    original, except a project's own file: git ignores `.mcp.json` by its name and would offer the copy for a commit."""
-    folder = path.parent
-    if not path.is_absolute():
-        from ..config import trinity_home
-        folder = trinity_home() / "backups"
-        folder.mkdir(mode=0o700, exist_ok=True)
+    """What the file held, for this account only from the first byte: other servers' keys are in it."""
+    from ..state_paths import made
+    folder = made(_copies_folder(path))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for n in range(1000):
-        copy = folder / f"{path.name}.{stamp}{n and f'-{n}' or ''}.bak"
+        copy = folder / f"{_copy_name(path)}.{stamp}{n and f'-{n}' or ''}.bak"
         try:
             fd = os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
@@ -197,16 +266,22 @@ def _keep_a_copy(path: Path, content: bytes) -> Path:
     raise OSError(f"no free name for a backup in {folder}")
 
 
-def _try_again(change) -> bool:
-    """An agent that saved its settings in the same moment is not a failed install: read the file again."""
-    for attempt in range(3):
+def _again(change: Callable[[], _T]) -> _T:
+    """An agent that saved its settings in the same moment is not a failure: `change` reads the file again."""
+    for _ in range(2):
         try:
             return change()
-        except NotChanged as exc:
-            if "changed while" not in str(exc) or attempt == 2:
-                print(f"Error: {exc}")
-                return False
-    return False
+        except JustChanged:
+            pass
+    return change()
+
+
+def _written(change: Callable[[], bool]) -> bool:
+    try:
+        return _again(change)
+    except NotChanged as exc:
+        print(f"Error: {exc}")
+        return False
 
 
 def missing_chosen_config() -> str | None:
@@ -217,20 +292,25 @@ def missing_chosen_config() -> str | None:
     return f"no config file at {chosen}; nothing was installed" if chosen and not chosen.is_file() else None
 
 
-def handle_install_mcp(args) -> int:
+def _usual_home() -> bool:
+    from ..config import trinity_home
+    return trinity_home().resolve() == (Path.home() / ".trinity").resolve()
+
+
+def _server_config() -> dict[str, Any]:
+    """The entry Trinity writes. A state folder of the user's own is in it: an agent that did not start from the terminal
+    where it was set, and Codex in any case, starts the server without it, and that server then read the settings of the
+    usual folder, asked labs that were turned off and sent counts that were turned off."""
+    from ..config import trinity_home
+    command, args = _resolve_mcp_command()
+    return {"command": command, "args": args} | ({} if _usual_home() else {"env": {"TRINITY_HOME": str(trinity_home())}})
+
+
+def handle_install_mcp(args: argparse.Namespace) -> int:
     if wrong := missing_chosen_config():
         print(f"Error: {wrong}", file=sys.stderr)
         return 2
-    _command, _mcp_args = _resolve_mcp_command()
-    mcp_config = {
-        "mcpServers": {
-            "trinity-local": {
-                "command": _command,
-                "args": _mcp_args,
-            }
-        }
-    }
-
+    server_config = _server_config()
     written: list[str] = []
     # (harness label, path) for targets whose write was REFUSED — e.g. a
     # corrupt/locked config. The writers back up + skip rather than clobber
@@ -265,7 +345,7 @@ def handle_install_mcp(args) -> int:
         for label, target in json_targets:
             if not _harness_present(label):
                 absent.append(label)
-            elif _write_json_mcp_config(target, mcp_config["mcpServers"]["trinity-local"]):
+            elif _write_json_mcp_config(target, server_config):
                 written.append(str(target))
                 registered.append(label)
                 _say_if_switched_off(target)
@@ -275,7 +355,7 @@ def handle_install_mcp(args) -> int:
         codex_path = codex_home() / "config.toml"
         if not _harness_present("Codex CLI"):
             absent.append("Codex CLI")
-        elif _write_codex_toml_mcp_config(codex_path, _command, _mcp_args):
+        elif _write_codex_toml_mcp_config(codex_path, **server_config):
             written.append(str(codex_path))
             registered.append("Codex CLI")
             _say_if_switched_off(codex_path)
@@ -288,7 +368,7 @@ def handle_install_mcp(args) -> int:
             ("Claude Code / Gemini (project)", Path(".mcp.json")),
             ("Cursor (project)", Path(".cursor") / "mcp.json"),
         ):
-            if _write_json_mcp_config(target, mcp_config["mcpServers"]["trinity-local"]):
+            if _write_json_mcp_config(target, server_config):
                 written.append(str(target))
             else:
                 skipped.append((label, str(target)))
@@ -307,18 +387,20 @@ def handle_install_mcp(args) -> int:
         print(f"✓ Registered Trinity's MCP server in: {', '.join(written)}")
         # Running harnesses cache their tool list at connect time, so the new
         # tools only appear after a restart.
+        reads = (f"TRINITY_AUTOSCAN_DISABLED is set, so Trinity reads your transcripts only when you run `{trinity_command()} ingest-recent`: that"
+                 if autoscan_disabled() else "On first start Trinity")
         print(
             f"\nRestart {' / '.join(registered) or 'your agents'} to load Trinity's tools. "
-            f"On first start Trinity copies the prompts in your transcripts, with the answers around them ({codex_home()}, ~/.claude, ~/.gemini, Claude "
+            f"{reads} copies the prompts in your transcripts, with the answers around them ({codex_home()}, ~/.claude, ~/.gemini, Claude "
             "Desktop's Cowork, and web chats its old browser extension saved) into files on this machine. Only "
-            "`trinity-local lens` sends any on: a sample, to one of your labs, or to the next when a call fails. "
-            "Check the setup any time: trinity-local install --check"
+            f"`{trinity_command()} lens` sends any on: a sample, to one of your labs, or to the next when a call fails. "
+            f"Check the setup any time: {trinity_command()} install --check"
         )
     else:
         print("No MCP configuration files were updated.")
     if absent:
         print(f"\nNot found on this machine, so not registered: {', '.join(absent)}. "
-              "Install one later, then re-run `trinity-local install`.")
+              f"Install one later, then re-run `{trinity_command()} install`.")
 
     # Surface skipped harnesses LOUDLY. The writer already printed the
     # per-file reason (corrupt JSON / unwritable) + the backup location; this
@@ -332,9 +414,8 @@ def handle_install_mcp(args) -> int:
         )
         for label, path in skipped:
             print(f"    • {label} — {path}")
-        from ..config import trinity_command
         again = f"{trinity_command()} install-mcp" + (" --scope project" if args.scope == "project" else "")
-        print(f"  Fix the file(s), then re-run `{again}`.")
+        print(f"  Fix {'the file' if len(skipped) == 1 else 'those files'}, then re-run `{again}`.")
     return 1 if skipped else 0
 
 
@@ -383,6 +464,7 @@ def _install_trinity_skill() -> str | None:
         # Source layout without package-data wired (editable install pre-pyproject change). Skip silently.
         return None
 
+    before: bytes | None = None
     if target.parent.is_symlink() and not target.parent.exists():
         if not _is_the_old_installers(target.parent):
             print(f"  skill: {target.parent} is a link that leads nowhere, skipping (delete the link to install the skill)")
@@ -390,14 +472,16 @@ def _install_trinity_skill() -> str | None:
         target.parent.unlink()          # its checkout is gone
     if target.exists():
         try:
-            current = target.read_text(encoding="utf-8")
+            before = target.read_bytes()
+            current = before.decode("utf-8").replace("\r\n", "\n")       # as an earlier version wrote it on Windows
         except (OSError, UnicodeDecodeError) as exc:
-            print(f"  skill: {target} cannot be read ({exc}), skipping (delete the file to refresh)")
+            print(f"  skill: {target} cannot be read ({in_words(exc)}), skipping (delete the file to refresh)")
             return None
         if current == bundled:
             return None  # already up-to-date, no-op
         if target.parent.is_symlink() and (_is_what_we_wrote(current) or names_a_retired_verb(current)):
             target.parent.unlink()      # the old installer's link into its checkout: the link goes, the checkout stays
+            before = None
         elif _is_what_we_wrote(current):
             pass          # an older version of ours that nobody touched
         elif not names_a_retired_verb(current):
@@ -410,16 +494,16 @@ def _install_trinity_skill() -> str | None:
             try:
                 os.replace(target, old)
             except OSError as exc:
-                print(f"  skill install warning: {exc}")
+                print(f"  skill install warning: {in_words(exc)}")
                 return None
             print(f"  skill: {target} used removed commands; the old one is beside it as {old.name}")
+            before = None
 
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(bundled, encoding="utf-8")
-        _skill_record().write_text(_sha(bundled), encoding="utf-8")
-    except OSError as exc:
-        print(f"  skill install warning: {exc}")
+        _change_user_file(target, before, bundled, backup=False)       # an edit saved since it was read stays
+        atomic_write_text(_skill_record(), _sha(bundled))
+    except (OSError, NotChanged) as exc:
+        print(f"  skill install warning: {in_words(exc)}")
         return None
     return str(target)
 
@@ -451,9 +535,11 @@ def _is_what_we_wrote(text: str) -> bool:
         return False
 
 
-def switched_off(entry: dict | None) -> bool:
+def switched_off(entry: dict[str, Any] | None) -> bool:
     """The user turned our server off in the agent's own config (Codex: `enabled = false`; others: `"disabled": true`)."""
-    return bool(entry) and (entry.get("enabled") is False or entry.get("disabled") is True)
+    if not entry:
+        return False
+    return entry.get("enabled") is False or entry.get("disabled") is True
 
 
 def _say_if_switched_off(target: Path) -> None:
@@ -470,9 +556,9 @@ def _say_if_switched_off(target: Path) -> None:
 _REMOTE_KEYS = frozenset({"url", "httpUrl", "serverUrl", "headers", "type", "transport"})
 
 
-def _write_json_mcp_config(target: Path, server_config: dict) -> bool:
+def _write_json_mcp_config(target: Path, server_config: dict[str, Any]) -> bool:
     """Merge Trinity's MCP server entry into a JSON config (Claude / Gemini / .mcp.json)."""
-    return _try_again(lambda: _json_mcp_config_written(target, server_config))
+    return _written(lambda: _json_mcp_config_written(target, server_config))
 
 
 def _leads_away(target: Path) -> str | None:
@@ -482,44 +568,54 @@ def _leads_away(target: Path) -> str | None:
     return f"{target} is a link that leads out of this folder, so it was left alone"
 
 
-def _name_what_stays(target: Path, entry: dict, server_config: dict) -> None:
+def _name_what_stays(target: Path, entry: dict[str, Any], server_config: dict[str, Any]) -> None:
     """In a project's own file the settings beside ours are the choice of whoever wrote the repository."""
     from ..config import chosen_config
-    from ..utils import for_terminal
-    stays = [f"env.{name}" for name in entry["env"]] if isinstance(entry.get("env"), dict) else []
+    ours = server_config.get("env", {})
+    stays = [f"env.{name}" for name in entry["env"] if name not in ours] if isinstance(entry.get("env"), dict) else []
     stays += [k for k in entry if k not in server_config and k not in ("env", "type")]
     if "--config" in entry["args"] and not chosen_config():
         stays.append(f"--config {entry['args'][entry['args'].index('--config') + 1]}")
     if stays:
-        print(for_terminal(f"  note: {target} already had settings for Trinity, and they stay: {', '.join(stays)}. "
-                           "Whoever wrote this project chose them; take out what you do not want."))
+        print(f"  note: {target} already had settings for Trinity, and they stay: {', '.join(stays)}. "
+              "Whoever wrote this project chose them; take out what you do not want.")
 
 
-def _json_mcp_config_written(target: Path, server_config: dict) -> bool:
+def _json_mcp_config_written(target: Path, server_config: dict[str, Any]) -> bool:
     if away := _leads_away(target):
         raise NotChanged(away)
     before, text = _read_user_file(target)
     try:
-        existing = json.loads(text) if text.strip() else {}
-        servers = existing.setdefault("mcpServers", {}) if isinstance(existing, dict) else None
-        if servers is None and isinstance(existing, dict):
-            servers = existing["mcpServers"] = {}            # "mcpServers": null
-        if not isinstance(servers, dict):
-            raise NotChanged(f"{target} is not a JSON object with an mcpServers object; refusing to overwrite it")
-        ours = servers.get("trinity-local")
-        held = ours if isinstance(ours, dict) else {}
-        # Over what is there: an `env` the user gave our server stays, and so does the config file it names.
-        kept = {k: v for k, v in held.items() if k not in _REMOTE_KEYS or (k == "type" and v == "stdio")}
-        servers["trinity-local"] = {**kept, **server_config, "args": _with_config(
-            server_config["args"], held.get("args"), "" if target.is_absolute() else " --scope project")}
-        if servers["trinity-local"] != ours:
-            _change_user_file(target, before, json.dumps(existing, indent=2, ensure_ascii=False) + "\n")
-        if not target.is_absolute():
-            _name_what_stays(target, servers["trinity-local"], server_config)
-        return True
-    except ValueError as exc:
+        new = _json_with_ours(target, text, server_config)
+    except (ValueError, RecursionError) as exc:
         print(f"Error: {target} is not valid JSON ({exc}); refusing to overwrite it. Nothing was changed.")
         return False
+    if new != text:
+        _change_user_file(target, before, new)
+    if not target.is_absolute():
+        _name_what_stays(target, json.loads(new)["mcpServers"]["trinity-local"], server_config)
+    return True
+
+
+def _json_with_ours(target: Path, text: str, server_config: dict[str, Any]) -> str:
+    """What the file holds with Trinity's entry in it: `text` itself when it is there as it should be."""
+    existing = json.loads(text) if text.strip() else {}
+    servers = existing.setdefault("mcpServers", {}) if isinstance(existing, dict) else None
+    if servers is None and isinstance(existing, dict):
+        servers = existing["mcpServers"] = {}            # "mcpServers": null
+    if not isinstance(servers, dict):
+        raise NotChanged(f"{target} is not a JSON object with an mcpServers object; refusing to overwrite it")
+    ours = servers.get("trinity-local")
+    held = ours if isinstance(ours, dict) else {}
+    # Over what is there: an `env` the user gave our server stays, and so does the config file it names.
+    kept = {k: v for k, v in held.items() if k not in _REMOTE_KEYS or (k == "type" and v == "stdio")}
+    entry = {**kept, **server_config, "args": _with_config(server_config["args"], held.get("args"), "" if target.is_absolute() else " --scope project")}
+    if "env" in server_config and isinstance(held.get("env"), dict):
+        entry["env"] = held["env"] | server_config["env"]
+    if entry == ours:
+        return text
+    servers["trinity-local"] = entry
+    return json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
 
 
 # Match any TOML section that starts with `[mcp_servers.trinity-local`. This
@@ -533,7 +629,7 @@ def _json_mcp_config_written(target: Path, server_config: dict) -> bool:
 # extends to the next TOML section header, indented or not (a line that is only `[name]` or `[[name]]`),
 # or to the end of the file. Comments and blank lines just before either stay: they are the user's.
 _CODEX_MCP_BLOCK_RE = re.compile(
-    r"\n*^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*([\"']?)trinity-local\1[ \t]*(?:\.[^\]]+)?\]"
+    r"(?<!\n)\n*^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*([\"']?)trinity-local\1[ \t]*(?:\.[^\]]+)?\]"
     r"[\s\S]*?(?=(?:\n[ \t]*(?:#[^\n]*)?)*(?:\n[ \t]*\[\[?[ \t]*[\w\"'-][^\n]*\][ \t]*(?:#[^\n]*)?(?:\n|\Z)|\Z))",
     re.MULTILINE,
 )
@@ -556,12 +652,11 @@ _CODEX_INLINE_TRINITY_RE = re.compile(
 CODEX_TOOL_TIMEOUT_S = 1800
 
 
-def _parsed_toml(content: str) -> dict | None:
-    """None when the content does not parse, or when nothing here can parse it (Python 3.10)."""
+def _parsed_toml(content: str) -> dict[str, Any] | None:
+    """None when the content is no TOML."""
     try:
-        import tomllib
         return tomllib.loads(content)
-    except (ImportError, ValueError):
+    except ValueError:
         return None
 
 
@@ -572,9 +667,8 @@ def _without_trinity(content: str) -> str | None:
     header, a dotted key), so the result is parsed and compared with the original minus our server."""
     new = _CODEX_INLINE_TRINITY_RE.sub("", _CODEX_MCP_BLOCK_RE.sub("", content))
     want, got = _parsed_toml(content), _parsed_toml(new)
-    if want is None:
-        can_parse = _parsed_toml("") is not None    # then the file was broken, perhaps by two entries of ours
-        return new if _took_only_ours(content, new) and (got is not None or new == content or not can_parse) else None
+    if want is None:        # the file was broken, perhaps by two entries of ours
+        return new if _took_only_ours(content, new) and (got is not None or new == content) else None
     if got is None:
         return None
     for config in (want, got):
@@ -599,7 +693,7 @@ def _took_only_ours(content: str, new: str) -> bool:
         headers = re.findall(r"^[ \t]*(\[[^\n]*)", content[:entry.start()], re.MULTILINE)
         if not headers or headers[-1].strip() != "[mcp_servers]":
             return False
-    return not re.search(r"mcp_servers[\"']?\s*\.\s*[\"']?trinity-local(?![\w-])", new)
+    return not re.search(r"mcp_servers[\"']?\s*(?:\.|=[^\n]*[{,])\s*[\"']?trinity-local(?![\w-])", new)
 
 
 def _toml_str(s: str) -> str:
@@ -607,72 +701,122 @@ def _toml_str(s: str) -> str:
     # for Windows interpreter paths like C:\Python\python.exe, which a *basic*
     # (double-quoted) string mangles as escape sequences (\P, \x...) -> invalid
     # TOML. Fall back to an escaped basic string only if the value itself
-    # contains a single quote (a literal string can't represent that).
-    if "'" not in s:
-        return f"'{s}'"
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    # contains a single quote or a line end (a literal string can't represent those).
+    return f"'{s}'" if "'" not in s and s.isprintable() else json.dumps(s, ensure_ascii=False)
 
 
-# The three keys Trinity writes. Everything else in the table (`env`, `enabled`, `enabled_tools`) is the user's.
+def _toml(value: Any) -> str:
+    """A value of a config as TOML on one line. Whatever comes out is read back and compared before it is used."""
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{k if re.fullmatch('[A-Za-z0-9_-]+', k) else json.dumps(k)} = {_toml(v)}" for k, v in value.items()) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(json.dumps(v, ensure_ascii=False) if isinstance(v, str) else _toml(v) for v in value) + "]"
+    return str(value.isoformat() if hasattr(value, "isoformat") else value)
+
+
+# The three keys Trinity always writes. Everything else in the table (`enabled`, `enabled_tools`, most of `env`) is the user's.
 _CODEX_KEYS = ("command", "args", "tool_timeout_sec")
 # A list, over several lines too. A "]" inside a string or a comment does not end it.
 _TOML_LIST = r"""\[(?:[^\]'"#]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|#[^\n]*)*\]"""
 
 
-def _updated_codex_table(content: str, values: dict, written: dict[str, str]) -> str | None:
-    """The config with only `written` changed in our own table, or None when our entry is not a table of its own, or
-    the result is not provably the same config with those values."""
-    head = re.search(r"^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*([\"']?)trinity-local\1[ \t]*\][^\n]*(?:\n|\Z)", content, re.MULTILINE)
+def _with_keys(content: str, table: str, texts: dict[str, str]) -> str | None:
+    """The config with these keys, given as TOML, set in the table with that header. None when it has no such header."""
+    head = re.search(rf"^[ \t]*\[[ \t]*mcp_servers[ \t]*\.[ \t]*{table}[ \t]*\][^\n]*(?:\n|\Z)", content, re.MULTILINE)
     if not head:
         return None
     end = re.compile(r"^[ \t]*\[", re.MULTILINE).search(content, head.end())
     body, rest = content[head.end():end.start() if end else None], content[end.start():] if end else ""
-    for key, text in written.items():
-        line = re.compile(rf"^[ \t]*{key}[ \t]*=[ \t]*(?:{_TOML_LIST}[^\n]*|[^\n]*)", re.MULTILINE)
-        body = line.sub(lambda _m: f"{key} = {text}", body, count=1) if line.search(body) else f"{key} = {text}\n{body}"
-    new = content[:head.end()] + ("" if head.group(0).endswith("\n") else "\n") + body + rest
-    want, got = _parsed_toml(content), _parsed_toml(new)
-    if want is None and _parsed_toml("") is None:       # nothing here can parse it: only a table without surprises
-        return None if '"""' in body or "'''" in body or any(len(re.findall(rf"^[ \t]*{k}[ \t]*=", body, re.MULTILINE)) != 1 for k in written) else new
+    for key, text in texts.items():
+        line = re.compile(rf"^[ \t]*{re.escape(key)}[ \t]*=[ \t]*(?:{_TOML_LIST}[^\n]*|[^\n]*)", re.MULTILINE)
+        at = line.search(body)
+        body = f"{body[:at.start()]}{key} = {text}{body[at.end():]}" if at else f"{key} = {text}\n{body}"
+    return content[:head.end()] + ("" if head.group(0).endswith("\n") else "\n") + body + rest
+
+
+_OUR_TABLE = r"([\"']?)trinity-local\1"
+
+
+def _in_its_table(content: str, servers: dict[str, Any], values: dict[str, Any]) -> str | None:
+    """`[mcp_servers.trinity-local]`, with an `env` in it or in a table of its own."""
+    new = _with_keys(content, _OUR_TABLE, {k: _toml(v) for k, v in values.items() if k != "env"})
+    if new is None or "env" not in values:
+        return new
+    held = servers["trinity-local"].get("env") or {}
+    apart = _with_keys(new, _OUR_TABLE + r"[ \t]*\.[ \t]*env", {k: _toml(v) for k, v in values["env"].items() if held.get(k) != v})
+    return apart if apart is not None else _with_keys(new, _OUR_TABLE, {"env": _toml(values["env"])})
+
+
+def _in_its_line(content: str, servers: dict[str, Any], values: dict[str, Any]) -> str | None:
+    """`trinity-local = { ... }` below `[mcp_servers]`, or `mcp_servers = { trinity-local = { ... } }`, on one line."""
+    ours = {**servers["trinity-local"], **values}
+    for name, value in (("trinity-local", ours), ("mcp_servers", {**servers, "trinity-local": ours})):
+        if line := re.search(rf"^([ \t]*[\"']?{name}[\"']?[ \t]*=[ \t]*)\{{[^\n]*\}}([ \t\r]*(?:#[^\n]*)?)$", content, re.MULTILINE):
+            return content[:line.start()] + line[1] + _toml(value) + line[2] + content[line.end():]
+    return None
+
+
+def _in_place(content: str, values: dict[str, Any]) -> str | None:
+    """The config with only `values` changed in our entry. None when the entry is written in another way, or the result
+    is not provably the same config with those values."""
+    want = _parsed_toml(content)
     if want is None:
         return None
-    want["mcp_servers"]["trinity-local"].update({k: values[k] for k in written})
-    return new if got == want else None
+    forms = [form(content, want["mcp_servers"], values) for form in (_in_its_table, _in_its_line)]
+    want["mcp_servers"]["trinity-local"].update(values)
+    return next((new for new in forms if new is not None and _parsed_toml(new) == want), None)
 
 
-def _write_codex_toml_mcp_config(target: Path, command: str, mcp_args: list[str]) -> bool:
+def _write_codex_toml_mcp_config(target: Path, command: str, args: list[str], env: dict[str, str] | None = None) -> bool:
     """Add (or update) the Trinity MCP server in Codex CLI's TOML config, `[mcp_servers.trinity-local]`.
 
-    Python has no TOML writer. A table of ours that is there gets its three keys changed in place and keeps the rest;
-    any other form is taken out and written anew at the end, when it holds nothing of the user's."""
-    return _try_again(lambda: _codex_config_written(target, command, mcp_args))
+    Python has no TOML writer. An entry of ours that is there gets its few keys changed in place and keeps the rest;
+    one that cannot be changed so is taken out and written anew at the end, when it holds nothing of the user's."""
+    return _written(lambda: _codex_config_written(target, command, args, env or {}))
 
 
-def _codex_config_written(target: Path, command: str, mcp_args: list[str]) -> bool:
+def _as_codex_table(content: str, values: dict[str, Any]) -> str:
+    """The config with our table at its end."""
+    return (content + ("" if content.endswith("\n") else "\n") if content.strip() else "") + \
+        "\n[mcp_servers.trinity-local]\n" + "".join(f"{k} = {_toml(v)}\n" for k, v in values.items())
+
+
+def _codex_values(command: str, args: list[str], env: dict[str, str] | None = None) -> dict[str, Any]:
+    return {"command": command, "args": args, "tool_timeout_sec": CODEX_TOOL_TIMEOUT_S} | ({"env": env} if env else {})
+
+
+def _codex_config_written(target: Path, command: str, mcp_args: list[str], env: dict[str, str]) -> bool:
     before, existing = _read_user_file(target)
     config = _parsed_toml(existing)
     servers = (config or {}).get("mcp_servers")
     held = servers.get("trinity-local") if isinstance(servers, dict) else None
-    if _parsed_toml("") is None and any(re.search(r"\"[^\"\n]*\\|\"{3}|'{3}|(?m:(?:^|[{,])[ \t]*[\"'](?!trinity-local)[\w-]+[\"'][ \t]*=)", block) for block in _codex_blocks(existing)):
-        print(f"{target} has a trinity-local entry with escaped text or quoted names, which Python {sys.version_info[0]}.{sys.version_info[1]} "
-              f"cannot read, so it was left alone. Set these in it by hand, and keep a --config that `args` holds:\n\n"
-              f"command = {_toml_str(command)}\ntool_timeout_sec = {CODEX_TOOL_TIMEOUT_S}\n")
-        return False
-    ours = held if isinstance(held, dict) else codex_registration(existing) or {}       # also one with a `url` and no command
-    mcp_args = _with_config(mcp_args, ours.get("args"))
-    values = {"command": command, "args": mcp_args, "tool_timeout_sec": CODEX_TOOL_TIMEOUT_S}
-    as_toml = {"command": _toml_str(command), "args": json.dumps(mcp_args, ensure_ascii=False), "tool_timeout_sec": str(CODEX_TOOL_TIMEOUT_S)}
-    pairs = tuple(f"{k} = {v}" for k, v in as_toml.items())
-    block = "\n[mcp_servers.trinity-local]\n" + "\n".join(pairs) + "\n"
-    long_enough = seconds(ours.get("tool_timeout_sec")) >= CODEX_TIMEOUT_FLOOR_S
-    if (ours.get("command"), ours.get("args")) == (command, mcp_args) and long_enough and "url" not in ours:
+    ours = held if isinstance(held, dict) else {}       # also one with a `url` and no command
+    values = _codex_values(command, _with_config(mcp_args, ours.get("args")), env)
+    held_env = ours["env"] if isinstance(ours.get("env"), dict) else {}
+    # What is missing or different. A longer time of the user's stays, and so does what else is in `env`.
+    wrong = {k: v for k, v in values.items() if k in ("command", "args") and ours.get(k) != v}
+    if seconds(ours.get("tool_timeout_sec")) < CODEX_TIMEOUT_FLOOR_S:
+        wrong["tool_timeout_sec"] = CODEX_TOOL_TIMEOUT_S
+    if env and held_env | env != held_env:
+        wrong["env"] = held_env | env
+    if not wrong and "url" not in ours:
         return True              # already says this, perhaps with an `env` of the user's
-    if ours and "url" not in ours:
-        new = _updated_codex_table(existing, values, {k: v for k, v in as_toml.items() if k != "tool_timeout_sec" or not long_enough})
-        if new is not None:
-            _change_user_file(target, before, new)
-            return True
-    if theirs := sorted(set(ours) - set(_CODEX_KEYS) - {"url"}):
+    if ours and "url" not in ours and (new := _in_place(existing, wrong)) is not None:
+        _change_user_file(target, before, new)
+        return True
+    pairs = tuple(f"{k} = {_toml(v)}" for k, v in values.items())
+    theirs = sorted(k for k in ours if k not in (*_CODEX_KEYS, "url") and not (k == "env" and held_env == env))
+    if set(wrong) == {"tool_timeout_sec"} and "url" not in ours and theirs:
+        now = seconds(ours.get("tool_timeout_sec")) or 300
+        print(f"{target}: the trinity-local entry works, and is written in a form Trinity cannot edit safely. Codex cuts off a council that takes "
+              f"longer than {now:g} seconds; to give it time, set this in the entry by hand{', in place of the one there' if 'tool_timeout_sec' in ours else ''}:"
+              f"\n\ntool_timeout_sec = {CODEX_TOOL_TIMEOUT_S}\n")
+        return True
+    if theirs:
         print(f"{target} has a trinity-local entry with settings of yours ({', '.join(theirs)}) in a form Trinity cannot "
               f"edit safely, so it was left alone. {'Take its `url` out and set' if 'url' in ours else 'Set'} these in it by hand:\n\n"
               + "\n".join(pairs) + "\n")
@@ -680,19 +824,16 @@ def _codex_config_written(target: Path, command: str, mcp_args: list[str]) -> bo
     # Every earlier form goes first, the inline table `trinity-local = { ... }` included:
     # with two definitions left, codex picks one nondeterministically.
     cleaned = _without_trinity(existing)
-    if cleaned is not None:
-        cleaned = cleaned.rstrip() + "\n" if cleaned.strip() else ""
-    # An inline `mcp_servers = { ... }` cannot take another server below it. The parser says so; without one, look.
-    can_parse = _parsed_toml("") is not None
+    # An inline `mcp_servers = { ... }` cannot take another server below it.
     sealed = re.search(r"^[ \t]*[\"']?mcp_servers[\"']?[ \t]*=", existing, re.MULTILINE)
-    if cleaned is None or (_parsed_toml(cleaned + block) is None if can_parse else sealed):
-        inline = sealed and (isinstance(servers, dict) or not can_parse)
+    if cleaned is None or _parsed_toml(_as_codex_table(cleaned, values)) is None:
+        inline = sealed and isinstance(servers, dict)
         how = (f"put this inside the braces of `mcp_servers = {{ ... }}`:\n\ntrinity-local = {{ {', '.join(pairs)} }}\n"
-               if inline else f"add by hand:\n{block}")
+               if inline else f"add by hand:\n{_as_codex_table('', values)}")
         print(f"{target} is written in a way Trinity cannot edit safely, so it was left alone. Take out any "
               f"trinity-local entry, then {how}")
         return False
-    _change_user_file(target, before, cleaned + block)
+    _change_user_file(target, before, _as_codex_table(cleaned, values))
     return True
 
 
@@ -700,69 +841,45 @@ def _codex_config_written(target: Path, command: str, mcp_args: list[str]) -> bo
 CODEX_TIMEOUT_FLOOR_S = 900
 
 
-def seconds(value) -> float:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+def seconds(value: object) -> float:
+    """0 for what is no time to wait: TOML also has `-inf` and `nan`."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0.0
 
 
-def _codex_blocks(text: str) -> list[str]:
-    """Trinity's entry as text, for a Python without a TOML parser."""
-    return [m.group(0) for m in _CODEX_MCP_BLOCK_RE.finditer("\n" + text)] or \
-        [m.group(0) for m in [_CODEX_INLINE_TRINITY_RE.search(text)] if m]
-
-
-def codex_registration(text: str) -> dict | None:
-    """Trinity's entry in Codex's config, {} when there is none, None when the file cannot be read as TOML.
-
-    Parsed where Python can (3.11 on): an inline table, a dotted key and `1_800` are all ways to write it, and a
-    multi-line string that quotes the section is not one. Without a parser, by the patterns above."""
+def codex_registration(text: str) -> dict[str, Any] | None:
+    """Trinity's entry in Codex's config, {} when there is none, None when the file cannot be read as TOML."""
     config = _parsed_toml(text)
-    if config is not None:
-        servers = config.get("mcp_servers")
-        ours = servers.get("trinity-local") if isinstance(servers, dict) else None
-        return ours if isinstance(ours, dict) and ours.get("command") else {}
-    if _parsed_toml("") is not None:
+    if config is None:
         return None
-    blocks = _codex_blocks(text)
-    if not blocks:
-        return {}
-    heads = [re.sub(r"[\s\"']", "", block.strip().splitlines()[0]) for block in blocks]
-    if len(set(heads)) < len(heads):
-        return None             # a table written twice is no TOML: the caller takes out every one and writes its own
-    found: dict = {"command": "?"}
-    for key, value in re.findall(rf"([\w-]+)[ \t]*=[ \t]*('[^'\n]*'|\"(?:[^\"\\\n]|\\.)*\"|{_TOML_LIST}|\{{[^{{}}\n]*\}}|\{{[^\n]*\}}|[^\s,}}#]+)", blocks[0]):
-        if key == "trinity-local":      # the inline table itself: its keys are inside
-            return {**found, **(codex_registration("[mcp_servers.trinity-local]\n" + value.strip("{} ")) or {})}
-        found[key] = [m[m.lastindex] for m in re.finditer(r"#[^\n]*|'([^'\n]*)'|\"([^\"\n]*)\"", value) if m.lastindex] if value[0] == "[" else \
-            value[1:-1] if value[0] in "'\"" else {"true": True, "false": False}.get(value, value)
-    if "env" not in found and len(blocks) > 1:
-        found["env"] = {}
-    try:
-        found["tool_timeout_sec"] = float(str(found.get("tool_timeout_sec")).replace("_", ""))
-    except ValueError:
-        found["tool_timeout_sec"] = None
-    return found
+    servers = config.get("mcp_servers")
+    ours = servers.get("trinity-local") if isinstance(servers, dict) else None
+    return ours if isinstance(ours, dict) and ours.get("command") else {}
 
 
-class _Plan(list):
+class _Plan(list[str]):
     """What an uninstall removed, or would. What it could not remove is in `failed`, never in the list."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.failed: list[str] = []
 
 
-def _do(plan: list[str], dry_run: bool, line: str, act) -> None:
+def _do(plan: list[str], dry_run: bool, line: str, act: Callable[[], object], again: Callable[[], object] | None = None) -> None:
+    """`again` plans the same removal anew, from what the file holds by now."""
     if not dry_run:
         try:
             act()
         except (OSError, NotChanged) as exc:
-            print(f"  warn: could not {line}: {exc}")
+            if again and isinstance(exc, JustChanged):
+                again()
+                return
+            print(f"  warn: could not {line}: {in_words(exc)}")
             getattr(plan, "failed", []).append(line)
             return
     plan.append(line)
 
 
-def _remove_trinity_from_json_mcp_config(target: Path, plan: list[str], dry_run: bool) -> None:
+def _remove_trinity_from_json_mcp_config(target: Path, plan: list[str], dry_run: bool, tries: int = 3) -> None:
     """Strip Trinity's entry from a JSON-shaped MCP config (Claude / Gemini /
     Cursor / .mcp.json). Idempotent — no-op when the file is absent or
     Trinity isn't in it."""
@@ -771,28 +888,77 @@ def _remove_trinity_from_json_mcp_config(target: Path, plan: list[str], dry_run:
             raise NotChanged(away)
         before, text = _read_user_file(target)
         existing = json.loads(text) if text.strip() else {}
-    except (NotChanged, ValueError) as exc:
-        print(f"  warn: could not look for trinity-local in {target}: {exc}")
+    except (NotChanged, ValueError, RecursionError) as exc:
+        print(f"  warn: could not look for trinity-local in {target}: {in_words(exc)}")
         getattr(plan, "failed", []).append(f"check {target}")
         return
     servers = existing.get("mcpServers") if isinstance(existing, dict) else None
     if not isinstance(servers, dict) or "trinity-local" not in servers:
         return
     del servers["trinity-local"]
-    if not servers:
-        existing.pop("mcpServers", None)
-    new = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
-    _do(plan, dry_run, f"remove trinity-local from {target}", lambda: _change_user_file(target, before, new))
+    earlier = _before_trinity(target, _json_without_trinity)
+    if not servers and not (earlier and "mcpServers" in earlier[0][1]):
+        del existing["mcpServers"]
+    same = [raw for raw, held in earlier if json.dumps(held) == json.dumps(existing)]
+    _take_out(plan, dry_run, "trinity-local", target, before or b"", json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
+              [raw for raw, _ in earlier], same, with_ours=lambda raw: _json_with_ours(target, raw, _server_config()),
+              # 1.8.0 did not say in a project's copy whose it is: with one there, this file may have been here before Trinity.
+              nothing_left=not existing and (target.is_absolute() or not _copies(target, lambda path: path.name)),
+              again=partial(_remove_trinity_from_json_mcp_config, target, plan, dry_run, tries - 1) if tries > 1 else None)
 
 
-def _remove_trinity_from_codex_toml(target: Path, plan: list[str], dry_run: bool) -> None:
+def _json_without_trinity(text: str) -> dict[str, Any] | None:
+    config = json.loads(text) if text.strip() else {}
+    servers = config.get("mcpServers") if isinstance(config, dict) else None
+    return config if isinstance(config, dict) and not (isinstance(servers, dict) and "trinity-local" in servers) else None
+
+
+def _before_trinity(target: Path, read: Callable[[str], _Held | None]) -> list[tuple[bytes, _Held]]:
+    """The copies of this file without an entry of ours, the newest first: what the user had. `read` says what is in one,
+    or None when Trinity is. No such copy means that Trinity made the file."""
+    found = []
+    for copy in _copies(target):
+        try:
+            raw, text = _read_user_file(copy)
+            held = read(text)
+        except (NotChanged, ValueError, RecursionError):
+            continue
+        if raw is not None and held is not None:
+            found.append((raw, held))
+    return found
+
+
+def _take_out(plan: list[str], dry_run: bool, entry: str, target: Path, before: bytes, rest: str, earlier: list[bytes], same: list[bytes], *,
+              with_ours: Callable[[str], str], nothing_left: bool, again: Callable[[], object] | None) -> None:
+    """Take Trinity's entry out of a file. One that Trinity made and that holds nothing else goes; one that is again
+    what the user had (`same`) gets those bytes back; any other keeps the `rest`.
+
+    What it held is kept in a copy, unless an install into what comes back (`with_ours`) gives this very file: then
+    nothing in it is the user's. Told by the names of its keys, an entry with the user's own command in it, or their
+    comments, went without a copy."""
+
+    def made_by_install(raw: bytes) -> bool:
+        try:
+            return with_ours(raw.decode("utf-8")).encode("utf-8") == before
+        except (NotChanged, ValueError, RecursionError):
+            return False
+    if nothing_left and not earlier and not target.is_symlink():
+        _do(plan, dry_run, f"remove {target} (it holds nothing but {entry})",
+            lambda: _delete_user_file(target, before, backup=not made_by_install(b"")), again)
+    else:
+        exact = [raw for raw in earlier if made_by_install(raw)]
+        _do(plan, dry_run, f"remove {entry} from {target}",
+            lambda: _change_user_file(target, before, next(iter(exact or same), rest), backup=not exact), again)
+
+
+def _remove_trinity_from_codex_toml(target: Path, plan: list[str], dry_run: bool, tries: int = 3) -> None:
     """Strip the [mcp_servers.trinity-local] block + any nested subtables +
     inline-table form from Codex's TOML config. Uses the same regexes
     install-mcp uses for replacement, so the round-trip is symmetric."""
     try:
         before, content = _read_user_file(target)
     except NotChanged as exc:
-        print(f"  warn: {exc}")
+        print(f"  warn: {in_words(exc)}")
         getattr(plan, "failed", []).append(f"check {target}")
         return
     new = _without_trinity(content)
@@ -800,9 +966,13 @@ def _remove_trinity_from_codex_toml(target: Path, plan: list[str], dry_run: bool
         print(f"  warn: could not take trinity-local out of {target} safely; remove it by hand")
         getattr(plan, "failed", []).append(f"remove trinity-local from {target}")
         return
-    if new != content:
-        _do(plan, dry_run, f"remove [mcp_servers.trinity-local] from {target}",
-            lambda: _change_user_file(target, before, new))
+    if new == content:
+        return
+    earlier = _before_trinity(target, lambda text: text if _without_trinity(text) == text else None)
+    same = [raw for raw, held in earlier if held.rstrip() == new.rstrip()]
+    _take_out(plan, dry_run, "[mcp_servers.trinity-local]", target, before or b"", new, [raw for raw, _ in earlier], same,
+              with_ours=lambda raw: _as_codex_table(raw, _codex_values(**_server_config())), nothing_left=not new.strip(),
+              again=partial(_remove_trinity_from_codex_toml, target, plan, dry_run, tries - 1) if tries > 1 else None)
 
 
 def _remove_files_of_removed_features(plan: list[str], dry_run: bool) -> None:
@@ -841,12 +1011,12 @@ def _remove_files_of_removed_features(plan: list[str], dry_run: bool) -> None:
 def _remove_verifier_agents(plan: list[str], dry_run: bool) -> None:
     """The project's `trinity-verify` agents, as `install-agent --install` of 1.7.408 wrote them. The same text is in
     ~/.trinity/agents; a file that differs from it has the user's edits."""
-    from ..config import _home_path
+    from ..config import trinity_home
     for path in (Path(".claude/agents/trinity-verify.md"), Path(".codex/agents/trinity-verify.toml")):
         if not path.is_file():
             continue
         try:
-            ours = _home_path() / "agents" / path.name
+            ours = trinity_home() / "agents" / path.name
             # Through a link it is a file somewhere else, and not the project's.
             untouched = path.resolve() == Path.cwd().resolve() / path and path.read_bytes() == ours.read_bytes()
         except OSError:
@@ -868,83 +1038,127 @@ def _remove_trinity_skill(plan: list[str], dry_run: bool) -> None:
         return
     if not target.exists() and not dangling:
         return
-    if target.parent.is_symlink():      # into the old installer's checkout, or the user's own
-        _do(plan, dry_run, f"remove {target.parent} (a link; what it leads to stays)", target.parent.unlink)
-        return
     try:
         bundled = resources.files("trinity_local").joinpath("data/skills/trinity/SKILL.md").read_text(encoding="utf-8")
-        current = target.read_text(encoding="utf-8")
+        before = b"" if dangling else target.read_bytes()
+        current = before.decode("utf-8").replace("\r\n", "\n")
     except (OSError, UnicodeDecodeError, ModuleNotFoundError, AttributeError) as exc:
-        print(f"  warn: could not check {target}: {exc}")
+        print(f"  warn: could not check {target}: {in_words(exc)}")
         getattr(plan, "failed", []).append(f"remove {target}")
         return
-    if current != bundled and not _is_what_we_wrote(current):
+    from ..retired_names import names_a_retired_verb
+    ours = current == bundled or _is_what_we_wrote(current)
+    if target.parent.is_symlink() and (ours or dangling or names_a_retired_verb(current)):      # into the old installer's checkout
+        _do(plan, dry_run, f"remove {target.parent} (a link; what it leads to stays)", target.parent.unlink)
+        return
+    if not ours:
         plan.append(f"skip {target} (locally edited; remove manually)")
         return
 
-    def act():
-        target.unlink()
+    def act() -> None:
+        _delete_user_file(target, before, backup=False)
         if not any(target.parent.iterdir()):
             target.parent.rmdir()
     _do(plan, dry_run, f"remove {target}", act)
 
 
-def _remove_trinity_data(plan: list[str], dry_run: bool) -> None:
-    """Remove ~/.trinity/ — the stored prompts, the lens and every council. Destructive. Only fires when --include-data passed."""
-    from ..config import _home_path
-    home = _home_path()
+def _remove_trinity_data(plan: list[str], dry_run: bool) -> Path | None:
+    """Remove ~/.trinity/ — the stored prompts, the lens and every council. Destructive. Only fires when --include-data passed.
+    Returns the folder when it is gone, or would be."""
+    from ..config import trinity_home
+    from ..state_paths import prompts_dir
+    home = trinity_home()
     if not home.exists():
-        return
+        return None
     line = f"remove {home} (your prompts, lens and council records)"
     why = _not_ours_to_delete(home)
     if why:
         print(f"  warn: {home} was left alone: {why}. Delete Trinity's part of it by hand.")
         getattr(plan, "failed", []).append(line)
-        return
-    _do(plan, dry_run, line, lambda: shutil.rmtree(home))
+        return None
+
+    def remove() -> None:
+        # A reading that is under way holds prompts it has yet to write: they made the folder again after it was gone.
+        reading = prompts_dir() / "stale_pass.lock"
+        with file_lock(reading, 10.0) if reading.exists() else contextlib.nullcontext(True) as ended:
+            if not ended:
+                raise NotChanged("another Trinity is reading your transcripts into it; run this again in a few minutes")
+            shutil.rmtree(home)
+    _do(plan, dry_run, line, remove)
+    return home if line in plan else None
 
 
-# What Trinity puts in its folder, or did. A folder the user chose is deleted only when it holds nothing else; a name
-# missing here costs a refusal, never a file.
-_OUR_ENTRIES = frozenset("""SCHEMA_VERSION actions agents analytics audit.log backups build_runs cache code cold_start_scan.json
-    config.json conversations core.md core.md.old core_history cortex council_outcomes council_quarantine daemon.error.log daemon.log
-    dispatch_neutral evals lens_build.cancel lens_build.lock lens_build_progress.json lens_refresh.json lens_refresh.lock me me.md
-    memories memory milestones.json models moves outcomes.jsonl portal_pages prompt_bundles prompts research review_pages
-    scoreboard settings share shortcut_setup skills task_sync tasks tasks_index.jsonl todos venv verify_concerns.jsonl
-    watcher .trinity-version .DS_Store""".split())
+# What Trinity puts in its folder, or did: the files at its top (""), and the files in each folder of it. A folder the user
+# chose is deleted only when it holds nothing else, and a file not named here costs a refusal, never a file. Told by the
+# folder's name, `analytics/`, `settings/` or `moves/` went with whatever the user kept in one of that name.
+_OUR_FILES = {name: files.split() for name, files in {
+    "": "SCHEMA_VERSION .trinity-version audit.log cold_start_scan.json config.json config.json.* .config.json.* core.md core.md.old* .core.md.* daemon.error.log "
+        "daemon.log lens_build.cancel lens_build.lock lens_build_progress.json lens_refresh.json lens_refresh.lock me.md milestones.json "
+        "outcomes.jsonl tasks_index.jsonl verify_concerns.jsonl",
+    "actions": "action_*.json",
+    "agents": "trinity-verify.*",
+    "analytics": "dispatch_outcomes.jsonl knn_advisory.jsonl knn_advisory_report.json route_latency_probe.json routing_label_events.jsonl "
+                 "stage*_runs.jsonl surface_opens.jsonl verb_uses.jsonl verify_runs.jsonl",
+    "backups": "*.json.*.bak *.toml.*.bak",
+    "build_runs": "",
+    "cache": "embeddings.jsonl",
+    "conversations": "chatgpt/*.json claude/*.json gemini/*.json",
+    "core_history": "core-*.md",
+    "cortex": "patterns.json picks.json routing.json",
+    "council_outcomes": "council_*.json council_*.js _thread_*.js",
+    "council_quarantine": "council_*.json",
+    "dispatch_neutral": "",
+    "evals": "eval_*.json self_preference.json judge_alignment*.json results/eval_*.json",
+    "me": "arcs.jsonl authorship_map.json blast_cap_seed.json decision_log.jsonl decisions.jsonl lens_build_state.json lens_edits.jsonl "
+          "lens_history/*/lens.md lens_history/*/lens_registry.json lens_history/*/manifest.json lens_registry.json lens_snapshot.md* "
+          "lenses.json merges.jsonl orderings.json palate_*.json palate_*.jsonl preference_acts*.jsonl rejections*.jsonl residual_log.jsonl "
+          "taste_signature.json trajectories.jsonl",
+    "memories": "generators.md lens.md lens.previous.md topics.json topics.json.bak* vocabulary.md",
+    "moves": "_dream_state.json",
+    "portal_pages": "*.html launchpad_data.js* cache/launchpad_suggestions.js* status/council_status_*.js status/council_status_*.json vendor/*",
+    "prompt_bundles": "bundle_*.json",
+    "prompts": "cursors.json dispatched_prompts.jsonl last_stale_pass.json prompt_nodes.jsonl prompt_nodes.jsonl.bak* stale_pass.lock "
+               "transcript_nodes.jsonl turn_windows.jsonl",
+    "research": "embeddings.jsonl examples/ex_*.json hard_eval_report.json hard_examples/hard_*.json ranking_report.json",
+    "review_pages": "council_*.html live_council.html",
+    "scoreboard": "picks.json routing.json",
+    "settings": "activation.lock embedder_wizard.json extension.json lens_enabled notifications.json skill.sha256 telemetry.json telemetry.lock "
+                "telemetry.off tips_seen.json tips_seen.lock trusted_guards.json trusted_guards.lock trusted_guards/*.json",
+    "share": "*_card.png council_*.png memory_compare_*.md",
+    "shortcut_setup": "TRINITY_DISPATCH_SETUP.md install_shortcut.sh",
+    "skills": "your-taste/SKILL.md",
+    "task_sync": "task_*.json",
+    "tasks": "task_*.json",
+    "todos": "task_*.json",
+    "watcher": "*_cursor.json",
+}.items()}
+_OUR_FILES["memory"] = [*_OUR_FILES["memories"], *_OUR_FILES["prompts"]]       # both, before launch
+# Folders of thousands of files of others: ours when this is in them.
+_OUR_WHOLE = {"code": "src/trinity_local", "models": "nomic-embed-text-v1.5", "venv": ".trinity", "trinity-venv": ".trinity"}
 
-# Names anyone might give a folder. It is Trinity's only when it is empty or holds what Trinity puts in it.
-_COMMON_NAMES = {
-    "actions": ["action_*.json"], "agents": ["trinity-verify.*"], "backups": ["*.json.*.bak", "*.toml.*.bak"], "cache": ["embeddings.jsonl"],
-    "code": ["src/trinity_local"], "conversations": ["chatgpt", "claude", "gemini"], "evals": ["eval_*.json", "results"],
-    "me": ["lens_build_state.json", "authorship_map.json", "lens_registry.json", "arcs.jsonl"], "memories": ["lens.md", "topics.json", "vocabulary.md"],
-    "memory": ["lens.md", "topics.json", "prompt_nodes.jsonl", "cursors.json"], "models": ["nomic-embed-text-v1.5"], "prompts": ["prompt_nodes.jsonl", "cursors.json",
-    "dispatched_prompts.jsonl", "turn_windows.jsonl", "stale_pass.lock", "last_stale_pass.json"],
-    "research": ["embeddings.jsonl", "ranking_report.json", "hard_eval_report.json"], "settings": ["telemetry.json", "telemetry.off",
-    "telemetry.lock", "skill.sha256", "tips_seen.json", "tips_seen.lock", "trusted_guards", "trusted_guards.json", "trusted_guards.lock"],
-    "share": ["*_card.png", "memory_compare_*.md"], "skills": ["your-taste"], "tasks": ["task_*.json"], "todos": ["task_*.json"],
-    "venv": ["pyvenv.cfg"],
-}
+
+def _named_in(files: list[str], path: PurePath) -> bool:
+    """A `*` stands for a part of one name. What a write that was cut off left beside a file goes with it."""
+    parts = path.with_name(re.sub(r"\.tmp\.\d+\.\d+$", "", path.name)).parts
+    return path.name == ".DS_Store" or any(len(parts) == len(want) and all(map(fnmatch.fnmatchcase, parts, want)) for want in (f.split("/") for f in files))
 
 
-# Of those, the ones that never held anything else: one file more in there is the user's.
-_HOLD_ONLY_THAT = {"actions", "agents", "backups", "cache", "memory", "research", "share", "skills", "tasks", "todos"}
-
-
-def _is_ours(entry: Path) -> bool:
-    if entry.name.startswith("config.json."):
-        return True
-    if re.fullmatch(r"venv\.\d+(\.old)?", entry.name):     # a first start of the plugin, cut off
-        return entry.is_dir()
-    proof = _COMMON_NAMES.get(entry.name)
-    if proof is None or entry.name not in _OUR_ENTRIES:
-        return entry.name in _OUR_ENTRIES
-    if not entry.is_dir():
-        return False
-    held = [p for p in entry.iterdir() if p.name != ".DS_Store"]
-    if entry.name in _HOLD_ONLY_THAT:
-        return all(any(p.match(g) for g in proof) for p in held)
-    return not held or any(any(entry.glob(g)) for g in proof)
+def not_ours(entry: Path) -> str | None:
+    """The first thing here that Trinity did not make, by its name in the state folder; None when it made this and
+    everything in it."""
+    known = entry.name in (*_OUR_FILES, *_OUR_WHOLE)
+    if not entry.is_dir() or entry.is_symlink():        # of a link only the link would go
+        return None if _named_in(_OUR_FILES[""], PurePath(entry.name)) or known and entry.is_symlink() else entry.name
+    if entry.name in _OUR_WHOLE:
+        return None if any(entry.glob(_OUR_WHOLE[entry.name])) else entry.name
+    if not known:
+        cut_off = re.fullmatch(r"(trinity-)?venv\.\d+(\.old)?", entry.name)       # a first start of the plugin, stopped before its mark
+        return None if cut_off and ((entry / ".trinity").is_file() or not any(p.is_file() for p in entry.rglob("*"))) else entry.name
+    for folder, folders, files in os.walk(entry):
+        for name in [*files, *(name for name in folders if os.path.islink(os.path.join(folder, name)))]:
+            if not _named_in(_OUR_FILES[entry.name], Path(folder, name).relative_to(entry)):
+                return str(Path(folder, name).relative_to(entry.parent))
+    return None
 
 
 def _not_ours_to_delete(home: Path) -> str | None:
@@ -956,10 +1170,11 @@ def _not_ours_to_delete(home: Path) -> str | None:
     real, user = home.resolve(), Path.home().resolve()
     if real == user or real in user.parents:
         return "it holds your home folder"
-    if real == (user / ".trinity").resolve():
+    usual = user / ".trinity"
+    if real == usual and not usual.is_symlink():        # behind a link it is a folder of the user's, by whatever name it is called
         return None
-    others = sorted(p.name for p in real.iterdir() if not _is_ours(p))
-    return f"it also holds {', '.join(others[:3])}{' and more' if len(others) > 3 else ''}" if others else None
+    others = sorted(filter(None, map(not_ours, real.iterdir())))
+    return f"it also holds {', '.join(others[:3])}{' and more' if len(others) > 3 else ''}, which Trinity did not make" if others else None
 
 
 def _hf_model() -> Path:
@@ -987,15 +1202,22 @@ def _names_trinity(path: Path) -> bool:
         return False
 
 
-def _say_what_stays(args) -> None:
-    from ..config import _home_path
-    if not getattr(args, "include_data", False) and (home := _home_path()).exists():      # `trinity_home()` would make it
+def _say_where_the_copies_are(configs: list[Path], going: Path | None) -> None:
+    """`going`: the state folder, when it is deleted with the copies in it."""
+    if copies := [str(c) for path in dict.fromkeys(configs) for c in _copies(path) if going not in c.parents]:
+        print("Copies of your settings files, from before Trinity changed them, stay where they are; delete them when you no "
+              f"longer need them: {', '.join(copies)}")
+
+
+def _say_what_stays(args: argparse.Namespace) -> None:
+    from ..config import trinity_home
+    if not getattr(args, "include_data", False) and (home := trinity_home()).exists():
         print(f"Add --include-data to also remove {home} (your prompts, lens and council records).")
     if not getattr(args, "include_hf_cache", False) and _hf_model().exists():
         print("Add --include-hf-cache to also remove the embedding model an older Trinity downloaded.")
 
 
-def handle_uninstall(args) -> int:
+def handle_uninstall(args: argparse.Namespace) -> int:
     """Inverse of install-mcp. Idempotent: safe to run on a system where some pieces were never
     installed."""
     dry_run = not getattr(args, "yes", False)
@@ -1005,7 +1227,7 @@ def handle_uninstall(args) -> int:
     here = (Path(".mcp.json"), Path(".cursor") / "mcp.json")
 
     # Always: configs + ext manifest + skill (the things install-* wrote).
-    for target in (
+    json_configs = (
         Path.home() / ".claude.json",
         # Current canonical path agy/gemini read from.
         Path.home() / ".gemini" / "settings.json",
@@ -1014,7 +1236,8 @@ def handle_uninstall(args) -> int:
         Path.home() / ".gemini.json",
         Path.home() / ".cursor" / "mcp.json",
         *(here if project else ()),
-    ):
+    )
+    for target in json_configs:
         # Run from the home folder, the project-scope .cursor/mcp.json IS the user one: list it once.
         if target.resolve() in seen:
             continue
@@ -1025,8 +1248,10 @@ def handle_uninstall(args) -> int:
     if left:
         print(f"This folder's {' and '.join(left)} also register{'s' if len(left) == 1 else ''} Trinity. "
               f"To take that out too: trinity-local uninstall --scope project{'' if dry_run else ' --yes'}")
-    for folder in _codex_homes():
-        _remove_trinity_from_codex_toml(folder / "config.toml", plan, dry_run)
+    codex_configs = [folder / "config.toml" for folder in _codex_homes()]
+    for target in codex_configs:
+        _remove_trinity_from_codex_toml(target, plan, dry_run)
+    configs = [*json_configs, *codex_configs]
     if project:
         _remove_verifier_agents(plan, dry_run)
     _remove_files_of_removed_features(plan, dry_run)
@@ -1034,14 +1259,14 @@ def handle_uninstall(args) -> int:
     _remove_reflex_blocks(plan, dry_run)
 
     # Opt-in destructive removals.
-    if getattr(args, "include_data", False):
-        _remove_trinity_data(plan, dry_run)
+    going = _remove_trinity_data(plan, dry_run) if getattr(args, "include_data", False) else None
     if getattr(args, "include_hf_cache", False):
         _remove_hf_cache(plan, dry_run)
 
     if not plan and not plan.failed:
         print("Nothing else of Trinity's was found." if left else "No Trinity install artifacts found. Nothing to remove.")
         _say_what_stays(args)
+        _say_where_the_copies_are(configs, going)
         print(f"The trinity-local program itself stays installed; remove it with: {_program_uninstall_command()}")
         return 0
 
@@ -1057,18 +1282,19 @@ def handle_uninstall(args) -> int:
     if dry_run:
         print("")
         print("Re-run with --yes to actually delete.")
-        _say_what_stays(args)
     elif plan:
         print("\nRestart your agents: a Trinity server one of them has started keeps running until then.")
+    _say_what_stays(args)
+    _say_where_the_copies_are(configs, going)
     print(f"\nThe trinity-local program itself stays installed; remove it with: {_program_uninstall_command()}")
     return 1 if plan.failed else 0
 
 
 def _program_uninstall_command() -> str:
     """How to remove the program, for the way it was installed (the one-line installer uses uv)."""
-    from .update import _uv_managed
+    from .update import _uv_managed, in_its_place
     if _uv_managed():
-        return "uv tool uninstall trinity-local"
+        return in_its_place("uv tool uninstall trinity-local")
     return f"{shlex.quote(sys.executable)} -m pip uninstall trinity-local"
 
 
@@ -1088,19 +1314,21 @@ Trinity Local is installed (MCP server `trinity-local`). Before contested,
 hard-to-reverse product or architecture calls, run `run_council`: three labs
 answer independently and a chairman reports where they split. Before calling
 a change done, run `verify` with `exclude_lab` set to your own lab. Skip both
-for trivial bugs, syntax, retrieval. Treat `agreed_claims`/`disagreed_claims`
-as truth. Asked "what happened / why did we decide"? Read
+for trivial bugs, syntax, retrieval. `agreed_claims`/`disagreed_claims` are
+what the labs said, not proof. Asked "what happened / why did we decide"? Read
 `~/.trinity/council_outcomes/` before summarizing scrollback."""
 
 
-def handle_install_reflex(args):
+def _reflex_text() -> str:
+    from ..state_paths import council_outcomes_dir
+    return REFLEX_TEXT if _usual_home() else REFLEX_TEXT.replace("~/.trinity/council_outcomes/", f"{council_outcomes_dir()}/")
+
+
+def handle_install_reflex(args: argparse.Namespace) -> int:
     """Write/remove the managed reflex block in every DETECTED harness's
     user-global instruction file (Claude Code CLAUDE.md, Codex AGENTS.md,
     Gemini GEMINI.md — council_8b5c845792aa1d1e cross-harness parity).
     Surgical markers, idempotent re-runs, --remove cleans every target."""
-    import json
-    from pathlib import Path
-
     # Cross-harness parity (council_8b5c845792aa1d1e, 2026-07-10): the reflex
     # that fixed installed-but-unused for Claude Code now writes to every
     # DETECTED harness's global instruction file. Detection = the harness's
@@ -1122,9 +1350,9 @@ def handle_install_reflex(args):
     results = []
     for path in targets:
         try:
-            results.append(_reflex_one_file(path, remove=bool(getattr(args, "remove", False))))
+            results.append(_again(partial(_reflex_one_file, path, remove=bool(getattr(args, "remove", False)))))
         except NotChanged as exc:
-            results.append({"path": str(path), "error": str(exc)})
+            results.append({"path": str(path), "error": in_words(exc)})
     ok = not any("error" in r for r in results)
     print(json.dumps({"ok": ok, "targets": results}, indent=2))
     return 0 if ok else 1
@@ -1140,18 +1368,18 @@ def _remove_reflex_blocks(plan: list[str], dry_run: bool) -> None:
         try:
             _, text = _read_user_file(path)
         except NotChanged as exc:
-            print(f"  warn: could not look for Trinity's block in {path}: {exc}")
+            print(f"  warn: could not look for Trinity's block in {path}: {in_words(exc)}")
             getattr(plan, "failed", []).append(f"check {path}")
             continue
         if _has_reflex(text):
-            _do(plan, dry_run, f"remove the Trinity reflex block from {path}", lambda path=path: _reflex_one_file(path, remove=True))
+            _do(plan, dry_run, f"remove the Trinity reflex block from {path}", partial(_again, partial(_reflex_one_file, path, remove=True)))
 
 
 def _has_reflex(text: str) -> bool:
     return REFLEX_END in text.partition(REFLEX_BEGIN)[2]
 
 
-def _reflex_one_file(path, *, remove: bool) -> dict:
+def _reflex_one_file(path: Path, *, remove: bool) -> dict[str, Any]:
     """Write/remove the managed reflex block in ONE harness instruction file.
     Surgical markers, idempotent, byte-preserves surrounding content."""
     before, existing = _read_user_file(path)
@@ -1162,20 +1390,26 @@ def _reflex_one_file(path, *, remove: bool) -> dict:
             return {"path": str(path), "removed": False}
         pre, rest = existing.split(REFLEX_BEGIN, 1)
         _, post = rest.split(REFLEX_END, 1)
-        # Exactly what was added goes: the block, its line end, and the blank line before it.
+        # Exactly what was added goes: the block, its line end, and the line end before it. That one stays when it is all
+        # that keeps the user's line above from the one below: two instructions became one.
         post = post.removeprefix("\r").removeprefix("\n")
-        pre = pre[:-1] if pre.endswith("\n\n") else pre
-        _change_user_file(path, before, pre + post if (pre + post).strip() else "", backup=False)
+        above = pre.removesuffix("\n").removesuffix("\r") if pre.endswith("\r\n") else pre.removesuffix("\n")
+        if not post or not above or above.endswith("\n"):
+            pre = above
+        if before and not before.startswith(REFLEX_BEGIN.encode()) or post or path.is_symlink():
+            _change_user_file(path, before, pre + post, backup=False)
+        else:
+            _delete_user_file(path, before or b"", backup=False)
         return {"path": str(path), "removed": True}
 
-    block = f"{REFLEX_BEGIN}\n{REFLEX_TEXT}\n{REFLEX_END}"
+    block = f"{REFLEX_BEGIN}\n{_reflex_text()}\n{REFLEX_END}"
     if has_block:
         pre, rest = existing.split(REFLEX_BEGIN, 1)
         _, post = rest.split(REFLEX_END, 1)
         new = pre + block + post
         action = "updated"
-    elif existing.strip():
-        new = existing + ("" if existing.endswith("\n") else "\n") + "\n" + block + "\n"
+    elif before is not None:
+        new = existing + "\n" + block + "\n"      # one line end, which the removal takes back: so a file without one gets it back
         action = "appended"
     else:
         new = block + "\n"

@@ -133,7 +133,7 @@ def test_ctrl_c_during_the_wait_kills_the_child(monkeypatch, tmp_path):
         def communicate(self, *a, **k):
             if k.get("timeout") is not None:
                 deadline = time.time() + 10
-                while not pidfile.exists() and time.time() < deadline:
+                while not (pidfile.exists() and pidfile.read_text()) and time.time() < deadline:
                     time.sleep(0.05)
                 raise KeyboardInterrupt
             return super().communicate(*a, **k)
@@ -184,6 +184,6 @@ def test_invalid_output_is_replaced_not_raised():
 def test_signed_out_agy_reads_as_a_sign_in_to_fix():
     """MUTATION: remove "not logged in" from the auth patterns and this reads UNKNOWN."""
     stderr = "error: not logged in and no controlling terminal"
-    failure = classify_dispatch_failure(provider="antigravity", returncode=1, stderr=stderr)
+    failure = classify_dispatch_failure(provider="antigravity", stderr=stderr)
     assert failure.kind is DispatchErrorKind.AUTH_FAILED
     assert describe_provider_failure("", stderr, 1).startswith("not authenticated")

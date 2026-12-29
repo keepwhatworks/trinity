@@ -222,6 +222,7 @@ def test_an_opt_out_before_any_settings_exist_holds():
 def test_an_opt_out_writes_through_no_link(tmp_path, monkeypatch, raced):
     """`raced`: the link appears after the look at whether an opt-out is there."""
     outside = tmp_path / "outside"
+    T.made(T.telemetry_settings_dir())
     T._opt_out_path().symlink_to(outside)
     if raced:
         real, looks = T._opted_out, iter([False])

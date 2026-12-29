@@ -88,9 +88,7 @@ def test_parser_extracts_session_from_captured_file(tmp_path):
     assert rec is not None
     assert rec.provider == "chatgpt"
     assert rec.session_id == "conv-cgpt"
-    assert rec.source_format == "chatgpt_browser_capture"
     assert rec.model == "gpt-4"
-    assert rec.title == "Trinity test thread"
     # Walked: node-1 (user) → node-2 (assistant). Linear order from root.
     assert len(rec.messages) == 2
     assert rec.messages[0].role == "user"

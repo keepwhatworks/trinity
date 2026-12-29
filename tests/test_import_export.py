@@ -543,6 +543,15 @@ class TestExportVerb:
         (home / "prompts").mkdir()
         (home / "prompts" / "prompt_nodes.jsonl").write_text("{}\n", encoding="utf-8")
 
+        # The lens as versions before launch named it: `status` moves it no more, so it is looked for there, too.
+        old = tmp_path / "old"
+        old.mkdir()
+        (old / "me.md").write_text("# Lens\n", encoding="utf-8")
+        with monkeypatch.context() as m:
+            m.setenv("TRINITY_HOME", str(old))
+            assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "old.zip"))) == 0
+        assert zipfile.ZipFile(tmp_path / "old.zip").namelist() == ["me.md"] and _json.loads(capsys.readouterr().out)["files"] == 1
+
         out = tmp_path / "backup.zip"
         rc = import_export.handle_export(SimpleNamespace(out=str(out)))
         payload = _json.loads(capsys.readouterr().out)
@@ -575,13 +584,15 @@ class TestExportVerb:
     def test_a_failed_export_leaves_the_backup_you_have(self, tmp_path, monkeypatch, capsys):
         import zipfile
         self._home(tmp_path, monkeypatch)
-        (tmp_path / "b.zip").write_text("last month")
+        with zipfile.ZipFile(tmp_path / "b.zip", "w") as z:
+            z.writestr("lens", "last month")
+        before = (tmp_path / "b.zip").read_bytes()
 
         def full(*a, **k):
             raise OSError(28, "No space left on device")
         monkeypatch.setattr(zipfile.ZipFile, "write", full)
         assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 1
-        assert "No space left" in capsys.readouterr().err and (tmp_path / "b.zip").read_text() == "last month"
+        assert "No space left" in capsys.readouterr().err and (tmp_path / "b.zip").read_bytes() == before
         assert sorted(p.name for p in tmp_path.iterdir()) == ["b.zip", "home"]
 
     def test_the_archive_is_the_users_alone_and_two_at_once_get_two_names(self, tmp_path, monkeypatch, capsys):
@@ -619,6 +630,83 @@ class TestExportVerb:
         assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
         assert "core.md" in json.loads(capsys.readouterr().out)["links_left_out"]
         assert zipfile.ZipFile(tmp_path / "b.zip").namelist() == ["memories/lens.md"]
+
+
+    def test_an_archive_takes_the_place_of_an_archive_and_of_no_other_file(self, tmp_path, monkeypatch, capsys):
+        """`backup.zip` was a link to core.md, and the user's portrait became an archive of itself."""
+        import zipfile
+        home = self._home(tmp_path, monkeypatch)
+        (home / "core.md").write_text("my own words")
+        (tmp_path / "backup.zip").symlink_to(home / "core.md")
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "backup.zip"))) == 1
+        assert (home / "core.md").read_text() == "my own words" and "no zip archive" in (said := capsys.readouterr()).err and not said.out
+        (tmp_path / "drive").mkdir()
+        (tmp_path / "linked.zip").symlink_to(tmp_path / "drive" / "b.zip")
+        (tmp_path / "empty.zip").touch()
+        for name in ("linked.zip", "linked.zip", "empty.zip"):
+            assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / name))) == 0
+        assert (tmp_path / "linked.zip").is_symlink() and "core.md" in zipfile.ZipFile(tmp_path / "drive" / "b.zip").namelist()
+
+    def test_an_old_date_and_a_half_written_lens_stop_no_export(self, tmp_path, monkeypatch, capsys):
+        import zipfile
+        home = self._home(tmp_path, monkeypatch)
+        os.utime(home / "memories" / "lens.md", (0, 0))
+        half = home / "memories" / "lens.md.tmp.123.456"
+        half.write_text("# Le")
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
+        told = json.loads(capsys.readouterr().out)
+        assert zipfile.ZipFile(tmp_path / "b.zip").namelist() == ["memories/lens.md"] and told["bytes_uncompressed"] == 7 and told["included"] == ["memories"]
+
+    @pytest.mark.parametrize("folder", ["prompts", "memory"])
+    def test_it_names_the_folders_that_hold_the_only_copy(self, tmp_path, monkeypatch, capsys, folder):
+        """The help named prompts/, and a store from before launch is in memory/. And unzipping into ~/.trinity restores
+        nothing for who keeps it elsewhere."""
+        from trinity_local.prompt_store import PromptNode, append_prompts, read_prompts
+        home = self._home(tmp_path, monkeypatch)
+        (home / folder).mkdir()
+        (home / folder / "prompt_nodes.jsonl").touch()
+        append_prompts([PromptNode("p1", "t", "claude", "", 0, "x", "")])
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
+        told = json.loads(capsys.readouterr().out)
+        assert told["copy_these_yourself"] == [str(home / folder)] and f"{folder}/" in told["excluded"] and str(home) in told["restore"]
+        (home / folder / "prompt_nodes.jsonl").rename(tmp_path / "kept")
+        assert not read_prompts(), "that folder held them"
+
+    def test_a_link_among_the_files_is_not_said_to_be_in_it(self, tmp_path, monkeypatch, capsys):
+        home = self._home(tmp_path, monkeypatch)
+        (home / "core.md").write_text("x")
+        (tmp_path / "old.md").write_text("x")
+        (home / "me.md").symlink_to(tmp_path / "old.md")
+        assert import_export.handle_export(SimpleNamespace(out=str(tmp_path / "b.zip"))) == 0
+        told = json.loads(capsys.readouterr().out)
+        assert told["links_left_out"] == ["me.md"] and told["included"] == ["core.md", "memories"]
+
+
+def test_the_next_step_keeps_the_settings_the_import_was_run_with(tmp_path, monkeypatch, capsys):
+    """Without `--config` the lens asked a lab that the named settings turn off."""
+    from trinity_local import config
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(config, "_CHOSEN", str(tmp_path / "restricted.json"))
+    (tmp_path / "conversations.json").write_text(json.dumps([{"uuid": "a", "chat_messages": [
+        {"sender": "human", "text": "keep the walls", "created_at": "2026-06-01T10:00:00Z"}]}]))
+    import_export.handle_import_export(SimpleNamespace(path=str(tmp_path), path_flag=None, source=None, dry_run=False, limit=None, progress=False))
+    steps = json.loads(capsys.readouterr().out)["next_steps"]
+    assert steps and all(s.startswith(f"trinity-local --config {(tmp_path / 'restricted.json').resolve()} lens") for s in steps)
+
+
+@pytest.mark.parametrize("parent", [{"id": "n1"}, ["n1"]])
+def test_a_link_that_is_no_text_costs_that_link_and_not_the_import(tmp_path, parent):
+    """`TypeError: unhashable` stopped the whole import."""
+    from trinity_local.ingest import parse_chatgpt_export
+    path = tmp_path / "conversations.json"
+    _write_chatgpt_conversations_real(path)
+    good = json.loads(path.read_text())[0]
+    bad = json.loads(json.dumps({**good, "id": "conv-bad"}))
+    bad["mapping"]["n2"]["parent"] = parent
+    path.write_text(json.dumps([bad, good]))
+    said = {s.session_id: [m.text for m in s.messages] for s in parse_chatgpt_export(path)}
+    assert list(said) == ["conv-bad", "conv-real-1"] and said["conv-bad"] == ["Depends on access patterns."], said
+    assert len(said["conv-real-1"]) == 2
 
 
 def test_the_limit_counts_a_source_and_not_each_of_its_files(tmp_path, monkeypatch, capsys):

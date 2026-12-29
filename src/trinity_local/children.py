@@ -68,11 +68,11 @@ class Children:
     def __init__(self) -> None:
         # Reentrant: a signal handler runs on the main thread, which may be inside start().
         self._lock = threading.RLock()
-        self._live: set[subprocess.Popen] = set()
+        self._live: set[subprocess.Popen[Any]] = set()
         self.stopped = False
         _GROUPS.add(self)
 
-    def start(self, args: Any, **popen: Any) -> subprocess.Popen:
+    def start(self, args: Any, **popen: Any) -> subprocess.Popen[Any]:
         with self._lock, _held_signals():
             if self.stopped:
                 raise Stopped()
@@ -80,7 +80,7 @@ class Children:
             self._live.add(proc)
             return proc
 
-    def forget(self, proc: subprocess.Popen) -> None:
+    def forget(self, proc: subprocess.Popen[Any]) -> None:
         with self._lock:
             self._live.discard(proc)
 
@@ -132,7 +132,7 @@ def stop_signals() -> list[int]:
     return [s for s in known if signal.getsignal(s) is not signal.SIG_IGN]
 
 
-def _signal(proc: subprocess.Popen, hard: bool = False) -> None:
+def _signal(proc: subprocess.Popen[Any], hard: bool = False) -> None:
     """To the whole group: the program leads its own session, and what it started may outlive it."""
     try:
         if hasattr(os, "killpg"):
@@ -179,6 +179,8 @@ def run(args: Any, *, input: Any = None, timeout: float | None = None, **popen: 
                     except subprocess.TimeoutExpired as exc:
                         if group.stopped:
                             raise Stopped() from None
+                        if proc.poll() is not None:
+                            _signal(proc, hard=True)    # it ended, and a program it left behind holds its output open
                         if end is not None and time.monotonic() >= end:
                             raise subprocess.TimeoutExpired(args, timeout or 0, exc.output, exc.stderr) from None
             except Stopped:
@@ -186,6 +188,7 @@ def run(args: Any, *, input: Any = None, timeout: float | None = None, **popen: 
             except BaseException:
                 _signal(proc, hard=True)
                 raise
+        _signal(proc, hard=True)        # what it started and did not end, such as a test's own server
     finally:
         group.forget(proc)
     if group.stopped:

@@ -48,17 +48,22 @@ def test_completed_status_returns_link_without_confirmation(monkeypatch, tmp_pat
     monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
     monkeypatch.delenv("TRINITY_OPEN_COUNCIL_PROMPT", raising=False)
     calls = []
+    page = tmp_path / "review.html"
+    page.write_text("<p>the council")
     monkeypatch.setattr("trinity_local.mcp_features.elicit",
                         lambda *a, **k: calls.append("dialog") or {"open": True})
     monkeypatch.setattr("trinity_local.notifications.open_path",
                         lambda *a: calls.append("browser"))
     monkeypatch.setattr(mcp_server, "_lookup_council_status", lambda _: {
-        "status": "completed", "review_path": "/tmp/review.html"})
+        "status": "completed", "review_path": str(page)})
     result = asyncio.run(mcp_server._get_council_status({"council_run_id": "council_quiet"}))
     payload = json.loads(result[0]["text"])
     assert payload["status"] == "completed"
-    assert payload["open_council"]["cta"] == "/tmp/review.html"
+    assert payload["open_council"]["cta"] == str(page)
     assert calls == []
+    page.unlink()
+    gone = json.loads(asyncio.run(mcp_server._get_council_status({"council_run_id": "council_other"}))[0]["text"])
+    assert gone["review_path"] is None and "open_council" not in gone, "a link to a page that is not there"
 
 
 def test_open_council_rejects_path_traversal_id(monkeypatch, tmp_path):

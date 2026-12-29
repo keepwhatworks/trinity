@@ -22,12 +22,17 @@ import json
 import os
 import re
 import shlex
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 from .config import trinity_command
-from .utils import codex_home
+from .utils import codex_home, write_new
+
+if TYPE_CHECKING:
+    from .adapters import AdapterStatus
+    from .config import AppConfig, ProviderConfig
 
 # (config slug, CLI binary, name people know it by)
 MEMBERS = (
@@ -80,7 +85,7 @@ def mcp_config_path(provider: str) -> Path:
     }[provider]
 
 
-def _entry(provider: str) -> dict | None:
+def _entry(provider: str) -> dict[str, Any] | None:
     """Trinity's entry in the CLI's own MCP config: {} when there is none, None when that cannot be read."""
     path = mcp_config_path(provider)
     if not path.exists():
@@ -99,13 +104,13 @@ def _entry(provider: str) -> dict | None:
 
 def is_registered(provider: str) -> bool | None:
     """Does this CLI start Trinity? None when its MCP config exists but is unreadable. An entry that is switched off,
-    names a program that is gone, or starts ours without `--mcp`, starts nothing."""
+    names a program or a settings file that is gone, or starts ours without `--mcp`, starts nothing."""
     from .commands.install import switched_off
     ours = _entry(provider)
     return None if ours is None else bool(ours) and not switched_off(ours) and _starts(ours)
 
 
-def _starts(entry: dict) -> bool:
+def _starts(entry: dict[str, Any]) -> bool:
     command = entry.get("command")
     if not isinstance(command, str) or not command or entry.get("url") or entry.get("type") in ("http", "sse"):
         return False
@@ -113,7 +118,17 @@ def _starts(entry: dict) -> bool:
     path = Path(command)
     if not (path.is_file() and os.access(path, os.X_OK) if path.is_absolute() else which_on_runtime_path(command)):
         return False
-    return path.name != "trinity-local" or "--mcp" in (entry.get("args") or [])
+    args = entry.get("args")
+    return (path.name != "trinity-local" or isinstance(args, list) and "--mcp" in args) and not lost_config(entry)
+
+
+def lost_config(entry: dict[str, Any] | None) -> str | None:
+    """The settings file an entry names, when it is not there: the server starts, and every call of a tool fails."""
+    args = (entry or {}).get("args")
+    if not isinstance(args, list) or "--config" not in args[:-1]:
+        return None
+    named = str(args[args.index("--config") + 1])
+    return named if os.path.isabs(named) and not os.path.exists(named) else None
 
 
 def codex_tool_timeout() -> int | None:
@@ -142,14 +157,13 @@ def codex_features_listing() -> str | None:
     codex counted as installed is also one this can ask."""
     import subprocess
 
-    from .runtime_env import which_on_runtime_path
+    from .runtime_env import run_with_runtime_env, which_on_runtime_path
 
     exe = which_on_runtime_path("codex")
     if not exe:
         return None
     try:
-        r = subprocess.run([exe, "features", "list"], capture_output=True, text=True, timeout=20,
-                           stdin=subprocess.DEVNULL)
+        r = run_with_runtime_env([exe, "features", "list"], timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout if r.returncode == 0 and r.stdout.strip() else None
@@ -174,7 +188,7 @@ def unreadable_config_fix(provider: str) -> str:
     if provider == "codex":
         show = "codex mcp list"            # codex reports its own config.toml parse error
     else:
-        show = f"python3 -m json.tool {shlex.quote(str(path))} > /dev/null"
+        show = f"{shlex.quote(sys.executable)} -m json.tool {shlex.quote(str(path))} > /dev/null"      # it may be the only Python here
     return f"{show}   # prints the parse error (none: \"mcpServers\" in it is not an object); repair it, then: {trinity_command()} install-mcp"
 
 
@@ -219,7 +233,8 @@ _EFFORT = {"xhigh": 4, "high": 3, "medium": 2, "low": 1}
 def best_gemini(listed: list[str]) -> str | None:
     """The model a NEW user's Gemini member starts on: newest version first, then
     Pro over Flash at the same version, then the highest effort, then the one agy lists
-    first: on 2026-12-26 that is gemini-4-neon-xhigh. Nobody is moved off a
+    first: on 2026-12-26 that is gemini-4-neon-xhigh. A longer name (`-preview-customtools`) is
+    a variant for one purpose, and no model to start on. Nobody is moved off a
     model that still runs (amd_0282): this seeds a new config, or replaces a model that is gone."""
     best, best_key = None, None
     for m in listed:
@@ -246,7 +261,7 @@ def replace_gone_gemini(listed: list[str] | None = None) -> str | None:
     (amd_0282); one whose model is gone answers nothing, so no choice of the user's is lost."""
     from .commands.config_cmd import change_settings
     from .config import chosen_config, config_path, load_config
-    from .state_paths import trinity_home
+    from .config import trinity_home
     path = trinity_home() / "config.json"
     if chosen_config() or not path.exists() or config_path() != path:
         return None
@@ -254,18 +269,22 @@ def replace_gone_gemini(listed: list[str] | None = None) -> str | None:
         listed = listed if listed is not None else agy_listed_models()       # first: it takes a second, and the user may write
         model = load_config().providers["antigravity"].model
         new = gemini_instead_of(model, listed)
-        if new:
-            change_settings(path, [f"providers.antigravity.model={new}"])
+        done = new and change_settings(path, [f"providers.antigravity.model={new}"], only_if=lambda app: app.providers["antigravity"].model == model)
     except (KeyError, TypeError, AttributeError, ValueError, OSError):      # `status` reports a config that cannot be read
         return None
-    return new and f"agy no longer serves {model}, so your Gemini member now runs {new}, the newest it serves ({path}; the one before is {path.name}.bak)."
+    return f"agy no longer serves {model}, so your Gemini member now runs {new}, the newest it serves ({done[-1]})." if done else None
 
 
-def ensure_new_user_config(listed: list[str] | None = None) -> str | None:
-    """Write a starter config.json only when none exists; return what was done."""
-    from .config import chosen_config, config_path
-    from .state_paths import trinity_home
-    if chosen_config() or config_path().exists():      # `--config` names a file of the user's; the usual one is not ours to fill
+class Starter(NamedTuple):
+    path: Path
+    text: str
+    gemini: str | None
+
+
+def write_starter(listed: list[str] | None = None) -> Starter | None:
+    """Write a starter config.json, only when there is none; None when there is, or no defaults to start from."""
+    from .config import chosen_config, config_path, is_there, trinity_home
+    if chosen_config() or is_there(config_path()):      # `--config` names a file of the user's; the usual one is not ours to fill
         return None
     try:
         from importlib import resources
@@ -277,23 +296,33 @@ def ensure_new_user_config(listed: list[str] | None = None) -> str | None:
     pick = best_gemini(listed if listed is not None else agy_listed_models())
     if pick and "antigravity" in raw.get("providers", {}):
         raw["providers"]["antigravity"]["model"] = pick
-    target = trinity_home() / "config.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
+    made = Starter(trinity_home() / "config.json", json.dumps(raw, indent=2) + "\n", pick)
+    return made if write_new(made.path, made.text) else None        # agy took seconds to answer; one written meanwhile stays
+
+
+def ensure_new_user_config(listed: list[str] | None = None) -> str | None:
+    """Write a starter config.json only when none exists; return what was done."""
+    made = write_starter(listed)
+    return made and f"Wrote {made.path}" + (f"; your Gemini member starts on {made.gemini}, the newest agy serves." if made.gemini else ".")
+
+
+def _verify_model(pconf: ProviderConfig) -> str | None:
+    """The Gemini a verify read asks for: its level is not the council member's."""
+    from dataclasses import replace
+
+    from .verify import _gemini_reader
     try:
-        with target.open("x", encoding="utf-8") as f:      # agy took seconds to answer; one written meanwhile stays
-            f.write(json.dumps(raw, indent=2) + "\n")
-    except FileExistsError:
+        return _gemini_reader(replace(pconf, model=pconf.verify_model or pconf.model)).model
+    except ValueError:      # a level that is none; `config --set` refuses it, and verify says so
         return None
-    return f"Wrote {target}" + (f"; your Gemini member starts on {pick}, the newest agy serves." if pick else ".")
 
 
-def check_member(provider: str, cli: str, label: str, *, adapter=None, config=None,
+def check_member(provider: str, cli: str, label: str, *, adapter: AdapterStatus | None = None, config: AppConfig | None = None,
                listed: list[str] | None = None) -> MemberCheck:
-    from .health_checks import _check_provider, _install_command_for
+    from .health_checks import _check_provider, _install_command_for, _signed_in, _signin_command_for
 
     installed = bool(adapter and adapter.installed)
-    auth = _check_provider(provider, cli)
-    signed_in = auth.ok
+    signed_in = _signed_in(provider)
     registered = is_registered(provider)
     pconf = (config.providers.get(provider) if config is not None else None)
     member_model = getattr(pconf, "model", None)
@@ -309,12 +338,19 @@ def check_member(provider: str, cli: str, label: str, *, adapter=None, config=No
         c.notes.append(c.broken)
         c.fixes.append(_install_command_for(provider))
     elif not signed_in:
-        c.fixes.append(auth.fix or f"{cli} login")
+        c.fixes.append(_signin_command_for(provider))
+    # A council starts the program that config.json names, which need not be the one found here.
+    if pconf is not None and member_enabled and pconf.command[0] != cli and not (runs := _check_provider(provider, pconf.command[0])).ok and signed_in:
+        c.broken = c.broken or runs.detail
+        c.notes.append(f"config.json runs {pconf.command[0]} for this member: {runs.detail}")
+        c.fixes += [runs.fix] if runs.fix else []
     from .commands.install import _harness_present, switched_off
     if switched_off(_entry(provider)):
         c.notes.append(f"Trinity is switched off in {mcp_config_path(provider)}. Trinity leaves that as you set it; turn it on there to use it")
     elif registered is None:
         c.fixes.append(unreadable_config_fix(provider))
+    elif lost := lost_config(_entry(provider)):
+        c.fixes.append(f"trinity-local --config FILE install-mcp   # its entry names the settings file {str(lost)!r}, which is not there; or put that back")
     elif not registered and not _harness_present(
             {"claude": "Claude Code", "codex": "Codex CLI", "antigravity": "Antigravity / Gemini CLI"}[provider]):
         pass        # `install-mcp` leaves out one that is not on this machine, so that would clear nothing
@@ -328,16 +364,19 @@ def check_member(provider: str, cli: str, label: str, *, adapter=None, config=No
     if provider == "codex" and installed and (listing := codex_features_listing()):
         from .providers import codex_feature_gaps
 
-        if gaps := codex_feature_gaps(listing):
+        gaps = codex_feature_gaps(listing)
+        if gaps and gaps != codex_feature_gaps(""):     # not one of them known: that was no list of features
             c.notes.append(
-                f"this Codex no longer knows feature(s) {', '.join(gaps)}, which Trinity turns off so that a "
-                "council member can only read, or a verify reader has no tools at all. A renamed feature stays on "
+                f"this Codex no longer knows the {'feature' if len(gaps) == 1 else 'features'} {', '.join(gaps)}, which Trinity turns off so that a "
+                "council member and a verify reader can only read. A renamed feature stays on "
                 "until Trinity is updated for this Codex version.")
     if config is not None and pconf is None:
-        c.notes.append(f"config.json names no {provider} member, so councils skip it")
+        c.notes.append(f"config.json names no {provider} member, so councils skip it; {Path(__file__).parent / 'data' / 'config.example.json'} has an entry to copy")
     if pconf is not None and not member_enabled:
-        c.fixes.append(f"{trinity_command()} config --set providers.{provider}.enabled=true")
-        c.notes.append(f"the {provider} member is disabled in config.json, so councils skip it")
+        if pconf.command:
+            c.fixes.append(f"{trinity_command()} config --set providers.{provider}.enabled=true")
+        c.notes.append(f"the {provider} member is disabled in config.json, so councils skip it"
+                       + ("" if pconf.command else f"; its `command` there names no program, so add one (`[\"{cli}\"]`) before you enable it"))
     if provider == "codex" and installed and (new := codex_successor(member_model)):
         c.fixes.append(f"{trinity_command()} config --set providers.codex.model={shlex.quote(new)}")
         c.notes.append(f"Codex says {member_model} is retired and names {new} as its successor; until you switch, it may stop answering")
@@ -349,6 +388,11 @@ def check_member(provider: str, cli: str, label: str, *, adapter=None, config=No
                 c.broken = c.broken or (said if key == "model" else None)
                 c.notes.append(said)
                 c.fixes.append(f"{trinity_command()} config --set providers.antigravity.{key}={shlex.quote(new)}")
+        if pconf is not None and not c.broken and (reader := _verify_model(pconf)) and gemini_instead_of(reader, listed) \
+                and gemini_instead_of(pconf.verify_model or member_model, listed) is None:
+            c.notes.append(f"verify would ask agy for {reader}, which it does not serve, so that read fails")
+            c.fixes.append(f"{trinity_command()} config --set providers.antigravity.verify_effort= "
+                           f"--set providers.antigravity.verify_model={shlex.quote(str(pconf.verify_model or member_model))}")
         c.newer_models = [] if c.broken else newer_families(member_model, listed)
         if c.newer_models:
             c.notes.append(
@@ -360,14 +404,14 @@ def check_member(provider: str, cli: str, label: str, *, adapter=None, config=No
 
 def run_check() -> dict[str, Any]:
     from .adapters import check_all_adapters
-    from .config import config_path, load_config
+    from .config import ConfigError, config_path, load_config
 
     adapters = {a.provider: a for a in check_all_adapters()}
     config, config_error = None, None
     try:
         config = load_config(required=False)
-    except Exception as exc:
-        config_error = f"{type(exc).__name__}: {exc}" if isinstance(exc, (KeyError, TypeError, AttributeError)) else str(exc)
+    except (ConfigError, OSError) as exc:
+        config_error = exc.what if isinstance(exc, ConfigError) else str(exc)
     members = [check_member(p, cli, label, adapter=adapters.get(p), config=config) for p, cli, label in MEMBERS]
     ready = [s.provider for s in members if s.ready]
     # Member models come from whichever config dispatch will load. When there is
@@ -384,7 +428,7 @@ def run_check() -> dict[str, Any]:
         "council_ready": sum(s.can_answer for s in members) >= 2,
         "transcripts_total": sum(s.transcripts for s in members),
         "next": {
-            "asks": list(NEXT_ASKS),
+            "asks": list(NEXT_ASKS) if ready else [],       # both ask a lab
             "why_tests_only": "Your tests are the proof; the other labs' read is a second opinion, not approval.",
         },
         "writes_nothing": True,
@@ -409,7 +453,7 @@ def format_check(report: dict[str, Any]) -> str:
         for n in s["notes"]:
             out.append(f"       note: {n}")
     if report.get("config_error"):
-        out.append(f"  ⚠️  {report['config_source']} cannot be used, so no council or verify starts: {report['config_error']}")
+        out.append(f"  ⚠️  {report['config_source']} cannot be used, so no council starts, and no verify that asks a lab: {report['config_error']}")
         out.append("       fix: repair or move that file" + (", or leave out --config" if chosen_config() else ""))
     else:
         out.append(f"  Member models from: {report['config_source']}")
@@ -418,9 +462,12 @@ def format_check(report: dict[str, Any]) -> str:
         "Councils can compare labs." if report["council_ready"]
         else "A council would be one voice; two or more can be compared." if report.get("can_answer")
         else "A council needs at least one, and two to compare."))
-    out.append(f"  Transcript files across all three: {report['transcripts_total']:,}. Trinity reads the prompts you typed in them, "
-               "and skips the runs agents start themselves.")
+    out.append(f"  Transcript files across all three: {report['transcripts_total']:,}. Trinity copies the prompts in them to its own folder here; "
+               "your lens is built from what you typed, without the runs agents start themselves.")
     out.append("")
+    if not report["ready"]:         # what follows asks a lab
+        fixes = report.get("config_error") or any(s["fixes"] for s in report["members"])
+        return "\n".join([*out, f"  Next: {'do one of the fixes above' if fixes else 'see the notes above for what keeps each lab out'}, then check again."])
     out.append("  Next, in Claude Code, Codex or agy (restart them first so they load Trinity):")
     for ask in report["next"]["asks"]:
         out.append(f"    {ask}")

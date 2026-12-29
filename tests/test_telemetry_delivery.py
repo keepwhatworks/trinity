@@ -80,9 +80,9 @@ def test_a_background_event_survives_a_prompt_exit(server, tmp_path):
 def test_a_stalled_server_cannot_hold_the_activation_past_its_deadline(server, tmp_path):
     url, hits, status = server
     status["stall"] = 5.0
-    t0 = time.monotonic()
-    out = _child('T._BLOCKING_DEADLINE_S = 1.0\n'
-                 'print(T.record_activation("verify"), bool(T.load_telemetry_settings().activation_sent_at))',
+    # Timed inside the child: how long a busy computer takes to start it is not the deadline's.
+    out = _child('import time; T._BLOCKING_DEADLINE_S = 1.0; t0 = time.monotonic()\n'
+                 'print(T.record_activation("verify"), bool(T.load_telemetry_settings().activation_sent_at), time.monotonic() - t0 < 4)',
                  url, tmp_path)
     assert out.split()[:2] == ["False", "False"], "an undelivered activation must stay unsent"
-    assert time.monotonic() - t0 < 5.0, "the caller was held past the deadline"
+    assert out.split()[2] == "True", "the caller was held past the deadline"

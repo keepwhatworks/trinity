@@ -11,8 +11,8 @@ from trinity_local.providers import ProviderResult
 
 
 def _cfg(name, typ="cli"):
-    return ProviderConfig(name=name, type=typ, enabled=True, label=name,
-                          command=[name], args=[], task_types=set())
+    return ProviderConfig(name=name, type=typ, enabled=True,
+                          command=[name], args=[])
 
 
 def _config():

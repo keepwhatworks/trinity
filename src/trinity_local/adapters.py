@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .dispatch_errors import quota_banner_kind
-from .ingest import ANTIGRAVITY_TRANSCRIPT_GLOB, antigravity_brain_root
+from .ingest import ANTIGRAVITY_TRANSCRIPT_GLOB
 from .runtime_env import run_with_runtime_env, which_on_runtime_path
-from .utils import codex_home
+from .watch_runtime import _source_root
 
 
 @dataclass
@@ -40,35 +40,33 @@ _PROVIDER_SPECS: list[dict[str, Any]] = [
         "provider": "claude",
         "cli_name": "claude",
         "version_args": ["claude", "--version"],
-        "transcript_root": lambda: Path.home() / ".claude" / "projects",
+        "transcript_root": lambda: _source_root("claude"),
         "glob": "**/*.jsonl",
     },
     {
         "provider": "codex",
         "cli_name": "codex",
         "version_args": ["codex", "--version"],
-        "transcript_root": lambda: codex_home() / "sessions",
+        "transcript_root": lambda: _source_root("codex"),
         "glob": "**/rollout-*.jsonl",
     },
     {
         "provider": "antigravity",
         "cli_name": "agy",
         "version_args": ["agy", "--version"],
-        # The same root and glob ingest parses (ingest owns them). This used to
+        # The same glob ingest parses, as each root is the one it reads. This used to
         # be conversations/*.pb; agy now keeps .db files there, so status said
         # 0 agy transcripts while ingest read every one. The legacy gemini
         # CLI's `~/.gemini/tmp` sessions are obsolete; import them once with
         # `import-export ~/.gemini/tmp`.
-        "transcript_root": antigravity_brain_root,
+        "transcript_root": lambda: _source_root("antigravity"),
         "glob": ANTIGRAVITY_TRANSCRIPT_GLOB,
     },
     {
         "provider": "cowork",
         "cli_name": "claude-desktop",
         "version_args": None,  # No CLI version command — desktop app
-        "transcript_root": lambda: (
-            Path.home() / "Library" / "Application Support" / "Claude" / "local-agent-mode-sessions"
-        ),
+        "transcript_root": lambda: _source_root("cowork"),
         "glob": "**/local_*.json",
     },
 ]
@@ -99,7 +97,7 @@ def _run_version(args: list[str]) -> tuple[str | None, bool, str | None]:
     except OSError as exc:
         return None, True, f"{cli} is there but does not start: {exc.strerror or exc}"
     line = next(iter((result.stdout or result.stderr or "").strip().splitlines()), "").strip()
-    if result.returncode == 0 and re.search(r"\d+\.\d+", line) and quota_banner_kind(line) is None:
+    if result.returncode == 0 and re.search(r"(?<!\d)\d+\.\d+", line) and not re.match(r"\[?\s*\{", line) and quota_banner_kind(line) is None:       # an error in JSON can name one
         return line, True, None
     return None, True, f"{cli} is installed, but `{cli} --version` failed (exit {result.returncode}): {line[:120] or 'no output'}"
 
@@ -126,15 +124,14 @@ def check_adapter(spec: dict[str, Any]) -> AdapterStatus:
     installed = False
     error = None
 
+    transcript_count = _count_transcripts(transcript_root, glob)
     if spec["version_args"]:
         version, installed, error = version_of(*spec["version_args"])
     else:
-        # Desktop app — check transcript dir existence
-        installed = transcript_root.exists()
+        # A desktop app has no version to ask for. Its folder alone is what an app that was removed leaves behind.
+        installed = transcript_count > 0
         if not installed:
-            error = f"Transcript directory not found: {transcript_root}"
-
-    transcript_count = _count_transcripts(transcript_root, glob)
+            error = f"No transcript in {transcript_root}"
 
     return AdapterStatus(
         provider=provider,

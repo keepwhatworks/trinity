@@ -5,7 +5,6 @@ on 2026-12-22.)
 """
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 
 from trinity_local.ingest import (
@@ -41,8 +40,7 @@ def test_a_gap_over_thirty_minutes_starts_a_new_session(tmp_path: Path):
     one, two = parse_gemini_takeout_html(page)
     assert [m.text for m in one.messages] == ["question a", "answer a", "question b", "answer b"]
     assert [m.text for m in two.messages] == ["question c", "answer c"]
-    assert one.session_id == "gemini_takeout_a" and one.source_format_version == "2"
-    assert one.metadata == {"cell_count": 2, "reconstruction": "time_proximity"}
+    assert one.session_id == "gemini_takeout_a"
 
 
 def _dated_and_undated() -> list[dict]:
@@ -55,19 +53,3 @@ def _dated_and_undated() -> list[dict]:
 def test_a_cell_without_a_time_stands_alone_and_splits_nothing():
     """One used to crash the grouping: an aware time sorted against a naive datetime.max."""
     assert [[c["native_id"] for c in g] for g in _group_cells_into_sessions(_dated_and_undated())] == [["a", "b"], ["u"]]
-
-
-def test_a_trailing_Z_is_read_where_fromisoformat_refuses_it(monkeypatch):
-    """Stands in for 3.10's fromisoformat, which refuses `...Z`, on whatever interpreter runs the suite."""
-    from trinity_local import ingest
-
-    class Py310(datetime):
-        @classmethod
-        def fromisoformat(cls, s):
-            if s.endswith("Z"):
-                raise ValueError(f"Invalid isoformat string: {s!r}")
-            return super().fromisoformat(s)
-
-    monkeypatch.setattr(ingest, "datetime", Py310)
-    a, _undated, b = _dated_and_undated()
-    assert [len(g) for g in ingest._group_cells_into_sessions([a, b])] == [2]

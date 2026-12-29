@@ -31,10 +31,10 @@ def _make_provider_config(name: str, *, model: str | None = None,
                           args: list[str] | None = None,
                           provider_type: str = "cli") -> ProviderConfig:
     return ProviderConfig(
-        name=name, type=provider_type, enabled=True, label=name.title(),
+        name=name, type=provider_type, enabled=True,
         command=command if command is not None else [name, "-p"],
         args=args if args is not None else [],
-        task_types=set(), model=model, effort=effort,
+        model=model, effort=effort,
     )
 
 
@@ -360,8 +360,8 @@ class TestProviderConfigEffortField:
     def test_effort_defaults_to_none(self):
         from trinity_local.config import ProviderConfig
         cfg = ProviderConfig(
-            name="x", type="cli", enabled=True, label="X",
-            command=["x"], args=[], task_types=set(),
+            name="x", type="cli", enabled=True,
+            command=["x"], args=[], 
         )
         assert cfg.effort is None
 
@@ -376,9 +376,8 @@ class TestProviderConfigEffortField:
             "notifications": False,
             "providers": {
                 "claude": {
-                    "type": "cli", "enabled": True, "label": "Claude",
+                    "type": "cli", "enabled": True,
                     "command": ["claude", "-p"], "args": [],
-                    "task_types": ["general"],
                     "model": "claude-opus-4-7",
                     "effort": "high",
                 },

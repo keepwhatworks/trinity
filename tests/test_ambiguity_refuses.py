@@ -30,29 +30,29 @@ import json
 import pytest
 
 from trinity_local.providers import parse_claude_json
-from trinity_local.verify import _parse_votes, _reject_duplicate_ids, Criterion
+from trinity_local.verify import _parse_read, _reject_duplicate_ids, Criterion
 from trinity_local.verify_rule import Panel
 
 
 class TestTwoVerdictsIsNoVerdict:
     def test_an_example_before_the_answer_no_longer_wins(self):
         t = 'Example: {"votes":{"c":"PASS"}} Final verdict: {"votes":{"c":"FAIL"},"why":"wrong"}'
-        assert _parse_votes(t, ["c"]) is None, (
+        assert _parse_read(t, ["c"]) is None, (
             "two disagreeing vote objects have no recoverable answer")
 
     def test_agreeing_duplicates_are_fine(self):
         """Refusal is for CONFLICT, not for repetition — they say the same thing."""
         t = '{"votes":{"c":"FAIL"}} and again {"votes":{"c":"FAIL"},"why":"x"}'
-        votes, why = _parse_votes(t, ["c"])
+        votes, why, _ = _parse_read(t, ["c"])
         assert votes == {"c": False} and why == "x"
 
     def test_a_single_object_is_unaffected(self):
-        votes, why = _parse_votes('{"votes":{"c":"FAIL"},"why":"b unguarded"}', ["c"])
+        votes, why, _ = _parse_read('{"votes":{"c":"FAIL"},"why":"b unguarded"}', ["c"])
         assert votes == {"c": False} and why == "b unguarded"
 
     def test_a_preamble_keeps_an_objection_and_drops_an_approval(self):
-        assert _parse_votes('Here: {"votes":{"c":"FAIL"},"why":""}', ["c"])[0] == {"c": False}
-        assert _parse_votes('Here: {"votes":{"c":"PASS"},"why":""}', ["c"]) is None   # an approval is the whole answer
+        assert _parse_read('Here: {"votes":{"c":"FAIL"},"why":""}', ["c"])[0] == {"c": False}
+        assert _parse_read('Here: {"votes":{"c":"PASS"},"why":""}', ["c"]) is None   # an approval is the whole answer
 
     def test_an_echoed_pass_and_a_truncated_fail_is_no_verdict(self):
         """Both documented failure modes at once (coherence review 2026-10-15): the
@@ -60,11 +60,11 @@ class TestTwoVerdictsIsNoVerdict:
         there were none, so the reviewer's FAIL came back as a PASS."""
         t = ('Format: {"votes":{"c":"PASS"},"why":""} Answer: {"votes":{"c":"FAIL"},'
              '"why":"the guard is bypassed when the cache is cold and')
-        assert _parse_votes(t, ["c"]) is None
+        assert _parse_read(t, ["c"]) is None
 
     def test_a_truncated_answer_after_an_agreeing_echo_reads(self):
         t = 'Format: {"votes":{"c":"FAIL"}} Answer: {"votes":{"c":"FAIL"},"why":"b is unguar'
-        assert _parse_votes(t, ["c"])[0] == {"c": False}
+        assert _parse_read(t, ["c"])[0] == {"c": False}
 
     @pytest.mark.parametrize("label,real", [
         ("cut off inside the votes object", '{"votes":{"c":"FA'),
@@ -76,14 +76,14 @@ class TestTwoVerdictsIsNoVerdict:
         """Fail-open caught by a security review 2026-10-15: skipping an unreadable
         vote object let an echoed PASS stand alone and win."""
         t = 'Format: {"votes":{"c":"PASS"},"why":""} Answer: ' + real
-        assert _parse_votes(t, ["c"]) is None, label
+        assert _parse_read(t, ["c"]) is None, label
 
     def test_the_prompts_placeholder_echoed_back_is_not_a_vote(self):
         """The prompt shows `"c": "PASS|FAIL"`; a reviewer that repeats it before
         answering has given one verdict, not two."""
         t = ('{"votes": {"c": "PASS|FAIL"}, "why": "<one sentence per FAIL, or empty>"}\n'
              '{"votes": {"c": "FAIL"}, "why": "b is unguarded"}')
-        votes, why = _parse_votes(t, ["c"])
+        votes, why, _ = _parse_read(t, ["c"])
         assert votes == {"c": False} and why == "b is unguarded"
 
 
@@ -140,7 +140,7 @@ class TestAliasesCannotManufactureIndependence:
 
 class TestOneVotePerCriterion:
     def test_duplicate_ids_are_refused(self):
-        with pytest.raises(ValueError, match="duplicate criterion id"):
+        with pytest.raises(ValueError, match="more than one criterion has the id"):
             _reject_duplicate_ids([
                 Criterion.from_dict({"id": "c", "kind": "judgment", "statement": "correctness",
                                      "blocking": True}),

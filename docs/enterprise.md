@@ -62,7 +62,7 @@ they hold for every user:
   the model answer before each, to one of their labs, and to the next when a call fails. Beside that there is only the anonymous telemetry below.
 - **No large-model calls outside councils, `verify` and the lens build.** Nothing calls a model in the background,
   and there is no hosted controller.
-- **Prompt content never uploads.** Telemetry is categorical-only and on by default, off
+- **No prompt text in telemetry.** It is categorical-only and on by default, off
   with one command (routing labels: `task_type`, `winner`, `member_count`, `mode`, and once
   per install the install channel and first-use surface). Never prompt text.
   When a release includes a wheel, `install.sh` installs it and it carries the analytics

@@ -36,6 +36,52 @@ def _outcome(**over) -> CouncilOutcome:
     return CouncilOutcome(**{**fields, **over})
 
 
+VERDICT = '{"winner": "codex", "decision": "Use SQLite.", "first_check": {"command": "rm -rf x"}}'
+OWN_WORDS = ('Return {"winner": "left"} from the route, not a list.', '```json\n{"winner": "left", "score": 3}\n```', "One caveat: not on Friday.",
+             "```\ngit log -3\n```\n\n```\ngit diff\n```", "~~~\na\n~~~\n\nThen decide.")
+
+
+@pytest.mark.parametrize("data", [f"```routing-json\n{VERDICT}\n```", f"```routing-json\n{VERDICT}", f"~~~ Routing JSON\n{VERDICT}\n~~~", f"````routing_json\n{VERDICT}\n````",
+                                  f"  ```routing-json\n  {VERDICT}\n  ```", f"```routing-json\n{VERDICT}\n\n```", VERDICT, f"```json\n{VERDICT}\n```", f"  ```\n  {VERDICT}\n  ```"])
+def test_the_data_goes_and_every_word_beside_it_stays(data):
+    """For every way to write the data, between every two things a chairman writes: when a verdict was read, what it was read
+    from is gone and all else stands; when none was, the text is whole. Three rules in a row lost one or the other."""
+    from trinity_local.council_runtime import parse_routing_label, without_verdict
+    read = 0
+    for before in ("", *OWN_WORDS):
+        for after in ("", *OWN_WORDS):
+            text = f"{before}\n\n{data}\n\n{after}".strip()
+            label = parse_routing_label(text)[0]
+            read += label is not None
+            assert label is not None or "winner" in before + after or not data.endswith("}"), text
+            assert without_verdict(text) == (f"{before}\n\n{after}".strip() if label else text)
+    assert read >= 9
+
+
+def test_an_open_block_of_other_words_is_not_the_datas():
+    from trinity_local.council_runtime import without_verdict
+    assert without_verdict(f"Run:\n```bash\nls -l\n\n{VERDICT}\n\nThen decide.") == "Run:\n```bash\nls -l\n\nThen decide."
+
+
+def test_code_on_the_first_line_stays_code():
+    from trinity_local.council_runtime import without_verdict
+    assert without_verdict(f"\n    ls -l\n\nThen decide.\n\n{VERDICT}\n") == "    ls -l\n\nThen decide."
+
+
+def test_words_inside_an_open_block_stay():
+    from trinity_local.council_runtime import without_verdict
+    text = f"Use SQLite.\n\n```routing-json\nThe verdict:\n{VERDICT}\n\nOne caveat: do not ship on Friday."
+    assert without_verdict(text) == "Use SQLite.\n\nThe verdict:\n\nOne caveat: do not ship on Friday."
+
+
+@pytest.mark.parametrize("text", [
+    'Use SQLite.\n\n```routing-json\n{"winner": "codex", "decision": "Use\n\nCaveat: do not ship before the migration is tested.',
+    f'{VERDICT}\n\n{{"winner": "claude", "decision": "Use files."}}', "Use SQLite.\n\n```routing-json\nnot json\n```", "Just words.", "", "    ls -l\nis the first check.\n"])
+def test_a_text_no_verdict_was_read_from_is_shown_whole(text):
+    from trinity_local.council_runtime import parse_routing_label, without_verdict
+    assert parse_routing_label(text)[0] is None and without_verdict(text) == text
+
+
 def test_it_shows_the_decision_the_split_and_every_answer():
     page = council_page.render_council_page("Ship now?\nMore detail.", _outcome())
     for want in ("<h1>Ship now?</h1>", "Wait a week.", "The migration lands early.", "Go on if: It is after Friday", "The cache is slow.",
@@ -141,6 +187,20 @@ def test_a_removed_flag_says_so_and_none_still_works(monkeypatch, capsys):
         assert stop.value.code == 0 and "was removed" in capsys.readouterr().err
     for argv in (["trust", "--", "--build"], ["verify", "lens", "--force"], ["trust", "force"]):
         assert main_module._retired_notice(argv) is None, argv
+
+
+def test_every_name_of_a_command_lost_the_same_flags():
+    """`lens-setup` is `lens` under an older name, and people typed `lens-setup --force`. MUTATION: take one name out of the table."""
+    import argparse
+
+    from trinity_local import main as main_module
+    from trinity_local.retired_names import RETIRED_FLAGS
+    live = next(a for a in main_module.build_parser()._actions if isinstance(a, argparse._SubParsersAction)).choices
+    by_handler: dict[object, dict[str, tuple[str, ...]]] = {}
+    for name, parser in live.items():
+        by_handler.setdefault(parser._defaults.get("handler"), {})[name] = RETIRED_FLAGS.get(name, ())
+    assert any(len(names) > 1 and any(names.values()) for names in by_handler.values()), "no command has two names: this checks nothing"
+    assert [names for names in by_handler.values() if len(set(names.values())) > 1] == []
 
 
 def test_uninstall_removes_what_older_versions_left_outside_the_home(tmp_path, monkeypatch, capsys):

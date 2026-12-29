@@ -93,7 +93,7 @@ class TestProviderCheck:
         self._registered_only(home)
         cfg = json.loads((home / ".claude.json").read_text())
         (home / ".claude.json").write_text(json.dumps({**cfg, "oauthAccount": {"emailAddress": "x"}}))
-        (home / ".codex" / "auth.json").write_text('{"tokens": {}}')
+        (home / ".codex" / "auth.json").write_text('{"tokens": {"id_token": "t"}}')
         (home / ".gemini" / "antigravity-cli").mkdir()
         (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("t")
         for provider, cli in (("claude", "claude"), ("codex", "codex"), ("antigravity", "agy")):
@@ -101,7 +101,7 @@ class TestProviderCheck:
             assert result.ok is True, provider
             assert "authenticated" in result.detail
 
-    @pytest.mark.parametrize("left", ["", "{}", "{not json"])
+    @pytest.mark.parametrize("left", ["", "{}", "{not json", "null", '{"tokens": {}}', '{"OPENAI_API_KEY": null, "tokens": null}'])
     def test_an_empty_or_broken_sign_in_file_is_no_sign_in(self, monkeypatch, tmp_path, left):
         from trinity_local.health_checks import _check_provider
         home = self._home(monkeypatch, tmp_path)
@@ -244,3 +244,12 @@ class TestRetiredDirsReclaimableCheck:
         report = run_doctor()
         names = {c.name for c in report.checks}
         assert "retired_dirs_reclaimable" in names
+
+
+def test_every_row_has_its_fix_as_text(monkeypatch, tmp_path):
+    """One row had `"fix": null` in `status --json` where every other has ""."""
+    from trinity_local import health_checks
+    monkeypatch.setenv("TRINITY_HOME", str(tmp_path))
+    monkeypatch.setattr(health_checks, "_provider_checks", lambda: [])
+    rows = health_checks.run_doctor().to_dict()["checks"]
+    assert len(rows) > 5 and not [r for r in rows if not isinstance(r["fix"], str)]

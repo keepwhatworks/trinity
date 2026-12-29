@@ -59,7 +59,7 @@ CANONICAL: dict[str, callable] = {
 # syntax. New facts: add to facts.FACTS, no render_docs.py change needed.
 sys.path.insert(0, str(REPO / "src"))
 try:
-    from trinity_local.facts import FACTS as _FACTS  # noqa: E402
+    from trinity_local.facts import FACTS as _FACTS
 
     CANONICAL.update(_FACTS)
 finally:
@@ -210,7 +210,7 @@ def main() -> int:
     for name, fn in CANONICAL.items():
         try:
             values[name] = str(fn())
-        except Exception as exc:  # noqa: BLE001 — surface every extractor failure
+        except Exception as exc:
             print(f"  ERROR computing {name}: {exc}", file=sys.stderr)
             return 1
         print(f"  {name} = {values[name]}")

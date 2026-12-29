@@ -13,8 +13,8 @@ from trinity_local.providers import CLIProvider
 
 def _claude_config():
     return ProviderConfig(
-        name="claude", type="cli", enabled=True, label="Claude",
-        command=["claude", "-p"], args=[], task_types=set(), model="claude-opus-4-8",
+        name="claude", type="cli", enabled=True,
+        command=["claude", "-p"], args=[], model="claude-opus-4-8",
     )
 
 

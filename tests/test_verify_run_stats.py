@@ -28,7 +28,7 @@ def test_status_prints_the_verify_line_only_when_measured(tmp_path, monkeypatch,
     from trinity_local.commands import status
     _log(tmp_path, [{"differential": {"vacuous": 1, "detects": 3}}])
     status.handle_status(SimpleNamespace(as_json=False, config=None))
-    assert "Verify:    1 of 4 green tests across 1 logged runs still passed with the change reverted" \
+    assert "Verify:    1 of 4 green tests across 1 logged run still passed with the change reverted" \
         in capsys.readouterr().out
     _log(tmp_path, [{"differential": None}])
     status.handle_status(SimpleNamespace(as_json=False, config=None))
